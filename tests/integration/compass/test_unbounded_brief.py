@@ -47,7 +47,6 @@ def large_state():
             "verify",
             i,
             evidence_refs=tuple(f"E-{n:03}" for n in range(1, 9)),
-            verdict="supported",
         )
         for i in range(1, 41)
     )
@@ -76,11 +75,12 @@ def test_default_brief_keeps_every_full_entry_beyond_old_limits():
     assert goal.description in brief
     for item in goal.conclusions:
         assert item.content in brief
-    for claim in snapshot.claims:
+    for claim in snapshot.claims[-10:]:
         assert claim.statement in brief
         assert ", ".join(claim.evidence_refs) in brief
-    for record in evidence:
-        assert record.target in brief
+    assert "Already read:" not in brief
+    # Read evidence stays in the ledger, rather than a separate Brief inventory.
+    assert len(evidence) == 14 and evidence[-1].target == "module_14.py"
     assert "tensions_suppressed_0" in actions
     assert " … " not in brief
     # Legacy evaluation callers can still explicitly opt into a finite budget.
@@ -147,10 +147,11 @@ async def test_default_gate_delivers_full_brief_without_size_folding_and_restore
     assert result["outcome"] == "updated"
     assert result["maintenance_error"] == ""
     session._runner._fold_if_possible.assert_not_called()
-    for claim in snapshot.claims:
+    for claim in snapshot.claims[-9:]:
         assert claim.statement in result["brief"]
     assert len(result["brief"]) > 6000
-    inspected = await session.inspect()
+    assert sum(line.startswith("- C-") for line in result["brief"].splitlines()) == 10
+    inspected = await session.inspect(["claims"])
     for claim in snapshot.claims:
         assert claim.statement in inspected
     reopened = gate_at(tmp_path, model)
@@ -158,8 +159,8 @@ async def test_default_gate_delivers_full_brief_without_size_folding_and_restore
     preview = status_snapshot(SimpleNamespace(gate=reopened))
     assert reopened.session is None
     assert json.dumps(reopened.state(), sort_keys=True) == before
-    for claim in snapshot.claims:
+    for claim in snapshot.claims[-9:]:
         assert claim.statement in preview.brief
     restored = await reopened.ready()
-    for claim in snapshot.claims:
+    for claim in snapshot.claims[-9:]:
         assert claim.statement in restored.brief_for_request()

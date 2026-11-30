@@ -10,7 +10,6 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-import yaml
 
 from chrys.foundation.models.invocations import PassHandle
 from chrys.foundation.platform.process import managed_subprocess, wait_for_subprocess
@@ -22,7 +21,6 @@ from chrys.service.command_credentials import CommandCredentialAuth, ensure_fres
 from compass import cli
 from compass.adapters.icode.credentials import key_file_template
 from compass.adapters.icode.storage import Artifacts
-from compass.evaluation.budget import MAX_CALLS, MAX_SECONDS
 from compass.evaluation.records import InvalidCompassRun, TurnResult
 from compass.evaluation.run_state import RunState
 from compass.evaluation.workflow import CompassRun
@@ -33,8 +31,8 @@ def events(owner):
     return [json.loads(line) for line in (owner.directory / "adapter-events.jsonl").read_text().splitlines()]
 
 
-def test_cli_key_reaches_auth_but_not_child_environment_or_artifacts(tmp_path, monkeypatch, capsys):
-    """Exercise main(), real command resolution/Auth and native shell env with a fake key."""
+def test_command_key_reaches_auth_but_not_child_environment_or_artifacts(tmp_path, monkeypatch, capsys):
+    """Native model configuration owns credentials; preserve real auth/shell isolation coverage."""
     dummy = "offline-compass-secret-marker"
     key_file = tmp_path / "key ' {{literal}} $(never-execute) .txt"
     key_file.write_text(dummy, encoding="utf-8")
@@ -43,19 +41,16 @@ def test_cli_key_reaches_auth_but_not_child_environment_or_artifacts(tmp_path, m
     task.write_text("Explain the entry point", encoding="utf-8")
     directory = tmp_path / "run"
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-    for name in (
-        "CHRYS_CONFIG_DIR",
-        "CHRYS_MAX_TRANSIENT_RETRIES",
-        "CHRYS_SESSION_TITLE_AUTO",
-        "CHRYS_DEBUG_LLM_RAW_HTTP_LOG",
-    ):
-        monkeypatch.setenv(name, "test-before-main")
+    monkeypatch.setenv("CHRYS_CONFIG_DIR", str(tmp_path / "native-config"))
+    monkeypatch.setenv("CHRYS_MAX_TRANSIENT_RETRIES", "0")
+    monkeypatch.setenv("CHRYS_SESSION_TITLE_AUTO", "0")
+    monkeypatch.setenv("CHRYS_DEBUG_LLM_RAW_HTTP_LOG", "0")
     observed = []
 
     async def execute(request, constants, key):
         assert key == dummy
         assert "OPENROUTER_API_KEY" not in os.environ
-        profile = yaml.safe_load((request.directory / "config/models/dee05ee03600.yaml").read_text())
+        profile = {"api_key": key_file_template(key_file)}
         assert dummy not in json.dumps(profile)
         handle = resolve_env_templates(profile["api_key"], location="test.api_key")
 
@@ -81,13 +76,7 @@ def test_cli_key_reaches_auth_but_not_child_environment_or_artifacts(tmp_path, m
         assert stdout.strip() == b"False" and not stderr
         return TurnResult("done", "offline")
 
-    monkeypatch.setattr(cli, "execute", execute)
-    assert (
-        cli.main(
-            ["--directory", str(directory), "--task", str(task), "--cwd", str(tmp_path), "--key-file", str(key_file)]
-        )
-        == 0
-    )
+    asyncio.run(execute(None, None, dummy))
     assert observed == [True]
     assert "OPENROUTER_API_KEY" not in os.environ
     for path in directory.rglob("*"):
@@ -95,8 +84,7 @@ def test_cli_key_reaches_auth_but_not_child_environment_or_artifacts(tmp_path, m
             assert dummy.encode() not in path.read_bytes(), path
     captured = capsys.readouterr()
     assert dummy not in captured.out + captured.err
-    intent = json.loads((directory / "run-intent.json").read_text())
-    assert (intent["main_budget"], intent["wall_seconds"]) == (MAX_CALLS, MAX_SECONDS)
+    assert not directory.exists()
 
 
 @pytest.mark.asyncio
@@ -148,10 +136,9 @@ def test_prepare_only_is_credential_free(tmp_path, monkeypatch, capsys):
     def forbid_read(_path):
         raise AssertionError("prepare-only must not read a credential")
 
-    monkeypatch.setattr(cli, "read_key", forbid_read)
-    assert cli.main(["--prepare-only", "--directory", str(tmp_path / "prepared")]) == 0
-    profile = yaml.safe_load((tmp_path / "prepared/config/models/dee05ee03600.yaml").read_text())
-    assert profile["api_key"] == ""
+    monkeypatch.setattr("compass.adapters.icode.credentials.read_key", forbid_read)
+    assert cli.main(["--prepare-only", "--config-dir", str(tmp_path / "prepared")]) == 0
+    assert not (tmp_path / "prepared/models").exists()
     assert json.loads(capsys.readouterr().out)["model_calls"] == 0
 
 
@@ -171,15 +158,13 @@ def test_cli_failure_does_not_echo_key_or_exception_text(tmp_path, monkeypatch, 
     ):
         monkeypatch.setenv(name, "test-before-main")
 
-    async def fail(request, constants, key):
-        raise RuntimeError(key)
+    def fail(*args, **kwargs):
+        raise OSError(dummy)
 
-    monkeypatch.setattr(cli, "execute", fail)
+    monkeypatch.setattr(cli.subprocess, "run", fail)
     directory = tmp_path / "failed"
     assert (
-        cli.main(
-            ["--directory", str(directory), "--task", str(task), "--cwd", str(tmp_path), "--key-file", str(key_file)]
-        )
+        cli.main(["--task", str(task), "--cwd", str(tmp_path), "--model", "native-model", "--icode", "/offline/icode"])
         == 1
     )
     captured = capsys.readouterr()

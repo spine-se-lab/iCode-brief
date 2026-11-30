@@ -26,12 +26,11 @@ if TYPE_CHECKING:
     from chrys.orchestration.engine.engine import AgentEngine
 
 _DESCRIPTION = msg("compass.command.view", fallback="View Compass status and Brief history")
-_MAINTAIN = msg("compass.command.update", fallback="Update task requirements and Brief")
 _MAN = msg(
     "compass.command.manual",
-    fallback="/compass checks requirements and Brief maintenance; core policy decides whether a model call is needed. /compass status opens read-only status and Brief history. Both are top-level command suggestions. Neither becomes a user task or marks the Brief as delivered.",
+    fallback="/compass status opens read-only status and Brief history. Use /compass check for a text report in chat, or /compass update brief to request maintenance through the agent.",
 )
-_USAGE = msg("compass.command.usage", fallback="Use /compass or /compass status.")
+_USAGE = msg("compass.command.usage", fallback="Use /compass status to open the status dialog.")
 _UNAVAILABLE = msg(
     "compass.command.unavailable",
     fallback="Compass is not enabled for this session. Enable the compass extension on the selected agent first.",
@@ -42,7 +41,7 @@ _CHANGED = msg(
 )
 _NO_TASK = msg(
     "compass.command.no_task",
-    fallback="Send a task to the agent first. /compass uses captured user input; the command itself is not a task.",
+    fallback="Send a task to the agent first. Compass uses captured user input; the dialog itself is not a task.",
 )
 _RUNNING = msg(
     "compass.command.running",
@@ -67,17 +66,9 @@ def command_definitions(action: Callable[[str], None]) -> tuple[SlashCommandDef,
     """Parallel top-level choices; typed arguments still use the same dispatcher."""
     return (
         SlashCommandDef(
-            "compass",
-            _MAINTAIN.bind(),
-            action=action,
-            allow_while_running=True,
-            synopsis="/compass [status]",
-            man_page=_MAN.bind(),
-        ),
-        SlashCommandDef(
             "compass status",
             _DESCRIPTION.bind(),
-            action=lambda arg: action("status"),
+            action=lambda arg: action("status" if not arg.strip() else "invalid-status-argument"),
             allow_while_running=True,
             synopsis="/compass status",
             man_page=_MAN.bind(),

@@ -200,8 +200,9 @@ async def test_gate_without_user_input_never_invents_task(tmp_path):
         await gate.aclose()
 
 
-def test_independent_evaluation_preparation_still_works_offline(tmp_path):
+def test_native_evaluation_preparation_still_works_offline(tmp_path):
     assert source_constants(SOURCE_ROOT)
-    directory = prepare(tmp_path)
-    assert (directory / "agents/CompassCode.yaml").is_file()
-    assert (directory / "models/dee05ee03600.yaml").is_file()
+    profile = prepare(tmp_path)
+    assert profile == tmp_path / "agents/CompassEval.yaml"
+    assert profile.is_file()
+    assert not (tmp_path / "models").exists()

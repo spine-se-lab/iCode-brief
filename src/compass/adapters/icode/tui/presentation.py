@@ -4,23 +4,29 @@ import re
 
 from rich.text import Text
 
-from compass.briefing.evidence import render_previously_read
 from compass.briefing.freshness import evidence_status
 from compass.briefing.policy import weak_requirements
-from compass.briefing.render import attention_lines, tension_lines
+from compass.briefing.render import attention_lines, claim_legend, claim_source_label, requirement_legend, tension_lines
 from compass.claims.models import ClaimSnapshot
 from compass.task_contract.extraction import requirement_entries
 
 from .details import DetailEntry
 
-_GROUNDING = {
-    "repo": "code-read",
-    "repo_test": "repo-test",
-    "new_test": "session-test",
-    "self_check": "self-check",
-    "agent_only": "agent-only",
-    "issue": "issue",
-}
+
+def section_legend(key, claims):
+    if key in {"requirements", "constraints"}:
+        return requirement_legend()
+    if key == "claims":
+        return claim_legend(claim_source_label(item) for item in claims.claims if item.id in claims.state.active_ids)
+    if key == "tensions":
+        return (
+            "Key: ↔ connects conflicting entries; R = requirement; K = constraint; C = Claim. Inspect before resolving."
+        )
+    if key == "attention":
+        return (
+            "Key: weak = insufficient current evidence, not failure; steps = recorded evidence steps, not elapsed time."
+        )
+    return ""
 
 
 def _entry(identity, title, summary, body, meta="", links=()):
@@ -37,16 +43,10 @@ def _entry(identity, title, summary, body, meta="", links=()):
 
 def _section_body(key, line):
     text = Text(line)
-    if key == "already-read":
-        text.append(
-            "\n\nCoverage counts distinct files with confirmed read ranges, not read calls or all file access. "
-            "Search hits, test execution and unrecognized shell reads do not prove full-file coverage. "
-            "This list and the model Brief include all tracked files."
-        )
     if key == "freshness":
         # Only the known core status labels, not arbitrary Evidence/user text.
         text.highlight_regex(
-            r"(?m)^(?:Recorded through|Pending window:|Claims marked stale:|"
+            r"(?m)^(?:Recorded through|Pending window:|Claims needing fresh observations:|"
             r"File-read freshness \(recorded tools only\)$)|(?<=; )(?:maintained through|pending)(?= )",
             style="bold",
         )
@@ -67,7 +67,7 @@ def brief_entries(goal, claims, evidence):
     state = claims.state
     current_step = max((item.sequence for item in evidence), default=0)
     active = {item.id: item for item in claims.claims if item.id in state.active_ids}
-    tensions = tension_lines(active, claims.conflict_notes)
+    tensions = tension_lines(active, claims.conflict_notes, requirements=requirement_entries(goal))
     coverage = state.requirement_coverage if state else {}
     contracts = requirement_entries(goal)
     contract_details = dict(
@@ -109,14 +109,22 @@ def brief_entries(goal, claims, evidence):
                 related_tensions = [line for line in tensions if identity in re.findall(r"\b[RK]\d+\b", line)]
                 if related_tensions:
                     body.append("\n\n").append("Tensions", style="bold").append("\n" + "\n".join(related_tensions))
-            entries.append(_entry(identity, identity, content, body, coverage_summary(item, compact=True), refs))
+            summary = content + (f" [{', '.join(refs)}]" if refs else "")
+            entries.append(
+                _entry(identity, identity, summary, body, "" if refs else coverage_summary(item, compact=True), refs)
+            )
         groups[key] = tuple(entries)
     for item in claims.claims:
         linked = tuple(identity for identity, row in coverage.items() if item.id in row.claim_ids)
-        body = Text().append("Claim", style="bold").append("\n  " + item.statement + "\n\n", style="none")
+        body = (
+            Text()
+            .append("Key:", style="bold")
+            .append(claim_legend((claim_source_label(item),))[4:] + "\n\n")
+            .append("Claim", style="bold")
+            .append("\n  " + item.statement + "\n\n", style="none")
+        )
         for separator, label, value in (
-            ("", "Source", _GROUNDING[item.grounding]),
-            ("    ", "Verdict", item.verdict),
+            ("", "Source", claim_source_label(item)),
             ("\n", "Kind", item.kind),
             ("    ", "Phase", item.phase or "(unknown)"),
             ("    ", "Step", str(item.created_step)),
@@ -147,15 +155,12 @@ def brief_entries(goal, claims, evidence):
             )
         )
         title = item.id + (" · tension" if item.conflicts_with else "")
-        if item.verdict in {"contradicted", "stale"}:
-            title += f" · {item.verdict}"
-        lookup[item.id] = _entry(
-            item.id, title, item.statement, body, f"{_GROUNDING[item.grounding]} · {item.verdict}", links
-        )
+        if item.needs_refresh:
+            title += " · needs fresh observations"
+        lookup[item.id] = _entry(item.id, title, item.statement, body, claim_source_label(item), links)
     groups["claims"] = tuple(lookup[item.id] for item in active.values())
     sections = {
         "tensions": (tensions, "Tension"),
-        "already-read": (render_previously_read(evidence, max_files=None), "Read coverage"),
         "attention": (attention_lines(claims, contracts, current_step=current_step), "Weak coverage"),
         "freshness": ((evidence_status(claims, evidence),), "Evidence status"),
     }

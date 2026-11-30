@@ -27,6 +27,7 @@ from chrys.kernel.exchanges import (
 )
 from chrys.kernel.middleware import ChatContext, ChatMiddleware, FunctionInvocationContext, FunctionMiddleware
 from chrys.service.agent_middleware.injection import InjectionMiddleware
+from chrys.service.tools.builtins.shell import _PIPEFAIL_SHELLS
 from compass.briefing.policy import DeliveryFacts, delivery_reason
 from compass.briefing.render import requirement_conflicts
 from compass.evaluation.budget import MAX_CALLS
@@ -91,6 +92,7 @@ async def capture(owner: RunState, messages: Sequence[Message], *, maintain: boo
                         result=item.result if isinstance(item.result, str) else dump(item.result),
                         failed=tool_result_metadata_failure_state(meta) is True or bool(item.exception),
                         exit_code=code,
+                        shell_pipefail=kind == "shell" and name in _PIPEFAIL_SHELLS,
                         working_dir=str(owner.cwd),
                         phase="icode",
                         tool_call_id=identity,

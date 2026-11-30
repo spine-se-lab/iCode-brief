@@ -1,4 +1,4 @@
-"""Native same-level Compass choices and typed update dispatch."""
+"""Native /compass status and its Update Brief button; text commands are shortcuts."""
 
 from unittest.mock import Mock
 
@@ -20,6 +20,7 @@ async def test_native_flat_compass_choices_and_typed_status(tmp_path, monkeypatc
         await host.run_until_final("Read this repository", timeout=10)
 
         class DisplayEngine(ShutdownOnlyEngine):
+            is_running = False
             session_id = host.engine.session_id
             session_dir = host.engine.session_dir
 
@@ -36,25 +37,33 @@ async def test_native_flat_compass_choices_and_typed_status(tmp_path, monkeypatc
             await pilot.press(*"/compass")
             menu = app._main_screen.query_one(SuggestionList)
             await pilot.pause()
-            assert [value for value in menu._values if value is not None] == ["compass", "compass status"]
-            await pilot.press("down", "enter")
+            assert [value for value in menu._values if value is not None] == ["compass status"]
+            await pilot.press("enter")
             await wait_for(lambda: isinstance(app.screen, CompassStatusDialog) and app.screen.is_mounted, pilot=pilot)
             assert not probe.prompts
-            await pilot.press("escape")
-            await pilot.press(*"/compass", "enter")
+            await pilot.click("#compass-maintain")
             await wait_for(
                 lambda: isinstance(app.screen, MaintenanceDialog) and app.screen.is_mounted and app.screen.finished,
                 pilot=pilot,
             )
             assert len(probe.extractions) == 1
             await pilot.press("escape")
-            await pilot.press(*"/compass", "enter")
+            await wait_for(
+                lambda: (
+                    isinstance(app.screen, CompassStatusDialog)
+                    and app.screen.is_mounted
+                    and not app.screen.query_one("#compass-maintain").has_class("-active")
+                ),
+                pilot=pilot,
+            )
+            await pilot.click("#compass-maintain")
             await wait_for(
                 lambda: isinstance(app.screen, MaintenanceDialog) and app.screen.is_mounted and app.screen.finished,
                 pilot=pilot,
             )
             assert len(probe.extractions) == 1
             await pilot.press("escape")
+            await pilot.press("escape")  # close the status dialog
             await pilot.press(*"/compass", "space", *"status", "enter")
             await wait_for(lambda: isinstance(app.screen, CompassStatusDialog) and app.screen.is_mounted, pilot=pilot)
             assert len(client.call_history) == 1
@@ -79,6 +88,7 @@ async def test_busy_maintenance_refused_but_status_remains_read_only(tmp_path, m
         assert not probe.prompts
         entries = command_definitions(Mock())
         assert all(entry.subcommands is None for entry in entries)
-        assert entries[1].allow_while_running
+        assert len(entries) == 1
+        assert entries[0].allow_while_running
     finally:
         await host.shutdown()

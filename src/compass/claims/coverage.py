@@ -9,10 +9,9 @@ from compass.claims.models import WEAK_COVERAGE_LEVELS, ClaimRecord, Requirement
 def is_weak_coverage(coverage: RequirementCoverage | None, claims: Mapping[str, ClaimRecord]) -> bool:
     """Reminder eligibility, separate from the historical provenance label.
 
-    Callers supply active claims. A supported test claim is evidence only for its
-    stated scope, not proof that the requirement is satisfied; explicit conflicts
-    remain a separate review signal. Unknown, refuted and stale claims cannot
-    suppress a reminder merely because they once cited a test.
+    Callers supply active claims. Test provenance is evidence only for the
+    stated scope, not proof that a requirement is satisfied. Conflicts and
+    observations invalidated by later changes remain review signals.
     """
     if coverage is None or coverage.level in WEAK_COVERAGE_LEVELS:
         return True
@@ -21,7 +20,10 @@ def is_weak_coverage(coverage: RequirementCoverage | None, claims: Mapping[str, 
         and claim.kind != "activity"
         and not claim.assumes_external_provision
         and claim.grounding in {"new_test", "repo_test"}
-        and claim.verdict == "supported"
+        and bool(claim.evidence_refs)
+        and not claim.needs_refresh
+        and not claim.conflicts_with
+        and not claim.superseded_by
         for claim_id in coverage.claim_ids
     )
 

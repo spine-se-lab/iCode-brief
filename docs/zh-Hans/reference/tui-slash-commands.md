@@ -85,3 +85,32 @@
 Skill 命令不属于 iCode 的内置命令。如果 Skill 名称与内置命令相同，内置命令优先。
 
 Skill 的安装和使用方法见[安装和使用 Skills](../guides/extensions/skills.md#使用-skill)。
+
+## Compass
+
+所选 Agent 启用 Compass 后，`/compass status` 打开只读状态和 Brief 历史弹窗。
+查看弹窗不会调用模型或发送 Brief；**Update Brief** 按钮会请求维护，可能调用所选模型。
+
+可选的 `compass.md` 提示词快捷命令支持 `/compass check`、`/compass check goal`、
+`/compass check claims`、`/compass check R1 C-001`、`/compass update goal <变更>`
+和 `/compass update brief`。将 `src/compass/adapters/icode/shortcuts/compass.md`
+安装到全局或工作区快捷命令目录后使用。这些命令先展开为提示词；提交后由 Agent 查询或更新
+Compass，并在会话中输出结果。查询已有记录不会重新运行项目测试。
+
+自动交付只在维护或更新发布新版本后，将该版 Brief 加入下一次符合条件的主模型请求。
+记录进入请求后，后续普通请求不会再追加同一版本；同一次请求失败重试时可以重带。
+Brief 加入请求副本，不新增 Messages 侧栏条目。历史记录和显式查询仍然保留。
+
+原生配置文件为 `<config_dir>/compass.json`：
+
+```json
+{
+  "brief_budget_chars": 15000,
+  "requirement_excerpt_chars": 80,
+  "claim_excerpt_chars": 160
+}
+```
+
+只有完整 Brief 超过总预算后，逐条摘录长度才生效；`brief_budget_chars` 设为 `null`
+可关闭总长度限制。完整记录仍可通过 `inspect_compass_brief` 查询。证据标签不代表任务完成。
+`review_compass_brief` 在结束前给出软审查提醒；没有 Brief 时直接跳过，不强制拦截提交。

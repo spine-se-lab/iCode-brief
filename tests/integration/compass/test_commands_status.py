@@ -142,13 +142,14 @@ async def test_status_dialog_groups_plain_text_and_escape(tmp_path, monkeypatch,
 
 
 @pytest.mark.asyncio
-async def test_native_registry_dispatches_both_commands_without_adding_user_turn(tmp_path, monkeypatch):
+async def test_native_ui_and_update_button_do_not_add_user_turn(tmp_path, monkeypatch):
     host, client, probe, _, _ = await host_for(tmp_path, monkeypatch, [MockResponse(text="done")])
     try:
         await host.run_until_final(ROOT_TASK, timeout=10)
         runtime = runtime_for(host)
 
         class DisplayEngine(ShutdownOnlyEngine):
+            is_running = False
             session_id = host.engine.session_id
             session_dir = host.engine.session_dir
 
@@ -167,14 +168,15 @@ async def test_native_registry_dispatches_both_commands_without_adding_user_turn
             main.query_one(InputBar).post_message(InputBar.UserSubmitted("/compass status"))
             await wait_for(lambda: isinstance(app.screen, CompassStatusDialog) and app.screen.is_mounted)
             assert probe.prompts == []
-            await pilot.press("escape")
-            main.query_one(InputBar).post_message(InputBar.UserSubmitted("/compass"))
+            await pilot.click("#compass-maintain")
             await wait_for(
                 lambda: isinstance(app.screen, MaintenanceDialog) and app.screen.is_mounted and app.screen.finished
             )
             assert len(probe.extractions) == 1
             assert len(client.call_history) == 1
             assert [item["text"] for item in runtime.gate.state()["compass_tools"]["user_inputs"]] == [ROOT_TASK]
+            await pilot.press("escape")
+            assert isinstance(app.screen, CompassStatusDialog)
             await pilot.press("escape")
             assert app.screen is main
     finally:

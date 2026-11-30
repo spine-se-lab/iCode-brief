@@ -20,7 +20,7 @@ from chrys.foundation.i18n.formatting import format_message
 from compass.adapters.icode.commands import CompassStatus
 
 from .details import DetailEntry, DetailLauncher, DetailScreen, EntryList
-from .presentation import brief_entries
+from .presentation import brief_entries, section_legend
 from .zones import BriefZones, ZoneSpec
 
 _TITLE = msg("compass.status.title", fallback="Compass status")
@@ -35,7 +35,6 @@ _REQUIREMENTS = msg("compass.status.requirements", fallback="Requirements")
 _CONSTRAINTS = msg("compass.status.constraints", fallback="Constraints")
 _CLAIMS = msg("compass.status.claims", fallback="Claims")
 _TENSIONS = msg("compass.status.tensions", fallback="Tensions")
-_ALREADY_READ = msg("compass.status.already_read", fallback="Already read")
 _WEAK_COVERAGE = msg("compass.status.weak_coverage", fallback="Weak coverage")
 _EVIDENCE_STATUS = msg("compass.status.evidence_status", fallback="Evidence status")
 _GROUPS = (
@@ -44,7 +43,6 @@ _GROUPS = (
     ("constraints", _CONSTRAINTS),
     ("claims", _CLAIMS),
     ("tensions", _TENSIONS),
-    ("already-read", _ALREADY_READ),
     ("attention", _WEAK_COVERAGE),
     ("freshness", _EVIDENCE_STATUS),
 )
@@ -106,6 +104,7 @@ class CompassStatusDialog(BaseDialog[None]):
         if key == "goal":
             yield VerticalScroll(Static(id="compass-goal-body"), id="compass-goal-scroll")
             return
+        yield Static(id=f"compass-{key}-legend", classes="compass-note")
         yield EntryList(id=f"compass-{key}-list")
         yield Static(text(_EMPTY), id=f"compass-{key}-empty")
 
@@ -146,6 +145,13 @@ class CompassStatusDialog(BaseDialog[None]):
             if key == "goal":
                 self.query_one("#compass-goal-body", Static).update(entries[0].body_text() if entries else text(_EMPTY))
                 continue
+            legend = self.query_one(f"#compass-{key}-legend", Static)
+            explanation = section_legend(key, self.snapshot.claim_snapshot)
+            key_text = literal(explanation)
+            if explanation.startswith("Key:"):
+                key_text.stylize("bold", 0, 4)
+            legend.update(key_text)
+            legend.display = bool(explanation)
             listing = self.query_one(f"#compass-{key}-list", EntryList)
             listing.set_entries(entries)
             listing.display = bool(entries)

@@ -85,3 +85,38 @@ For example, with a skill named `review` loaded:
 Skill commands are not built-in iCode commands. If a skill has the same name as a built-in command, the built-in command takes precedence.
 
 For instructions on installing and using skills, see [Install and use skills](../guides/extensions/skills.md#use-skills).
+
+## Compass
+
+When the selected agent enables Compass, `/compass status` opens its read-only
+status and Brief history dialog. Viewing it does not call a model or send a Brief.
+The **Update Brief** button requests maintenance and may call the selected model.
+
+The optional `compass.md` prompt shortcut supports `/compass check`,
+`/compass check goal`, `/compass check claims`, `/compass check R1 C-001`,
+`/compass update goal <change>` and `/compass update brief`. Install the template
+from `src/compass/adapters/icode/shortcuts/compass.md` in the global or workspace
+shortcut directory. These commands expand into a prompt; submit it for the agent
+to query or update Compass and report in chat. Queries do not rerun project tests.
+
+Automatic Brief delivery sends a newly published version on the next eligible
+main-model request. Once recorded as entering the request, the same version is
+not appended to later ordinary requests. Failed attempts of the same request may
+retry it. This uses a request-local copy, so it does not create Brief entries in
+the Messages sidebar. History and explicit inspection remain available.
+
+The native configuration file is `<config_dir>/compass.json`:
+
+```json
+{
+  "brief_budget_chars": 15000,
+  "requirement_excerpt_chars": 80,
+  "claim_excerpt_chars": 160
+}
+```
+
+Per-item excerpts apply only after the complete Brief exceeds the total budget.
+Set `brief_budget_chars` to `null` to disable the total limit. Full recorded details
+remain available through `inspect_compass_brief`; evidence labels describe
+support, not task completion. `review_compass_brief` provides an advisory review
+before finishing and skips when no Brief exists; it does not block submission.

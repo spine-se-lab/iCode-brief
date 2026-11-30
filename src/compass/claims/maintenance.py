@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Chrys. All rights reserved.
 
-"""LLM side-call that maintains evidence-grounded claims and bounded support verdicts."""
+"""LLM side-call that maintains evidence-grounded claims and explicit conflicts."""
 
 from __future__ import annotations
 
@@ -14,20 +14,19 @@ from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Final
+from uuid import uuid4
 
 from compass.briefing.render import render_active_brief_with_actions
 from compass.claims.coverage import CoverageRetraction, is_weak_coverage
 from compass.claims.models import (
     CLAIM_KINDS,
-    CLAIM_VERDICTS,
     MAX_CLAIM_STATEMENT_LENGTH,
-    ClaimRecord,
     ClaimSnapshot,
-    ClaimVerdict,
     evidence_id,
     grounding_counts,
     parse_claim_id,
     parse_evidence_id,
+    parse_requirement_check,
 )
 from compass.claims.store import (
     ClaimAugment,
@@ -46,6 +45,7 @@ from compass.events import ClaimsBriefOverflow, ClaimsUpdated
 from compass.events import MaintenanceFailed as Warning
 from compass.evidence.actions import is_test_command
 from compass.evidence.models import MAX_EVIDENCE_EXCERPT_LENGTH, evidence_excerpt
+from compass.model_calls.diagnostics import maintenance_id
 from compass.model_calls.policy import (
     CallSettings,
     ModelCallError,
@@ -117,15 +117,6 @@ _MAINTENANCE_RESPONSE_SCHEMA: Final[dict[str, Any]] = {
                         "items": {"type": "string", "pattern": r"^E-\d{3,}$"},
                     },
                     "evidence_digest": {"type": "string", "maxLength": 300},
-                    "verdict": {
-                        "type": "string",
-                        "enum": ["unverified", "supported", "contradicted"],
-                        "description": (
-                            "Whether the cited evidence directly supports or contradicts this exact statement. "
-                            "Use unverified when the relationship is not direct; stale is reserved for host-detected "
-                            "candidate changes."
-                        ),
-                    },
                     "assumes_external_provision": {
                         "type": "boolean",
                         "description": (
@@ -140,7 +131,6 @@ _MAINTENANCE_RESPONSE_SCHEMA: Final[dict[str, Any]] = {
                     "kind",
                     "evidence_refs",
                     "evidence_digest",
-                    "verdict",
                     "assumes_external_provision",
                 ],
             },
@@ -155,17 +145,13 @@ _MAINTENANCE_RESPONSE_SCHEMA: Final[dict[str, Any]] = {
                     "id": {"type": "string"},
                     "evidence_refs": {"type": "array", "items": {"type": "string"}},
                     "evidence_digest": {"type": "string", "maxLength": 300},
-                    "verdict": {
-                        "type": "string",
-                        "enum": ["unchanged", "unverified", "supported", "contradicted"],
-                    },
                 },
-                "required": ["id", "evidence_refs", "evidence_digest", "verdict"],
+                "required": ["id", "evidence_refs", "evidence_digest"],
             },
         },
         "merge": {
             "type": "array",
-            "description": "Lossless merges of active claims. Use an empty array when there are none.",
+            "description": "Consolidate compatible findings about one behavior, retaining material conditions and unresolved limits. References may be active C-IDs or <new:N> from this response; earlier summaries can be consolidated again. Original records and evidence remain in history.",
             "items": {
                 "type": "object",
                 "additionalProperties": False,
@@ -223,7 +209,7 @@ _MAINTENANCE_RESPONSE_SCHEMA: Final[dict[str, Any]] = {
         },
         "deactivate": {
             "type": "array",
-            "description": "Explicit corrections or current-state claims replaced by newer observed states. Usually empty.",
+            "description": "Explicit corrections or current-state claims replaced by newer same-condition observations. Use state_changed to replace an outdated result, preserving remaining failure scope.",
             "items": {
                 "type": "object",
                 "additionalProperties": False,
@@ -318,6 +304,19 @@ _REQUIREMENT_CHECK_SCHEMA: Final[dict[str, Any]] = {
                             "required": ["requirement_item", "claim_item", "relation"],
                         },
                     },
+                    "resolutions": {
+                        "type": "array",
+                        "maxItems": 5,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {
+                                key: {"type": "string"}
+                                for key in ("requirement_item", "evidence_id", "evidence_quote", "contract_quote")
+                            },
+                            "required": ["requirement_item", "evidence_id", "evidence_quote", "contract_quote"],
+                        },
+                    },
                     "verdict": {"type": "string", "enum": ["consistent", "inconsistent", "reading_differs"]},
                     "incompatibility": {"type": "string", "maxLength": 240},
                     "requirement_excerpt": {"type": "string", "maxLength": 80},
@@ -352,6 +351,8 @@ a relation:
   broader type. Only mark different when the supplied text rules out compatibility.
 - not_stated: the claim says nothing about this item. A claim about another part of the work says nothing about
   this item; that is not_stated, never different.
+Use exact source spans for each requirement_item and each nonempty claim_item; use an empty claim_item for
+not_stated. Preserve the specific condition or lifecycle phase, not just a generic label such as "coverage".
 Shared words alone do not establish shared behavior. Check the exact public object/entry point,
 input condition, lifecycle phase, and observable result. A requirement applying to every case also
 applies to an explicitly described special case unless its own text exempts that case.
@@ -371,6 +372,13 @@ Missing coverage, unknown implementation details and differing wording are not p
 Compare only the described behavior with the text. Do not judge whether the code works, and do not guess what
 tests expect. In requirement_excerpt and claim_excerpt quote the most important pair you compared, at most 80
 characters each.
+For supplied pending_items, do not equate restating a clause, superseding a Claim, a commit, or an unrelated
+passing suite with resolving the condition. Optional resolutions must name the exact pending requirement_item,
+an evidence_id and verbatim evidence_quote showing a same-condition check or a contract-backed explanation,
+and a verbatim contract_quote from that requirement. The observation must establish the relevant input,
+expected/actual result or explain the interpretation. For self-written/changed tests, verify that the expectation
+follows the original contract, not the implementation output. If these are absent or ambiguous, return no
+resolution. Quoting evidence authenticates its source, not its semantic sufficiency; remain conservative.
 Return the JSON instance only, one row per pair, matching the supplied response schema.
 Schema metadata (type, title, properties, additionalProperties) are NOT instance fields.
 """
@@ -405,7 +413,7 @@ Rules:
   with its E-ID and a conflict between the two claims whose note quotes both. Without evidence either way, keep
   the stated claim unverified; that is not a conflict.
 - Agent statements are reports, not tool Evidence. Without direct tool support use kind=stated,
-  verdict=unverified and evidence_refs=[]; never invent an Evidence reference for a statement.
+  evidence_refs=[]; never invent an Evidence reference for a statement.
 - Do not turn pure plans or progress narration ("I will inspect", "next I will implement") into claims.
   Preserve concrete implementation assumptions and completion assertions that can affect later decisions.
   A window containing only plans may correctly produce no new claims; do not invent facts to fill it.
@@ -413,7 +421,8 @@ Rules:
   absence from a file or reply. Do not claim missing implementation from an incomplete read.
 - A pipeline's exit_code describes the whole shell command, not necessarily the test runner.
   test_exit_status_proven=false means a test attempt only; exit zero must not be called a passing test.
-- A claim must name the scope it was checked under (which inputs, which test, which file range).
+- A claim must name its public behavior and checked scope at a useful level (input class, test origin, remaining gap).
+  Exact routine inputs, test commands and file ranges remain in the referenced evidence; do not copy them all into the statement.
 - Preserve explicit implementation scope decisions and exclusions ("only this entry point", "other paths unchanged")
   as unverified stated claims unless direct evidence establishes that exact scope. Do not rewrite a broad public
   requirement to match an agent's narrower implementation or call its self-chosen interpretation a user constraint.
@@ -478,11 +487,41 @@ Rules:
   verdict=compatible and put the evidence-grounded reason in resolution. Never silently resolve a tension; an omitted
   pair leaves its previous conflict state unchanged.
 - Do not declare the task done or the fix verified unless the agent explicitly ran a test that says so; then state exactly which tests ran and their result.
-- Prefer merging claims that share the same subject and evidence into one sentence, only if nothing is lost.
+- Maintain a small set of evolving conclusions about the task's behaviors and unresolved problems.
+  A maintenance window is NOT a milestone and creates no obligation to add a Claim. Usually zero to two
+  new findings suffice; five is a ceiling, never a target. A new read, edit, input example or repeat run alone
+  does not deserve another Claim. Keep useful incomplete findings and failures promptly; do not wait for task completion.
+- Before creating a Claim, identify the existing conclusion for the same behavior/problem:
+  * unchanged proposition and scope: augment its evidence, with no new Claim;
+  * a changed result: create the updated conclusion and explicitly replace the old current-state Claim using
+    state_changed with the later same-condition evidence. Carry any remaining failed/unchecked scope forward;
+  * compatible additional scenarios: one combined conclusion stating what is established and what remains open.
+    Use merge on the existing C-ID and <new:N> for a new scoped observation from this response. Existing
+    merged summaries may be merged again. Coverage may reference those source IDs; the host transfers it.
+  * a genuinely different behavior, material decision or independent failure: a separate Claim.
+  Shared topic alone is not enough to merge; preserve different outcomes and source/verification limits explicitly.
+- Write a Claim as: behavior/problem — current result; material limitation. Summarize checked input classes,
+  not a catalogue of literal inputs and dumps. Full commands, paths, line counts, commit hashes, intermediate
+  debugging steps and exact case data belong in evidence_digest or cited Evidence. Keep a public API name or
+  precise input/expected/actual condition in the statement only when it is necessary to distinguish a contract
+  violation, conflicting interpretation or unresolved failure. Preserve those exceptions even if the statement is longer.
+- Examples of granularity (illustrative, not findings to copy):
+  BAD: three Claims listing three successful file-upload inputs and their response strings.
+  BETTER: 'File upload preserves content for the checked text and binary inputs; only one-off
+  scripts have exercised these cases.' Cite each case's evidence without implying all nested inputs work.
+  BAD: a new Claim on every test rerun, with command/path/commit details.
+  BETTER: update the existing test conclusion with the latest observed result and its origin; retain the original
+  failure separately when the input/assertion changed rather than the behavior being fixed.
+  GOOD unresolved finding: 'Upload error handling remains unverified for the original failing request:
+  the test passed only after its input changed.' Keep the old/new exact conditions in the evidence and review details.
+- Consolidation shortens the presentation, not the preserved history. Remove duplicate wording and routine case
+  detail, not material negations, assumptions, independent failures, source distinctions or unchecked scope.
+  A broad pass cannot absorb a narrower unresolved failure unless that limitation remains explicit in the conclusion.
 - user_messages are actual user inputs with source identities, not tool evidence. Consider follow-up constraints
   when interpreting claims, but a question does not replace the task or retract existing R/K links. Do not invent
   new requirement IDs outside the provided task contract; task reconstruction is a separate explicit operation.
-- Current claims are for deduplication and contradiction checking, not evidence for a new claim. For new_claims,
+- Current claims are for deduplication, consolidation and contradiction checking, not new tool evidence.
+  Compatible recorded conclusions may be consolidated through merge; cite their C-IDs, not unseen E-IDs. For new_claims,
   augment, and deactivate, cite only allowed_evidence_refs: evidence_delta plus actually supplied retrieved_evidence.
   Never copy unseen historical evidence IDs from current claims.
 - Before summarizing, compare original excerpts in evidence_delta AND retrieved_evidence with each other, existing
@@ -498,14 +537,13 @@ Rules:
   that the conflict is resolved. A raw_path without its supplied content is not read evidence.
 - When phase_output or agent text proposes a concrete value (an API key name, a mapping, a default, an enum choice, a list of fields, a file path) that the implementation depends on, emit a claim with kind="stated"; group the values of one decision into one claim. If the agent itself said it had no evidence, or the only support is the agent's recollection, put the phrase "no repository evidence" in evidence_digest.
 - Never write "verified" or "confirmed" in a statement unless evidence_refs contain the read/grep/test that verified it.
-- verdict is independent of grounding and tool execution outcome. `outcome=ok` only means the tool completed; it does
-  not prove the statement. Use verdict=supported only when an allowed evidence item directly entails the exact claim,
-  and verdict=contradicted only when it directly refutes the exact claim. Otherwise use unverified. Never emit stale;
-  stale is host-owned after a later relevant candidate change. For augment use unchanged unless the newly cited direct
-  evidence changes the existing claim's support state.
-- A claim about a test or script result must say which kind it was: "repository-original test <path>",
-  "newly-added test <path>", or "self-written one-off script <path>", and the exact pass/fail counts. Never
-  describe a newly-added test as repository-original, or a one-off script as verification of the task.
+- Tool outcome only describes execution, not truth. Cite evidence for the exact statement and preserve
+  counterevidence as scoped observations/conflicts. needs_refresh is host-owned after relevant changes;
+  never emit or clear it. An augment can refresh a claim only by citing a later recorded observation.
+- A claim about a test or script result must state its origin (repository-original test, newly-added test,
+  or self-written one-off script) and the exact observed pass/fail counts. Keep exact paths, command and cwd
+  in evidence_digest; include them in the statement only if needed to distinguish scope. Never describe
+  a newly-added test as repository-original, or a one-off script as verification of the task.
 - For shell verification, missing exit_code is unverified, not exit zero. Scope the result to its command and
   working_dir; a successful unrelated check does not resolve a package build/test failure. A check before the
   last relevant source or dependency change does not verify the current candidate.
@@ -515,6 +553,13 @@ Rules:
 - Never list an assumption claim in requirement_coverage. A requirement is only addressed by claims about what the repository or a test actually shows.
 - Do NOT create a claim for: a file or directory merely existing; a class/function being at line N; what a module imports; how many lines a file or script has; that a file was read. These stay in evidence. Create a claim only when the fact would change a later decision (which pattern to copy, which field names to use, what a test showed, what the issue requires).
 - To reference a claim created in this same response, use "<new:i>" where i is its 0-based index in new_claims. Merge entries cannot be referenced this way.
+- pending_maintenance_operations records rejected proposals, not facts. Correct only with supplied evidence; never invent support just to satisfy validation. Unresolved rows remain visible and do not prevent later evidence processing.
+  For a rejected new_claims assertion, resubmit the same statement/kind with corrected E-IDs and digest when
+  supplied evidence supports it; a validated correction closes that rejection. C-IDs are Claims, never E-IDs.
+  For state_changed, cite a newer observation shared with the successor, not the old baseline result.
+  Historical <new:i> placeholders belong to their original response: use new_claim_bindings for an existing
+  successor or a fresh placeholder for THIS response. Do not retire a correctly scoped historical baseline
+  merely because the current candidate changed. If no justified repair exists, leave the rejection pending.
 - current_requirement_coverage is the existing link graph. Preserve it across maintenance windows.
 - requirement_coverage adds links to claims (existing or <new:i>) addressing the same field, behavior or artifact.
   This is relevance, NOT satisfaction. Empty covered_by or omitted rows mean NO CHANGE to existing links.
@@ -522,7 +567,7 @@ Rules:
 - coverage_retractions removes one existing link only when new evidence shows the association itself was wrong.
   Specify requirement_id, claim_id, a concrete reason and evidence_refs from evidence_delta (not retrieved history).
   Missing new evidence, a different phase, or not mentioning a claim this round is NOT a reason to unlink it.
-  Contradictory or stale evidence changes verdict/tension, not relevance. Never add and retract the same pair.
+  Contradictory or stale evidence requires rechecking or a tension, not removal of relevance. Never add and retract the same pair.
   The host handles Claim merges/deactivation. Do not invent claims to fill coverage.
 - Return the JSON object immediately. Do not output analysis, prose, or Markdown fences.
 - Every top-level array and every object field in the schema is required. Use [] for an operation with no entries and "" for an optional string with no value.
@@ -581,9 +626,18 @@ class ClaimMaintenance:
                 before = self._store.snapshot().state.revision
                 if conversation_batches is not None:
                     kwargs["agent_statements"], kwargs["user_messages"] = conversation_batches()
-                latest = await self._maintain_batch(client, phase=phase, **kwargs)
+                token = maintenance_id.set(uuid4().hex)
+                try:
+                    latest = await self._maintain_batch(client, phase=phase, **kwargs)
+                finally:
+                    maintenance_id.reset(token)
                 state = self._store.snapshot().state
-                if not state.last_maintenance_ok or state.revision <= before or time.monotonic() >= self._deadline:
+                if (
+                    kwargs.get("recover_pending")
+                    or not state.last_maintenance_ok
+                    or state.revision <= before
+                    or time.monotonic() >= self._deadline
+                ):
                     break
                 if not any(item.sequence > state.processed_evidence_seq for item in self._evidence.snapshot()):
                     if conversation_batches is None or not any(conversation_batches()):
@@ -610,6 +664,7 @@ class ClaimMaintenance:
         mechanical_requirement_coverage: Mapping[str, tuple[str, ...]] | None = None,
         model_name: str = "",
         on_conversation_committed=None,
+        recover_pending: tuple[str, ...] = (),
     ) -> str | None:
         """Maintain pending evidence and return a new Brief, or ``None`` on failure/no work."""
         async with self._lock:
@@ -651,6 +706,7 @@ class ClaimMaintenance:
                 and not agent_statements
                 and not user_messages
                 and not reassess_requirements
+                and not recover_pending
             ):
                 return None
 
@@ -695,6 +751,7 @@ class ClaimMaintenance:
                     fold_scope="",
                     stage_end=stage_end,
                     required_assessment=requirement_ids if reassess_requirements else frozenset(),
+                    recover_pending=recover_pending,
                 )
                 if stage_end and mechanical_requirement_coverage:
                     coverage = dict(delta.requirement_coverage)
@@ -714,6 +771,8 @@ class ClaimMaintenance:
                     maintenance_complete=maintenance_complete,
                     repo_path=repo_path,
                     has_agent_statements=bool(agent_statements),
+                    isolate_invalid=True,
+                    required_assessment=requirement_ids if reassess_requirements else frozenset(),
                 )
                 maintenance_committed = True
                 if on_conversation_committed is not None:
@@ -904,10 +963,7 @@ class ClaimMaintenance:
                 allowed = {
                     item.id
                     for item in self._store.active_claims()
-                    if item.phase == fold_scope
-                    and item.kind == "observation"
-                    and item.grounding != "agent_only"
-                    and not item.supporting_claim_ids
+                    if item.phase == fold_scope and item.kind == "observation" and item.grounding != "agent_only"
                 }
                 fold = replace(
                     fold,
@@ -938,19 +994,18 @@ class ClaimMaintenance:
                 if fold.merge and result.rejected_merges == len(fold.merge):
                     logger.warning("Claim fold produced no valid reducing merge; keeping active claims")
                 snapshot = result.snapshot
-        except Exception:
+        except Exception as exc:
+            await self._bus.publish(
+                Warning(
+                    code="claim_fold_failed",
+                    session_id=self._session_id,
+                    step=end_step,
+                    error=type(exc).__name__,
+                    detail=str(exc),
+                )
+            )
             logger.warning("Claim fold failed; emitting the complete active Brief", exc_info=True)
 
-        if len(snapshot.state.active_ids) > self._max_active_claims:
-            snapshot = await self._mechanical_fold(
-                phase=phase,
-                evidence_delta=evidence_delta,
-                end_sequence=end_sequence,
-                end_step=end_step,
-                brief_renderer=brief_renderer,
-                append_brief=append_brief,
-                repo_path=repo_path,
-            )
         brief = snapshot.latest_brief
         if (self._brief_budget_chars is not None and len(brief) > self._brief_budget_chars) or len(
             snapshot.state.active_ids
@@ -961,61 +1016,6 @@ class ClaimMaintenance:
                 len(snapshot.state.active_ids),
             )
         return brief
-
-    async def _mechanical_fold(
-        self,
-        *,
-        phase: str,
-        evidence_delta: tuple[EvidenceRecord, ...],
-        end_sequence: int,
-        end_step: int,
-        brief_renderer: Callable[[ClaimSnapshot], str],
-        append_brief: bool,
-        repo_path: str,
-    ) -> ClaimSnapshot:
-        snapshot = self._store.snapshot()
-        candidates = [
-            item
-            for item in self._store.active_claims()
-            if item.kind == "observation"
-            and item.grounding == "repo"
-            and not item.supporting_claim_ids
-            and not item.conflicts_with
-        ]
-        if len(candidates) < 2:
-            return snapshot
-        oldest_phase = min(candidates, key=lambda item: parse_claim_id(item.id) or 0).phase
-        selected = [item for item in candidates if item.phase == oldest_phase]
-        if len(selected) < 2:
-            return snapshot
-        statement = _mechanical_merge_statement(oldest_phase, selected)
-        result = await self._store.commit(
-            ClaimDelta(merge=(ClaimMerge(statement, tuple(item.id for item in selected)),)),
-            phase=phase,
-            evidence_delta_ids=frozenset(evidence_id(item.sequence) for item in evidence_delta),
-            processed_evidence_seq=end_sequence,
-            processed_step=end_step,
-            brief_renderer=brief_renderer,
-            append_brief=append_brief,
-            repo_path=repo_path,
-        )
-        if result.rejected_merges:
-            return snapshot
-        logger.info(
-            "claims: mechanical fold phase=%s children=%s",
-            oldest_phase or "unknown",
-            ",".join(item.id for item in selected),
-        )
-        await self._bus.publish(
-            ClaimsBriefOverflow(
-                phase=phase,
-                brief_chars=len(result.snapshot.latest_brief),
-                active_count=len(result.snapshot.state.active_ids),
-                actions=("mechanical_fold",),
-                session_id=self._session_id,
-            )
-        )
-        return result.snapshot
 
     def _render_for_budget(
         self,
@@ -1105,6 +1105,36 @@ class ClaimMaintenance:
                 for rid, cid in pairs
             ],
         }
+        # Reuse this existing comparison call; no additional review model request.
+        observations = {evidence_id(e.sequence): e for e in self._evidence.snapshot()}
+        quoted_evidence = {}
+        for pair in payload["pairs"]:
+            pair["pending_items"] = list(
+                dict.fromkeys(
+                    req
+                    for check in snapshot.state.requirement_checks
+                    if check.requirement_id == pair["requirement_id"]
+                    and check.requirement_text == texts[pair["requirement_id"]]
+                    for req, _, relation in check.items
+                    if relation in {"not_stated", "reading_differs"}
+                )
+            )
+            pair["evidence"] = []
+            for ref in records[pair["claim_id"]].evidence_refs[-4:]:
+                evidence = observations.get(ref)
+                if evidence is None:
+                    continue
+                excerpt = evidence.excerpt[:2000]
+                quoted_evidence[ref] = excerpt
+                pair["evidence"].append(
+                    {
+                        "id": ref,
+                        "kind": evidence.kind,
+                        "outcome": evidence.outcome,
+                        "action": (evidence.action_input or evidence.target)[:500],
+                        "excerpt": excerpt,
+                    }
+                )
         schema = deepcopy(_REQUIREMENT_CHECK_SCHEMA)
         schema["properties"]["checks"]["maxItems"] = len(pairs)
 
@@ -1131,14 +1161,81 @@ class ClaimMaintenance:
                 settings=self._call_settings,
                 deadline=self._deadline or None,
             )
-        except Exception:
+        except Exception as exc:
+            await self._bus.publish(
+                Warning(
+                    code="requirement_check_failed",
+                    session_id=self._session_id,
+                    step=end_step,
+                    error=type(exc).__name__,
+                    detail=str(exc),
+                )
+            )
             logger.warning("Requirement check failed; committed claims are unchanged", exc_info=True)
             return
         allowed = set(pairs)
         rows = []
+        comparisons = {}
         for row in checks:
             if not isinstance(row, dict) or (row.get("requirement_id"), row.get("claim_id")) not in allowed:
                 continue
+            rid, cid = row["requirement_id"], row["claim_id"]
+            items = row.get("items")
+            if isinstance(items, list) and all(isinstance(item, dict) for item in items):
+                quoted_items = []
+                for item in items:
+                    req_quote, claim_quote, relation = (
+                        item.get("requirement_item"),
+                        item.get("claim_item"),
+                        item.get("relation"),
+                    )
+                    if relation == "not_stated":
+                        # Absence has no Claim quote. Older responses paraphrase
+                        # items: only fall back to a verbatim requirement excerpt.
+                        claim_quote = ""
+                        if not _source_quote(req_quote, texts[rid]):
+                            req_quote = row.get("requirement_excerpt")
+                    quoted_items.append((req_quote, claim_quote, relation))
+                if row.get("verdict") == "reading_differs":
+                    quoted_items.append((row.get("requirement_excerpt"), row.get("claim_excerpt"), "reading_differs"))
+                comparison = parse_requirement_check(
+                    {
+                        "requirement_id": rid,
+                        "claim_id": cid,
+                        "requirement_text": texts[rid],
+                        "claim_statement": records[cid].statement,
+                        "items": quoted_items,
+                    }
+                )
+                if comparison is not None and row.get("verdict") in {"consistent", "inconsistent", "reading_differs"}:
+                    resolutions = []
+                    pending = next(
+                        p["pending_items"]
+                        for p in payload["pairs"]
+                        if p["requirement_id"] == rid and p["claim_id"] == cid
+                    )
+                    for resolution in (
+                        row.get("resolutions", ()) if isinstance(row.get("resolutions", ()), list) else ()
+                    ):
+                        if not isinstance(resolution, dict):
+                            continue
+                        req, ref, quote, basis = (
+                            resolution.get(k)
+                            for k in ("requirement_item", "evidence_id", "evidence_quote", "contract_quote")
+                        )
+                        evidence = observations.get(ref) if isinstance(ref, str) else None
+                        if (
+                            req in pending
+                            and ref in records[cid].evidence_refs
+                            and evidence is not None
+                            and evidence.outcome == "ok"
+                            and evidence.kind in {"test", "observation"}
+                            and _source_quote(quote, quoted_evidence.get(ref, ""))
+                            and _source_quote(basis, texts[rid])
+                        ):
+                            resolutions.append((req, ref, quote, basis))
+                    comparison = replace(comparison, checked_sequence=end_sequence, resolutions=tuple(resolutions))
+                    comparisons.setdefault((rid, cid), comparison)
             if row.get("verdict") != "inconsistent" or not isinstance(row.get("incompatibility"), str):
                 continue
             if not row["incompatibility"].strip():
@@ -1161,11 +1258,11 @@ class ClaimMaintenance:
                     claim_excerpt=claim_quote,
                 )
             )
-        if not rows:
+        if not rows and not comparisons:
             return
         try:
             await self._store.commit(
-                ClaimDelta(contradiction_scan=tuple(rows)),
+                ClaimDelta(contradiction_scan=tuple(rows), requirement_checks=tuple(comparisons.values())),
                 phase=phase,
                 evidence_delta_ids=frozenset(evidence_id(item.sequence) for item in evidence_delta),
                 processed_evidence_seq=end_sequence,
@@ -1175,7 +1272,16 @@ class ClaimMaintenance:
                 requirement_ids=frozenset(rid for rid, _ in requirements),
                 repo_path=repo_path,
             )
-        except ClaimCommitError, OSError:
+        except (ClaimCommitError, OSError) as exc:
+            await self._bus.publish(
+                Warning(
+                    code="requirement_check_commit_failed",
+                    session_id=self._session_id,
+                    step=end_step,
+                    error=type(exc).__name__,
+                    detail=str(exc),
+                )
+            )
             logger.warning("Requirement check tensions could not be committed", exc_info=True)
 
     def _first_change_step(self) -> int:
@@ -1209,11 +1315,23 @@ class ClaimMaintenance:
         paths = frozenset().union(*(_retrieval_paths(item) for item in delta))
         delta_ids = {item.sequence for item in delta}
 
+        pending_refs = set()
+        for row in self._store.snapshot().state.maintenance_rejections:
+            if not row.get("resolved_revision"):
+                pending_refs.update(re.findall(r"E-\d+", json.dumps(row.get("payload"))))
+                # Repair needs both sides of a rejected replacement, not just
+                # the (possibly wrong) proposed Evidence IDs.
+                claim_refs = set(re.findall(r"C-\d+", json.dumps(row.get("payload"))))
+                claim_refs.update(row.get("new_claim_bindings", {}).values())
+                for claim in self._store.snapshot().claims:
+                    if claim.id in claim_refs:
+                        pending_refs.update(claim.evidence_refs)
+
         def rank(item: EvidenceRecord) -> tuple[int, int]:
             tokens = _contradiction_tokens(_evidence_search_text(item))
             shared = max((len(tokens & query) for query in queries), default=0)
             same_path = bool(paths & _retrieval_paths(item))
-            return int(same_path), shared
+            return 2 if evidence_id(item.sequence) in pending_refs else int(same_path), shared
 
         history = [item for item in evidence if item.sequence <= processed_sequence and item.sequence not in delta_ids]
         ranked = sorted(
@@ -1257,6 +1375,7 @@ class ClaimMaintenance:
         stage_end: bool,
         user_messages: tuple[dict, ...] = (),
         required_assessment: frozenset[str] = frozenset(),
+        recover_pending: tuple[str, ...] = (),
     ) -> ClaimDelta:
         goal = self._goal.snapshot()
         prompt = _build_prompt(
@@ -1273,6 +1392,15 @@ class ClaimMaintenance:
             stage_end=stage_end,
             first_change_step=self._first_change_step(),
         )
+        if recover_pending:
+            prompt = (
+                "Dedicated bounded recovery of rejected operations: " + ", ".join(recover_pending) + ". "
+                "Inspect each pending payload, exact rejection reason, new_claim_bindings and supplied Evidence. "
+                "Submit a corrected operation only when justified; use the committed C-ID instead of an old <new:i>. "
+                "Do not invent Evidence, repeat already saved additions, or weaken validation. "
+                "If supplied evidence cannot justify repair, leave the operation pending and return empty updates. "
+                "This is a maintenance repair, not a new task or a completion verdict.\n" + prompt
+            )
         response_schema = deepcopy(_MAINTENANCE_RESPONSE_SCHEMA)
         if required_assessment:
             prompt = (
@@ -1314,8 +1442,6 @@ class ClaimMaintenance:
                     len(delta.contradiction_scan) - len(scan),
                 )
                 delta = replace(delta, contradiction_scan=scan)
-            if required_assessment:
-                _validate_requirement_assessment(delta, required_assessment, snapshot)
             return delta
 
         return await structured_call(
@@ -1412,7 +1538,7 @@ def _validate_requirement_assessment(delta: ClaimDelta, required: frozenset[str]
     # complete assessment must not silently lose those rows and report success.
     active = set(snapshot.state.active_ids)
     active.difference_update(item.id for item in delta.deactivate)
-    active.difference_update(ref for item in delta.merge for ref in item.supporting_claim_ids)
+    # Merge sources remain valid coverage aliases; Store transfers them to the new summary.
     valid = active | {f"<new:{index}>" for index in range(len(delta.new_claims))}
     if any(ref not in valid for _, refs in delta.requirement_coverage for ref in refs):
         raise ResponseSchemaError("requirement_coverage.covered_by", "active_or_new_claim_reference")
@@ -1546,7 +1672,6 @@ def _build_prompt(
         for item in snapshot.claims
         if item.id in active
         and item.kind != "activity"
-        and (not fold_only or not item.supporting_claim_ids)
         and (
             not fold_scope
             or (item.phase == fold_scope and item.kind == "observation" and item.grounding != "agent_only")
@@ -1564,13 +1689,18 @@ def _build_prompt(
             ],
             "requirements": [{"id": requirement_id, "content": content} for requirement_id, content in requirements],
         },
+        "pending_maintenance_operations": [
+            row for row in snapshot.state.maintenance_rejections if not row.get("resolved_revision")
+        ],
         "current_claims": [
             {
                 "id": item.id,
                 "statement": item.statement,
                 "kind": item.kind,
                 "grounding": item.grounding,
-                "verdict": item.verdict,
+                "needs_refresh": item.needs_refresh,
+                "evidence_refs": list(item.evidence_refs),
+                "created_step": item.created_step,
                 "supporting_claim_ids": list(item.supporting_claim_ids),
                 "conflicts_with": list(item.conflicts_with),
             }
@@ -1584,9 +1714,8 @@ def _build_prompt(
             {
                 "id": item.id,
                 "statement": item.statement,
-                "verdict": item.verdict,
                 "supporting_claim_ids": list(item.supporting_claim_ids),
-                "note": "[merged] read-only; do not merge again",
+                "note": "Earlier summary; may merge with compatible new findings. All original sources remain inspectable.",
             }
             for item in merged_claims
         ],
@@ -1622,13 +1751,30 @@ def _build_prompt(
         )
     elif fold_only:
         fold_rule = (
-            "FOLD ONLY: emit only lossless merge operations; operation arrays must otherwise be empty. Always fill "
-            "contradiction_scan."
+            "FOLD ONLY: consolidate the supplied current Claims into concise behavior/problem conclusions. "
+            "Group repeated checks and compatible observations about the same public behavior, using R/K "
+            "associations as hints, not proof of equivalence. Each merged statement should say what is established "
+            "and what is still unresolved, in one short paragraph. Retain meaningful input classes, test origin, "
+            "temporal changes, independent failures and limitations. Routine literal inputs, paths, commands, "
+            "line counts and intermediate debugging steps remain available in the original Claims and Evidence; "
+            "do not repeat their catalogue. Do not merge incompatible claims, mix assumptions with observations, "
+            "or imply an untested general guarantee. Existing merged summaries can participate again. "
+            "Aim for a small set of feature conclusions; keeping distinct problems is more important than a count. "
+            "Emit only merge operations and any justified contradiction_scan; other arrays must be empty."
         )
     else:
         fold_rule = (
-            "Create or augment only claims grounded in supplied evidence_delta, retrieved_evidence or explicit agent "
-            "text. Preserve counterevidence and temporal scope before assigning a support verdict."
+            "Maintain the current behavior conclusions, not a log of this window. First compare each finding with "
+            "current_claims AND merged_claims. Repeated evidence for the same conclusion belongs in augment, not "
+            "new_claims. Additional compatible cases belong in ONE concise merge of the existing C-ID and a "
+            "<new:N> observation from this response. Replace a changed same-condition result with state_changed. "
+            "Use new standalone Claims only for independent behavior, decisions or unresolved problems. "
+            "Consolidate existing duplicates when material outcomes and limitations can all be retained. "
+            "State the behavior, result and material gap in ordinary language; avoid literal input catalogues, "
+            "method internals, file ranges, command transcripts and line counts. Leave routine details in Evidence. "
+            "Usually zero to two new findings are enough; do not emit five just because five actions occurred. "
+            "Keep independent failures and scope-changing test edits explicit, even if that requires more findings. "
+            "Ground new observations only in supplied evidence_delta/retrieved_evidence; do not invent evidence."
         )
     if stage_end:
         fold_rule += (
@@ -1664,7 +1810,7 @@ def _evidence_payload(item: EvidenceRecord) -> dict[str, object]:
         "read_full": item.read_full,
         "excerpt_truncated": bool(item.raw_path) or len(item.excerpt) >= MAX_EVIDENCE_EXCERPT_LENGTH,
         "test_exit_status_proven": item.exit_code is not None
-        and (item.tool_kind != "shell" or is_test_command(item.target)),
+        and (item.tool_kind != "shell" or item.action_class in {"test", "new_test"} or is_test_command(item.target)),
         "raw_path": item.raw_path,
     }
 
@@ -1769,7 +1915,7 @@ def _requirement_check_pairs(
         if cid in records
         and cid in active
         and records[cid].kind != "activity"
-        and records[cid].verdict != "stale"
+        and not records[cid].needs_refresh
         and not records[cid].superseded_by
         and (records[cid].kind == "stated" or 0 < first_change_step <= records[cid].created_step)
     ]
@@ -1880,29 +2026,15 @@ def _new_claim(entry: dict[str, object]) -> NewClaim:
         evidence_refs=_string_tuple(entry.get("evidence_refs"), "new_claims.evidence_refs"),
         evidence_digest=_optional_string(entry.get("evidence_digest")),
         assumes_external_provision=assumes_external_provision,
-        verdict=_claim_verdict(entry.get("verdict"), field="new_claims.verdict"),
     )
 
 
 def _augment(entry: dict[str, object]) -> ClaimAugment:
-    raw_verdict = entry.get("verdict", "unchanged")
-    verdict = None if raw_verdict == "unchanged" else _claim_verdict(raw_verdict, field="augment.verdict")
     return ClaimAugment(
         id=_string(entry.get("id"), "augment.id"),
         evidence_refs=_string_tuple(entry.get("evidence_refs", []), "augment.evidence_refs"),
         evidence_digest=_optional_string(entry.get("evidence_digest")),
-        verdict=verdict,
     )
-
-
-def _claim_verdict(value: object, *, field: str) -> ClaimVerdict:
-    """Decode a Claim verdict conservatively for model and legacy responses."""
-    if value is None:
-        return "unverified"
-    verdict = _string(value, field)
-    if verdict not in CLAIM_VERDICTS or verdict == "stale":
-        raise ResponseSchemaError(field, "enum")
-    return verdict  # type: ignore[return-value]
 
 
 def _merge(entry: dict[str, object]) -> ClaimMerge:
@@ -1996,16 +2128,6 @@ def _string_tuple(value: object, field: str) -> tuple[str, ...]:
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
         raise ResponseSchemaError(field, "string_array")
     return tuple(item for item in value if item)
-
-
-def _mechanical_merge_statement(phase: str, items: list[ClaimRecord]) -> str:
-    prefix = f"{phase or 'workflow'} observations: "
-    body = "; ".join(f"{item.id} {item.statement}" for item in items)
-    statement = f"{prefix}{body}"
-    if len(statement) <= 300:
-        return statement
-    suffix = "…(see inspect_claims)"
-    return f"{statement[: 300 - len(suffix)].rstrip()}{suffix}"
 
 
 def _phase_output_excerpt(phase_output: str) -> str:

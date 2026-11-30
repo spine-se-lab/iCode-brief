@@ -15,12 +15,20 @@ from chrys.service.profiles.models.options import effective_chat_options
 from compass.ports import ModelReply
 from compass.provenance import dump
 
+from .diagnostics import MaintenanceDiagnostics
+
 if TYPE_CHECKING:
     from chrys.service.profiles.models.schema import ModelProfile
 
 
 class SelectedModel:
-    def __init__(self, profile: ModelProfile, report_usage: Callable[[Mapping[str, Any]], None] | None = None) -> None:
+    def __init__(
+        self,
+        profile: ModelProfile,
+        report_usage: Callable[[Mapping[str, Any]], None] | None = None,
+        diagnostics: MaintenanceDiagnostics | None = None,
+    ) -> None:
+        self.diagnostics = diagnostics
         self.profile = deepcopy(profile)
         self.report_usage = report_usage
         self.client = None
@@ -36,11 +44,6 @@ class SelectedModel:
         max_output_tokens: int,
         timeout_seconds: float,
     ) -> ModelReply:
-        async with self.lock:
-            if self.closed:
-                raise RuntimeError("Compass model is closed")
-            if self.client is None:
-                self.client = await create_client(self.profile)
         options = deepcopy(effective_chat_options(self.profile) or {})
         # Keep the selected provider's routing, headers and credentials. Only
         # maintenance-specific output controls differ from the main request.
@@ -58,9 +61,44 @@ class SelectedModel:
             ),
             Message("user", [user_prompt]),
         ]
-        with side_call_scope("compass_maintenance"):
-            async with asyncio.timeout(timeout_seconds):
-                response = await get_final_response(self.client, messages, stream=False, options=options)
+        call_id = (
+            self.diagnostics.begin(
+                model=self.profile.model_id,
+                provider=self.profile.provider,
+                system_prompt=messages[0].text,
+                user_prompt=user_prompt,
+                response_schema=dict(response_schema),
+                max_output_tokens=max_output_tokens,
+                timeout_seconds=timeout_seconds,
+                temperature=0,
+                response_format=options["response_format"],
+            )
+            if self.diagnostics is not None
+            else None
+        )
+        try:
+            async with self.lock:
+                if self.closed:
+                    raise RuntimeError("Compass model is closed")
+                if self.client is None:
+                    self.client = await create_client(self.profile)
+            with side_call_scope("compass_maintenance"):
+                async with asyncio.timeout(timeout_seconds):
+                    response = await get_final_response(self.client, messages, stream=False, options=options)
+        except BaseException as exc:
+            if call_id is not None:
+                self.diagnostics.response(
+                    call_id, stage="request", error_type=type(exc).__name__, error_message=str(exc)
+                )
+            raise
+        if call_id is not None:
+            self.diagnostics.response(
+                call_id,
+                stage="response",
+                text=response.text,
+                finish_reason=response.finish_reason,
+                usage=dict(response.usage_details or {}),
+            )
         if self.report_usage and response.usage_details:
             self.report_usage(response.usage_details)
         if response.finish_reason != "stop" or not response.text:

@@ -17,7 +17,6 @@ from compass.adapters.icode.openrouter import MaintenanceModel, ModelConfig
 from compass.adapters.icode.storage import Artifacts
 from compass.adapters.icode.tools import make_extension
 from compass.evaluation.budget import MAX_CALLS
-from compass.evaluation.records import RunRequest
 from compass.evaluation.run_state import RunState
 from compass.evaluation.workflow import CompassRun
 from compass.ports import ModelReply
@@ -245,50 +244,62 @@ async def test_real_host_exploration_brief_and_second_turn(owner, monkeypatch, t
 
 @pytest.mark.asyncio
 async def test_entrypoint_with_real_profiles_and_builtin_tools(tmp_path, monkeypatch):
+    from chrys.foundation.models.session_surface import SessionSurface
     from chrys.orchestration.engine.build import builder
+    from chrys.orchestration.session_host import ChrysSessionHost
     from chrys.service.llm.mock import MockChatClient, MockResponse
+    from chrys.service.profiles.agents.registry import AgentProfileRegistry
     from compass import cli
+    from compass.adapters.icode.interactive_model import SelectedModel
+    from tests.integration.compass.support import MaintenanceProbe
+    from tests.integration.compass.test_unified_delivery import briefs
+    from tests.orchestration._session_host_helpers import _make_settings_and_models
 
-    # No test tool packs: load the real profile and native read_file tool.
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     (workspace / "a.py").write_text("def f(items): return list(items)\n")
-    directory = tmp_path / "run"
-    directory.mkdir()
-    config = cli.prepare(directory)
-    monkeypatch.setenv("CHRYS_CONFIG_DIR", str(config))
-    monkeypatch.setenv("OPENROUTER_API_KEY", "offline-placeholder")
+    config = tmp_path / "config"
+    cli.prepare(config)
+    agents = AgentProfileRegistry()
+    agents.load_user_profiles(config / "agents")
+    settings, models = _make_settings_and_models()
     client = MockChatClient(
         responses=[
             MockResponse(tool_calls=[("read_file", "r1", {"path": str(workspace / "a.py")})]),
-            MockResponse(tool_calls=[("start_compass_brief", "h1", {"exploration_summary": "a.py inspected"})]),
+            MockResponse(tool_calls=[("update_compass_brief", "b1", {})]),
             MockResponse(text="done"),
-            MockResponse(text="checked"),
         ]
     )
 
     async def create_client(_profile, **kwargs):
         return client
 
-    class Maintenance(FakeMaintenance):
-        def __init__(self, key, audit):
-            self.closed = False
+    probe = MaintenanceProbe()
 
-        async def aclose(self):
-            self.closed = True
+    async def maintain(self, **kwargs):
+        return await probe.complete(**kwargs)
 
     monkeypatch.setattr(builder, "create_client", create_client)
-    monkeypatch.setattr(cli, "MaintenanceModel", Maintenance)
-    result = await cli.execute(
-        RunRequest("Return an empty list for empty input.", workspace, directory),
-        source_constants(SOURCE_ROOT),
-        "offline-placeholder",
+    monkeypatch.setattr(SelectedModel, "complete", maintain)
+    from chrys.service.state.store import JsonFileStateStore
+
+    host = ChrysSessionHost(
+        profile_name="CompassEval",
+        surface=SessionSurface.CLI,
+        state_store=JsonFileStateStore(tmp_path / "sessions"),
+        settings=settings,
+        agent_registry=agents,
+        model_registry=models,
+        cwd=str(workspace),
     )
-    assert result.text == "checked"
-    assert client.call_count == 4
-    events = [json.loads(line) for line in (directory / "adapter-events.jsonl").read_text().splitlines()]
-    assert any(e["event"] == "brief_delivered" for e in events)
-    assert any(e["event"] == "submission_check" and e["held"] for e in events)
+    try:
+        result = await host.run_until_final("Return an empty list for empty input.", timeout=10)
+        assert result.text == "done" and client.call_count == 3
+        assert briefs(client.call_history[-1][0])
+        assert len(probe.extractions) == 1
+        assert "def f(items)" in probe.extractions[0]
+    finally:
+        await host.shutdown()
 
 
 @pytest.mark.asyncio

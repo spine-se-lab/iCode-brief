@@ -27,7 +27,7 @@ async def prepare(
     owned by PreparedAgent, including rollback when any later host-build step fails.
     Child builds do not call this function.
     """
-    from .information import PublicStatements
+    from .information import CompassLLMResponseCaptureMiddleware
     from .tool_session import ToolCompass
 
     if "compass" not in extensions.details:
@@ -41,4 +41,4 @@ async def prepare(
         declaration=replace(context.declaration, func=compass.context_callback(context.declaration.func, origin)),
     )
     compass.bind()
-    return PublicStatements(compass.information, origin)
+    return CompassLLMResponseCaptureMiddleware(compass.information, origin)

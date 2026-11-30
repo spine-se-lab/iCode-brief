@@ -98,7 +98,11 @@ async def test_native_context_and_tools_reach_one_input_boundary(tmp_path, monke
         assert len(probe.extractions) == 2
         # Requirements changed after exploration, so the Brief call reassesses coverage.
         assert any('"maintenance_due": true' in text for text in results(client))
-        outcome = next(json.loads(text) for text in results(client) if text.startswith('{"outcome"'))
+        outcome = next(
+            json.loads(text)
+            for text in results(client)
+            if text.startswith('{"outcome"') and "maintenance_error" in json.loads(text)
+        )
         assert not outcome["maintenance_error"]
         claims = runtime.gate.session.claims.snapshot()
         assert claims.state.maintenance_degraded_after_step is None

@@ -16,17 +16,21 @@ async def test_native_observations_trigger_and_deliver_without_compass_calls(tmp
         await host.run_until_final(ROOT_TASK, timeout=10)
         runtime = runtime_for(host)
         claims = runtime.gate.session.claims.snapshot()
-        assert claims.state.revision == 1
-        assert claims.state.processed_evidence_seq == 4
+        # Revision 1 is delivered at E-004; turn-end revision 2 saves the E-005 tail.
+        assert claims.state.revision == 2
+        assert claims.state.processed_evidence_seq == 5
         assert claims.state.last_maintenance_ok
         assert len(probe.extractions) == 1
-        assert len(probe.prompts) == 2
+        assert len(probe.prompts) == 3
         # Assert the actual next request, not a status preview or saved ledger.
         results = [c for m in client.call_history[4][0] for c in m.contents if c.type == "function_result"]
         returned = str(results[-1].result)
         assert returned.startswith("def f(items): return list(items)")
-        assert "[Goal & Claims" in returned
-        assert ROOT_TASK in returned
+        assert "[Goal & Claims" not in returned
+        from tests.integration.compass.test_unified_delivery import briefs
+
+        delivered = briefs(client.call_history[4][0])
+        assert len(delivered) == 1 and ROOT_TASK in delivered[0]
         assert len(client.call_history) == 6
         evidence = runtime.gate.session.evidence.snapshot()
         assert len(evidence) == 5
@@ -188,7 +192,7 @@ async def test_real_run_sized_backlog_is_processed_on_next_check(tmp_path):
     assert outcome["maintenance_due"]
     assert not outcome["maintenance_error"]
     assert outcome["processed_evidence_seq"] == outcome["latest_evidence_seq"] == 82
-    assert "[Goal & Claims" in outcome["brief"]
+    assert "Goal:" in outcome["brief"]
     await restored.aclose()
 
 

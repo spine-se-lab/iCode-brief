@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from weakref import WeakValueDictionary
@@ -14,6 +16,8 @@ from compass.gate.controller import STATE as STATE
 from compass.gate.controller import CompassGate, GateError
 from compass.provenance import dump
 
+from .config import load_brief_options
+from .diagnostics import MaintenanceDiagnostics
 from .information import InformationInput
 from .interactive_model import SelectedModel
 from .storage import Artifacts
@@ -57,7 +61,13 @@ class ToolCompass:
         self.directory = directory
         self.session_id = session_id or ""
         self.cwd = Path(cwd)
-        self.model = SelectedModel(profile, report_usage)
+        try:
+            headers = json.loads(profile.http_headers or "{}")
+        except ValueError:
+            headers = {}
+        secrets = [profile.api_key, *(headers.values() if isinstance(headers, dict) else ())]
+        self.diagnostics = MaintenanceDiagnostics(directory, self._diagnostic_state, secrets)
+        self.model = SelectedModel(profile, report_usage, self.diagnostics)
         self.artifacts = Artifacts()
         self.gate = CompassGate(
             model=self.model,
@@ -66,10 +76,21 @@ class ToolCompass:
             cwd=self.cwd,
             session_id=self.session_id,
             phase="icode",
+            events=self.diagnostics,
+            **load_brief_options(),
         )
         self.information = InformationInput(self.gate, self.artifacts, self.model.profile)
         self.closed = False
         self._previous: ToolCompass | None = None
+
+    def _diagnostic_state(self):
+        session = self.gate.session
+        return {
+            "session_id": self.session_id,
+            "cwd": str(self.cwd),
+            "core": session.contribute_session_state() if session else None,
+            "maintenance": asdict(session.maintenance_status()) if session else None,
+        }
 
     def bind(self) -> None:
         self.gate.bind()
@@ -113,6 +134,9 @@ class ToolCompass:
             return dump(await self.gate.update_brief())
         except GateError as exc:
             raise ToolError(str(exc)) from exc
+
+    async def review_brief(self) -> str:
+        return dump(await self.gate.review_brief())
 
     async def aclose(self) -> None:
         async with self.gate.lock:

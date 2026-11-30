@@ -35,9 +35,9 @@ def evidence_status(snapshot: ClaimSnapshot, evidence: tuple[EvidenceRecord, ...
     lines.extend(f"{read.path}: {labels[read.freshness]} (read at {evidence_id(read.sequence)})" for read in reads[:8])
     if len(reads) > 8:
         lines.append(f"{len(reads) - 8} older file entries omitted.")
-    stale = tuple(item.id for item in snapshot.claims if item.verdict == "stale")
+    stale = tuple(item.id for item in snapshot.claims if item.needs_refresh)
     if stale:
         shown = ", ".join(stale[:8]) + (f", … (+{len(stale) - 8})" if len(stale) > 8 else "")
-        lines.append(f"\nClaims marked stale: {shown}. Inspect their details before relying on them.")
+        lines.append(f"\nClaims needing fresh observations: {shown}. Inspect their details before relying on them.")
     lines.append("\nNo recorded change is not proof of current validity; external changes are not monitored.")
     return "\n".join(lines)

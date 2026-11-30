@@ -26,9 +26,12 @@ async def test_guidance_precedes_tools_without_repeated_context_or_side_calls(tm
                 "inspect_compass_brief(refs)",
                 "update_compass_requirements()",
                 "update_compass_brief()",
+                "review_compass_brief()",
             )
         )
-        assert "after repository exploration" in guidance
+        assert "new repository findings" in guidance
+        assert "before committing/submitting a patch or reporting completion" in guidance
+        assert "skips if no Brief exists" in guidance
         assert "trigger maintenance when due" in guidance
         assert (await host.run_until_final("Explain further", timeout=10)).text == "continued"
         latest = "\n".join(message.text for message in client.call_history[-1][0])

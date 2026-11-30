@@ -8,7 +8,13 @@ import re
 from pathlib import Path
 from typing import Annotated
 
-from compass.briefing.render import CANONICAL_DETAIL_ENTRY, render_active_brief
+from compass.briefing.render import (
+    CANONICAL_DETAIL_ENTRY,
+    claim_legend,
+    claim_source_label,
+    render_active_brief,
+    requirement_legend,
+)
 from compass.claims.models import RequirementCoverage, grounding_counts, parse_claim_id, parse_evidence_id
 from compass.evidence.models import EvidenceRecord, evidence_id
 from compass.task_contract.extraction import requirement_entries
@@ -39,7 +45,7 @@ class ClaimInspector:
         self,
         refs: Annotated[
             list[str],
-            "Claim IDs (C-012), requirement/constraint IDs (R3/K1), evidence IDs (E-034), or 'goal'. Empty returns the Brief.",
+            "Claim IDs (C-012), requirement/constraint IDs (R3/K1), evidence IDs (E-034), 'goal', or 'claims' for all recorded Claims including inactive history. Empty returns the Brief.",
         ] = [],  # noqa: B006
     ) -> str:
         """Inspect claim scope or provenance when it matters to a decision.
@@ -68,6 +74,8 @@ class ClaimInspector:
         for ref in refs:
             if ref == "goal":
                 sections.append(self._goal_text())
+            elif ref == "claims":
+                sections.append(self._all_claims_text())
             elif parse_claim_id(ref) is not None:
                 sections.append(self._claim_text(ref))
             elif parse_evidence_id(ref) is not None:
@@ -84,6 +92,21 @@ class ClaimInspector:
         lines.extend(f"- [{item.tag or 'attribute'}] {item.content}" for item in goal.conclusions)
         return "\n".join(lines)
 
+    def _all_claims_text(self) -> str:
+        snapshot = self._claims.snapshot()
+        active = set(snapshot.state.active_ids)
+        sections = [
+            (
+                f"All Claims ({len(snapshot.claims)} recorded; "
+                f"{sum(item.id in active for item in snapshot.claims)} active in the current Brief). "
+                "Includes inactive history; membership does not certify truth or completion."
+            )
+        ]
+        for item in snapshot.claims:
+            membership = "active" if item.id in active else "inactive (historical record)"
+            sections.append(f"Current Brief membership: {membership}\n" + self._claim_text(item.id))
+        return "\n\n".join(sections)
+
     def _claim_text(self, ref: str) -> str:
         item = self._claims.get(ref)
         if item is None:
@@ -91,13 +114,15 @@ class ClaimInspector:
         evidence_by_id = {evidence_id(record.sequence): record for record in self._evidence.snapshot()}
         lines = [
             item.id,
+            claim_legend((claim_source_label(item),)),
             f"Statement: {item.statement}",
             f"Kind: {item.kind}",
-            f"Grounding: {item.grounding}",
-            f"Verdict: {item.verdict}",
+            f"Grounding: {claim_source_label(item)}",
             f"Phase: {item.phase or '(unknown)'}",
             f"Created step: {item.created_step}",
         ]
+        if item.needs_refresh:
+            lines.append("Recorded changes require fresh observations before relying on this claim.")
         if item.evidence_digest:
             lines.append(f"Evidence digest: {item.evidence_digest}")
         if item.evidence_refs:
@@ -134,14 +159,21 @@ class ClaimInspector:
             return f"not found: {ref}"
         coverage = self._claims.snapshot().state.requirement_coverage.get(normalized, RequirementCoverage())
         label = "Constraint" if prefix == "K" else "Requirement"
-        lines = [normalized, f"{label}: {content}", f"Level: {coverage.level}", "Covered by:"]
+        lines = [normalized, requirement_legend(), f"{label}: {content}", f"Level: {coverage.level}", "Covered by:"]
         if not coverage.claim_ids:
             lines.append("- (none)")
         else:
+            lines.append(
+                claim_legend(
+                    claim_source_label(claim)
+                    for cid in coverage.claim_ids
+                    if (claim := self._claims.get(cid)) is not None
+                )
+            )
             for claim_id in coverage.claim_ids:
                 claim = self._claims.get(claim_id)
                 lines.append(
-                    f"- {claim_id}: {claim.statement} [grounding={claim.grounding}; verdict={claim.verdict}]"
+                    f"- {claim_id}: {claim.statement} [grounding={claim_source_label(claim)}]"
                     if claim is not None
                     else f"- {claim_id}: not found"
                 )

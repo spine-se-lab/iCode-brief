@@ -38,7 +38,10 @@ async def test_initial_then_exploration_updates_but_unchanged_call_skips(tmp_pat
         assert "<repository_context>" not in probe.extractions[0]
         assert "def f(items): return list(items)" in probe.extractions[1]
         assert len(runtime.gate.session.evidence.snapshot()) == 1
-        assert runtime.gate.session.claims.snapshot().state.last_maintenance_attempt_step == 0
+        # The completed turn flushes E-001 and must commit a successful cursor.
+        state = runtime.gate.session.claims.snapshot().state
+        assert state.last_maintenance_ok and state.processed_evidence_seq == 1
+        assert state.last_maintenance_attempt_step == 1
     finally:
         await host.shutdown()
 
@@ -163,11 +166,15 @@ def test_explicit_approved_core_behavior_deltas():
         "session.py",
         "claims/maintenance.py",
         "claims/store.py",
+        "claims/models.py",
+        "claims/coverage.py",
+        "briefing/freshness.py",
         "task_contract/extraction.py",
         "briefing/render.py",
         "briefing/evidence.py",
         "claims/inspection.py",
         "evidence/observation.py",
+        "evidence/actions.py",
     }
     for path, record in manifest["files"].items():
         assert sha(normalized_tree((SOURCE_ROOT / path).read_text())) == record.get(

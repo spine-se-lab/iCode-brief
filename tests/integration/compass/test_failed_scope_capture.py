@@ -30,14 +30,13 @@ DECISION = "The implementation uses or; I will replace the failed False override
 
 
 def merged_case():
-    failed = ClaimRecord("C-031", FAILURE, "observation", "icode", 112, verdict="supported", evidence_refs=("E-112",))
+    failed = ClaimRecord("C-031", FAILURE, "observation", "icode", 112, evidence_refs=("E-112",))
     edited = ClaimRecord(
         "C-032",
         "Changed the failed False case to a successor URL test.",
         "observation",
         "icode",
         113,
-        verdict="supported",
         evidence_refs=("E-113",),
     )
     passed = ClaimRecord(
@@ -46,7 +45,6 @@ def merged_case():
         "observation",
         "icode",
         115,
-        verdict="supported",
         evidence_refs=("E-115",),
     )
     merged = ClaimRecord(
@@ -55,7 +53,6 @@ def merged_case():
         "observation",
         "icode",
         115,
-        verdict="supported",
         supporting_claim_ids=("C-031", "C-032", "C-034"),
     )
     snapshot = ClaimSnapshot(
@@ -80,7 +77,10 @@ def merged_case():
 def focus(snapshot, goal, evidence, budget=6000):
     text = render_active_brief(snapshot, goal, evidence, brief_budget_chars=budget)
     assert len(text) <= budget
-    return text.partition("Verification focus")[2]
+    assert "Failure review" not in text
+    from compass.briefing.failures import failed_check_reviews
+
+    return json.dumps(failed_check_reviews(snapshot, evidence))
 
 
 @pytest.mark.parametrize("budget", [2500, 6000])
@@ -99,18 +99,24 @@ def test_failed_scope_survives_changed_tests_merge_later_pass_and_restore(mode, 
     elif mode == "restore":
         snapshot = parse_claims(json.loads(json.dumps(asdict(snapshot))))
     text = focus(snapshot, goal, evidence, budget)
-    assert "C-031" in text and "E-112" in text
-    assert "deprecated=False" in text
-    assert "changed tests or unrelated passes do not resolve" in text
+    assert "E-112" in text
+    from compass.briefing.failures import failed_check_reviews
+
+    reviews = failed_check_reviews(snapshot, evidence)
+    assert "C-031" in reviews[0]["claim_ids"]
+    assert reviews[0]["original_output"] == ""
+    assert FAILURE in reviews[0]["legacy_claim_context"]
+    assert "legacy_claim_context" in text
 
 
 @pytest.mark.parametrize("resolution", ["superseded", "stale"])
-def test_explicit_correction_or_same_scope_replacement_stops_failed_check_reminder(resolution):
+def test_claim_retirement_does_not_erase_historical_failure_review(resolution):
     snapshot, goal, evidence = merged_case()
     old = snapshot.claims[0]
-    old = replace(old, superseded_by="C-034") if resolution == "superseded" else replace(old, verdict="stale")
+    old = replace(old, superseded_by="C-034") if resolution == "superseded" else replace(old, needs_refresh=True)
     snapshot = replace(snapshot, claims=(old, *snapshot.claims[1:]))
-    assert "E-112" not in focus(snapshot, goal, evidence)
+    assert "E-112" in focus(snapshot, goal, evidence)
+    assert "original_output" in focus(snapshot, goal, evidence)
 
 
 def test_cycle_and_missing_child_cannot_hide_real_failed_leaf_or_invent_errors():
@@ -130,7 +136,7 @@ async def test_native_public_decision_reaches_maintenance_before_tools_and_is_no
     tmp_path, monkeypatch, stream, failures
 ):
     first = MockResponse(
-        text=DECISION, reasoning_text="PRIVATE REASONING", tool_calls=[("read_file", "r0", {"path": "a.py"})]
+        text=DECISION, reasoning_text="READABLE REASONING", tool_calls=[("read_file", "r0", {"path": "a.py"})]
     )
     host, client, probe, _, _ = await host_for(
         tmp_path,
@@ -144,13 +150,14 @@ async def test_native_public_decision_reaches_maintenance_before_tools_and_is_no
         runtime = runtime_for(host)
         inputs = [json.JSONDecoder().raw_decode(p.split("INPUT:\n", 1)[1])[0] for p in probe.prompts if "INPUT:\n" in p]
         statements = [s for p in inputs for s in p["agent_statements"]]
-        assert any(s["text"] == DECISION for s in statements)
-        assert len([e for e in records(runtime) if e["source"] == "assistant_reply" and e["text"] == DECISION]) == 1
+        expected = DECISION + "\n[reasoning]\nREADABLE REASONING"
+        assert any(s["text"] == expected for s in statements)
+        assert len([e for e in records(runtime) if e["source"] == "assistant_reply" and e["text"] == expected]) == 1
         assert len(runtime.gate.session.evidence.snapshot()) == 4
         assert all(DECISION not in e.excerpt for e in runtime.gate.session.evidence.snapshot())
         assert len(client.call_history) == 5
         assert len(client.requests) == 5 + len(failures)
-        assert all("PRIVATE REASONING" not in s["text"] for s in statements)
+        assert all("READABLE REASONING" not in e.excerpt for e in runtime.gate.session.evidence.snapshot())
     finally:
         await host.shutdown()
 
@@ -181,16 +188,18 @@ async def test_edit_arguments_are_forwarded_with_multiline_assertions_and_restor
 
 
 @pytest.mark.asyncio
-async def test_public_capture_excludes_reasoning_and_deduplicates_retries(attached):
+async def test_capture_includes_readable_reasoning_and_deduplicates_retries(attached):
     runtime, _ = attached
     message = Message(
-        "assistant", [Content.from_text(DECISION), Content.from_text_reasoning(text="PRIVATE")], message_id="visible-1"
+        "assistant",
+        [Content.from_text(DECISION), Content.from_text_reasoning(text="READABLE REASONING")],
+        message_id="visible-1",
     )
     for _ in range(2):
         await runtime.information.assistant_messages([message, Message("user", ["injected"])], origin_for(runtime))
     pending = runtime.gate.session.statements.pending
-    assert sum(s["text"] == DECISION for s in pending) == 1
-    assert all("PRIVATE" not in s["text"] and "injected" not in s["text"] for s in pending)
+    assert sum(s["text"] == DECISION + "\n[reasoning]\nREADABLE REASONING" for s in pending) == 1
+    assert all("injected" not in s["text"] for s in pending)
 
 
 @pytest.mark.asyncio

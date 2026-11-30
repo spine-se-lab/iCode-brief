@@ -242,7 +242,9 @@ async def test_four_turn_contracts_reach_native_agent_next_request(tmp_path, mon
             await host.run_until_final(turn, timeout=10)
             result = requests[-1][-1]
             assert result.call_id == f"brief-{i}"
-            brief = str(result.result)
+            from tests.integration.compass.test_unified_delivery import briefs
+
+            brief = briefs(client.call_history[-1][0])[-1]
             assert GOALS[i] in brief
             assert "Reported symptoms" in brief
             assert "currently skips" not in str(requirement_entries(runtime_for(host).gate.session.goals.snapshot()))

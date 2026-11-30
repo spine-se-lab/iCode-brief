@@ -133,10 +133,12 @@ async def test_ordinary_reads_remain_batched_and_observation_is_passive(tmp_path
     gate, model = await initialized(tmp_path)
     gate.observe(observation())
     assert not model.maintenance
-    result = await gate.update_brief()
-    assert result["maintenance_due"] is False
-    assert result["remaining_evidence_steps"] > 0
+    assert await gate.automatic_brief() is None
     assert not model.maintenance
+    result = await gate.update_brief()
+    assert result["reason"] == "explicit_refresh"
+    assert result["processed_evidence_seq"] == 1
+    assert len(model.maintenance) == 1
 
 
 @pytest.mark.asyncio

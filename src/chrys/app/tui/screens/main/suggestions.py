@@ -265,23 +265,19 @@ class SuggestionHandler:
 
     def dispatch_slash_command(self, text: str) -> bool:
         """Try to match and execute a slash command. Returns True if handled."""
-        parts = text[1:].split(None, 1)
-        if not parts:
+        match = self._match_slash_command(text)
+        if match is None:
             return False
-        name = parts[0]
-        arg = parts[1] if len(parts) > 1 else ""
-        for cmd in self._slash_commands:
-            if cmd.name == name or name in cmd.aliases:
-                if cmd.name in self._disabled_commands():
-                    self._callbacks.notify_warning(
-                        _COMMAND_UNAVAILABLE_RUNNING.bind(name=cmd.name),
-                        _COMMAND_DISABLED_TITLE.bind(),
-                        3,
-                    )
-                    return True
-                cmd.action(arg)
-                return True
-        return False
+        cmd, arg = match
+        if cmd.name in self._disabled_commands():
+            self._callbacks.notify_warning(
+                _COMMAND_UNAVAILABLE_RUNNING.bind(name=cmd.name),
+                _COMMAND_DISABLED_TITLE.bind(),
+                3,
+            )
+            return True
+        cmd.action(arg)
+        return True
 
     # -------------------------------------------------------------- #
     # Suggestion display and filtering
@@ -638,8 +634,8 @@ class SuggestionHandler:
             return None
         typed = self.resolve_typed_name(f"/{query}")
         if typed.kind == "command":
-            command = self._command_for_token(query)
-            return command.name if command is not None else None
+            match = self._match_slash_command(f"/{query}")
+            return match[0].name if match is not None else None
         if typed.kind == "skill":
             return query
         return _prompt_row_value(typed.shortcut) if typed.shortcut is not None else None
@@ -712,6 +708,21 @@ class SuggestionHandler:
             label.append(Text(" " + description, style="dim"))
         return Content.from_rich_text(label)
 
+    def _match_slash_command(self, text: str) -> tuple[SlashCommandDef, str] | None:
+        """Match the longest registered name on word boundaries, retaining its arguments."""
+        body = text.strip().removeprefix("/").removeprefix("\uff0f")
+        matches = []
+        for command in self._slash_commands:
+            for name in (command.name, *command.aliases):
+                words = name.split()
+                parts = body.split(None, len(words))
+                if words and parts[: len(words)] == words:
+                    matches.append((len(words), command, parts[-1] if len(parts) > len(words) else ""))
+        if not matches:
+            return None
+        _, command, arguments = max(matches, key=lambda match: match[0])
+        return command, arguments
+
     def _command_for_token(self, token: str) -> SlashCommandDef | None:
         """Return the slash command that would handle *token*, including aliases."""
         for cmd in self._slash_commands:
@@ -777,7 +788,7 @@ class SuggestionHandler:
         if slash is None or not slash.name:
             return TypedName("none")
         name, arguments = slash.name, slash.arguments
-        if self._command_for_token(name) is not None:
+        if self._match_slash_command(text) is not None:
             return TypedName("command")
         if any(skill.name == name for skill in self._state.runtime.details.skill_details):
             return TypedName("skill")

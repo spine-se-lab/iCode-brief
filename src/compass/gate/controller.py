@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import re
+from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from compass.briefing.failures import COMPLETION_REVIEW, failed_check_reviews
 from compass.evidence.observation import ToolObservation, record_observation
 from compass.gate.maintenance import MaintenanceTriggerDecision
 from compass.persistence.session_store import SessionStore
-from compass.ports import MaintenanceModel, SessionArtifactStore
-from compass.provenance import SOURCE_ROOT, verify_source
+from compass.ports import EventSink, MaintenanceModel, SessionArtifactStore
+from compass.provenance import SOURCE_ROOT, dump, verify_source
 from compass.session import CompassSession
 from compass.task_contract.extraction import requirement_entries
 
@@ -20,11 +22,11 @@ STATE = "compass_tools"
 _CONTRACT_POLICY_VERSION = 5
 _COMPASS_INVOCATION_RE = re.compile(
     r"(?:please\s+)?(?:call|use|invoke)\s+"
-    r"(?:inspect_compass_brief|update_compass_requirements|update_compass_brief)\s*(?:\(\))?"
+    r"(?:inspect_compass_brief|update_compass_requirements|update_compass_brief|review_compass_brief)\s*(?:\(\))?"
     r"(?:\s+(?:now|once))?(?:\s+(?:to\s+)?(?:update(?:\s+and\s+return)?|return|show)"
     r"(?:\s+the)?(?:\s+current)?\s+brief)?|"
     r"(?:请|请先|再|然后请)?(?:调用|使用|执行)\s*"
-    r"(?:inspect_compass_brief|update_compass_requirements|update_compass_brief)\s*(?:\(\))?"
+    r"(?:inspect_compass_brief|update_compass_requirements|update_compass_brief|review_compass_brief)\s*(?:\(\))?"
     r"\s*(?:(?:更新(?:并返回)?|返回|查看|显示)(?:当前)?\s*Brief)?",
     re.IGNORECASE,
 )
@@ -38,13 +40,9 @@ def task_messages(inputs: list[dict[str, Any]]) -> tuple[str, ...]:
     """
     texts = []
     for item in inputs:
-        parts = re.split(r"(?<=[，,；;。！？!?\n])|(?<=\.)(?=\s|$)", item["text"])  # noqa: RUF001
-        kept = [
-            part
-            for part in parts
-            if not _COMPASS_INVOCATION_RE.fullmatch(part.strip().rstrip("，,；;。.!?！？"))  # noqa: RUF001
-        ]
-        text = "".join(kept).strip().rstrip("，,；;").strip()  # noqa: RUF001
+        parts = re.split(r"(?<=[，,；;。！？!?\n])|(?<=\.)(?=\s|$)", item["text"])  # noqa: RUF001 -- literal Chinese punctuation
+        kept = [part for part in parts if not _COMPASS_INVOCATION_RE.fullmatch(part.strip().rstrip("，,；;。.!?！？"))]  # noqa: RUF001 -- literal Chinese punctuation
+        text = "".join(kept).strip().rstrip("，,；;").strip()  # noqa: RUF001 -- literal Chinese punctuation
         texts.append(text or item["text"])
     return tuple(texts)
 
@@ -63,6 +61,10 @@ class CompassGate:
         cwd: Path,
         session_id: str,
         phase: str = "compass",
+        events: EventSink | None = None,
+        brief_budget_chars: int | None = None,
+        requirement_excerpt_chars: int = 80,
+        claim_excerpt_chars: int = 160,
     ) -> None:
         verify_source(SOURCE_ROOT)
         self.model = model
@@ -71,6 +73,10 @@ class CompassGate:
         self.cwd = cwd
         self.session_id = session_id
         self.phase = phase
+        self.events = events
+        self.brief_budget_chars = brief_budget_chars
+        self.requirement_excerpt_chars = requirement_excerpt_chars
+        self.claim_excerpt_chars = claim_excerpt_chars
         self.store = SessionStore(directory, artifacts)
         self.lock = asyncio.Lock()
         self.closed = False
@@ -143,14 +149,98 @@ class CompassGate:
         self._checkpoint = saved
         self.store.save(saved)
 
+    def latest_brief(self) -> dict[str, Any] | None:
+        """Current committed context, even after delivery; never consumes it."""
+        return deepcopy((self.state().get(STATE) or {}).get("delivery", {}).get("latest"))
+
+    async def prepare_brief_for_request(self) -> dict[str, Any] | None:
+        """Reproject restored outboxes after budget or Claim format changes; no model call."""
+        latest = self.latest_brief()
+        if latest and (
+            latest.get("claim_projection_version") != 13
+            or latest.get("brief_budget_chars") != self.brief_budget_chars
+            or latest.get("requirement_excerpt_chars", 80) != self.requirement_excerpt_chars
+            or latest.get("claim_excerpt_chars", 160) != self.claim_excerpt_chars
+        ):
+            async with self.lock:
+                self.queue_brief(await self.ready())
+                self.save()
+            latest = self.latest_brief()
+        return latest
+
+    def pending_brief(self) -> dict[str, Any] | None:
+        """A durable outbox; reading it is not proof of delivery."""
+        delivery = (self.state().get(STATE) or {}).get("delivery", {})
+        latest = delivery.get("latest")
+        if latest and latest["sequence"] > delivery.get("requested_sequence", 0):
+            return deepcopy(latest)
+        return None
+
+    def acknowledge_request(self, sequence: int) -> None:
+        """Record entry into a model request, not provider success or task completion."""
+        delivery = self.state()[STATE].get("delivery", {})
+        if sequence <= delivery.get("requested_sequence", 0):
+            return
+        if sequence > delivery.get("latest", {}).get("sequence", 0):
+            raise GateError("Unknown Compass delivery sequence")
+        delivery["requested_sequence"] = sequence
+        # A restored outbox can reach the first request before lazy core loading.
+        self.store.save(self.state()[STATE])
+
+    def queue_brief(self, session: CompassSession) -> None:
+        """Publish a budgeted view; full records remain in the session and inspection API."""
+        from compass.briefing.budget import delivery_body
+
+        body, original_chars, actions = delivery_body(
+            session,
+            self.brief_budget_chars,
+            requirement_excerpt_chars=self.requirement_excerpt_chars,
+            claim_excerpt_chars=self.claim_excerpt_chars,
+        )
+        delivery = self.state()[STATE].setdefault("delivery", {})
+        previous = delivery.get("latest", {})
+        if (
+            previous.get("body") == body
+            and previous.get("claim_projection_version") == 13
+            and previous.get("brief_budget_chars") == self.brief_budget_chars
+            and previous.get("requirement_excerpt_chars", 80) == self.requirement_excerpt_chars
+            and previous.get("claim_excerpt_chars", 160) == self.claim_excerpt_chars
+        ):
+            return
+        sequence = previous.get("sequence", 0) + 1
+        delivery["latest"] = {
+            "sequence": sequence,
+            "revision": session.claims.snapshot().state.revision,
+            "body": body,
+            "claim_projection_version": 13,
+            "brief_budget_chars": self.brief_budget_chars,
+            "requirement_excerpt_chars": self.requirement_excerpt_chars,
+            "claim_excerpt_chars": self.claim_excerpt_chars,
+            "uncompressed_chars": original_chars,
+            "compression_actions": list(actions),
+            "text": f"[Compass Brief {self.session_id}:{sequence}]\n{body}",
+        }
+
     async def publish(self, event: object) -> None:
-        # Core still emits events; this step has no sidebar subscriber yet.
-        pass
+        if self.events is not None:
+            await self.events.publish(event)
 
     async def inspect(self, refs: list[str]) -> str:
         async with self.lock:
             session = await self.ready()
             await self.flush_observations(session)
+            if refs == ["maintenance"]:
+                return dump(
+                    {
+                        "maintenance_rejections": session.claims.snapshot().state.maintenance_rejections,
+                        "recovery_attempts": self.state()[STATE].get("maintenance_recovery_attempts", {}),
+                        "recovery_limit_per_operation": 2,
+                    }
+                )
+            if refs == ["failure_review"]:
+                return dump(
+                    {"failure_review": failed_check_reviews(session.claims.snapshot(), session.evidence.snapshot())}
+                )
             return await session.inspect(refs)
 
     @staticmethod
@@ -206,6 +296,7 @@ class CompassGate:
             await self.flush_observations(session)
             try:
                 await self._extract_requirements(session)
+                self.queue_brief(session)
                 return await session.inspect(["goal"])
             finally:
                 self.save()
@@ -225,7 +316,7 @@ class CompassGate:
         self.save()
 
     def maintenance_decision(self, session: CompassSession) -> MaintenanceTriggerDecision:
-        """Explicit Brief checks reconsider contracts and completed tests promptly.
+        """Automatic Brief checks reconsider contracts and completed tests promptly.
 
         Passive observations still only queue work. Ordinary evidence retains
         the original batching windows; none of these rules asserts task success.
@@ -272,9 +363,143 @@ class CompassGate:
     async def update_brief(self) -> dict[str, Any]:
         async with self.lock:
             session = await self.ready()
-            return await self._update_brief(session)
+            return await self._update_brief(session, flush_pending=True)
 
-    async def _update_brief(self, session: CompassSession) -> dict[str, Any]:
+    async def review_brief(self) -> dict[str, Any]:
+        """Refresh an existing Brief, then offer a ledger-based advisory review."""
+        async with self.lock:
+            existing = self.latest_brief()
+            if not existing or not existing.get("body", "").strip():
+                return {
+                    "outcome": "skipped",
+                    "reason": "no_brief",
+                    "advisory_only": True,
+                    "reminder": "No existing Compass Brief; review skipped without initialization or maintenance.",
+                }
+            session = await self.ready()
+            try:
+                outcome = await self._update_brief(session, flush_pending=True)
+            except Exception as exc:
+                # Cancellation still propagates. Do not present a saved old Brief as fresh.
+                return {
+                    "outcome": "review_incomplete",
+                    "advisory_only": True,
+                    "maintenance_error": type(exc).__name__,
+                    "reminder": "Compass maintenance failed; no fresh review was generated. "
+                    "Check maintenance diagnostics and retry, or report that final review remains unverified.",
+                }
+            error = outcome["maintenance_error"]
+            if error and error != "partial_delta":
+                return {
+                    "outcome": "review_incomplete",
+                    "advisory_only": True,
+                    "maintenance_error": error,
+                    "reminder": "Compass maintenance did not commit a fresh Brief; the saved Brief may be outdated. "
+                    "Retry maintenance or report that final review remains unverified.",
+                }
+            state = session.claims.snapshot().state
+            latest = self.latest_brief()
+            failures = outcome["failure_review"]
+            pending_steps = sum(item.sequence > state.processed_evidence_seq for item in session.evidence.snapshot())
+            priority = list(session.review_checks())
+            if failures and len(priority) < 5:
+                refs = ", ".join(item["evidence_id"] for item in failures[:3])
+                priority.append(
+                    f"Historical failed checks: {refs} ({len(failures)} total; not current-defect verdicts). "
+                    "Inspect failure_review and compare the original input/expected/actual with a later "
+                    "same-condition result; justify changed expectations from the original contract."
+                )
+            # Avoid a second unbounded list of generic urgent items behind the focus list.
+            review_items = [] if priority else list(session.final_review())[:5]
+
+            return {
+                "outcome": "review_incomplete" if error or pending_steps else "review_ready",
+                "advisory_only": True,
+                "maintenance_error": error,
+                "revision": state.revision,
+                "brief_sequence": latest["sequence"],
+                "processed_evidence_seq": state.processed_evidence_seq,
+                "latest_evidence_seq": outcome["latest_evidence_seq"],
+                "pending_evidence_steps": pending_steps,
+                "priority_checks": priority,
+                "review_items": review_items,
+                "contract_review": session.review_requirements(),
+                "failure_evidence_ids": [item["evidence_id"] for item in failures],
+                "pending_maintenance_items": sum(
+                    not item.get("resolved_revision") for item in state.maintenance_rejections
+                ),
+                "reminder": (
+                    (
+                        "Maintenance is partial; accepted updates were saved, but rejected operations remain unverified. "
+                        if error
+                        else ""
+                    )
+                    + (
+                        f"{pending_steps} evidence observations remain unprocessed; this review is incomplete. "
+                        if pending_steps
+                        else ""
+                    )
+                    + "Start with priority_checks: these are recorded comparison limits, not established defects. "
+                    "Inspect other linked Claims and original Evidence; check each condition if still unverified, "
+                    "or cite the supporting result. "
+                    "Use contract_review to compare full clauses with the related observations; it is not a completion verdict. "
+                    "Before committing/submitting the patch or reporting completion, inspect the listed IDs "
+                    "against the latest Brief; check concrete failures and unverified public behavior within the remaining budget. "
+                    "Derive expected results from the original requirements and repository contract, not the implementation. "
+                    "Check affected paths after the latest edit; a passing self-written test covers only its exercised case. "
+                    "For each priority check, cite the same-condition Evidence and contract basis or explicitly report it unverified. Receiving this review, committing, or replacing a Claim does not resolve it. Fix confirmed problems or state what remains unresolved. Weak coverage is not proof of a defect, "
+                    "and an empty review list is not proof of completion. This advisory review does not block submission. "
+                    'Use inspect_compass_brief(["maintenance"]) for rejected updates and '
+                    'inspect_compass_brief(["failure_review"]) for complete historical failed checks.'
+                ),
+                "failure_review_guidance": COMPLETION_REVIEW if failures else "",
+            }
+
+    async def finish_turn(self) -> dict[str, Any] | None:
+        """Persist a tail snapshot; this is not delivery or a further agent run."""
+        async with self.lock:
+            session = await self.ready()
+            await self.flush_observations(session)
+            if self.requirements_missing(session):
+                return None
+            state = session.claims.snapshot().state
+            latest = max((item.sequence for item in session.evidence.snapshot()), default=0)
+            if latest <= state.processed_evidence_seq:
+                return None
+            # Do not retry an already failed window merely because the turn ended.
+            if not state.last_maintenance_ok and latest <= state.last_maintenance_attempt_step:
+                return None
+            return await self._update_brief(session, flush_pending=True, stage_end=True)
+
+    async def _recover_rejections(self, session: CompassSession) -> None:
+        """One repair batch per refresh, at most two attempts per operation key.
+
+        Reserve durably before the model call; repeated review and restored
+        sessions cannot reset the limit. Exhaustion keeps the original rejection.
+        """
+        saved = self.state()[STATE]
+        attempts = saved.setdefault("maintenance_recovery_attempts", {})
+        keys = tuple(
+            dict.fromkeys(
+                row["key"]
+                for row in session.claims.snapshot().state.maintenance_rejections
+                if not row.get("resolved_revision") and row.get("key") and attempts.get(row["key"], 0) < 2
+            )
+        )
+        if not keys:
+            return
+        for key in keys:
+            attempts[key] = attempts.get(key, 0) + 1
+        self.save()
+        await session.maintain(phase=self.phase, recover_pending=keys)
+
+    async def _update_brief(
+        self,
+        session: CompassSession,
+        *,
+        flush_pending: bool = False,
+        stage_end: bool = False,
+    ) -> dict[str, Any]:
         """Update with the caller holding the gate lock."""
         try:
             await self.flush_observations(session)
@@ -287,10 +512,22 @@ class CompassGate:
                         "Could not initialize Goal and Requirements; any reported symptoms remain as background in Goal. Brief maintenance was not run."
                     )
             decision = self.maintenance_decision(session)
+            if (
+                flush_pending
+                and not decision.trigger
+                and any(
+                    item.sequence > session.claims.snapshot().state.processed_evidence_seq
+                    for item in session.evidence.snapshot()
+                )
+            ):
+                decision = MaintenanceTriggerDecision(
+                    trigger=True, reason="turn_end" if stage_end else "explicit_refresh"
+                )
             before = session.claims.snapshot().state.revision
             if decision.trigger:
                 await session.maintain(
                     phase=self.phase,
+                    stage_end=stage_end,
                     reassess_requirements=(
                         decision.reason in {"requirements_changed", "requirements_unassessed"}
                         or bool(
@@ -299,12 +536,22 @@ class CompassGate:
                         )
                     ),
                 )
+            accepted_partial = (
+                session.claims.snapshot().state.revision > before
+                and session.maintenance_status().error == "partial_delta"
+            )
+            await self._recover_rejections(session)
             state = session.claims.snapshot().state
             after = state.revision
             if decision.trigger and state.last_maintenance_ok and after > before:
                 self.state()[STATE]["requirements_pending"] = False
+            if any(
+                row.get("operation") == "requirement_coverage" and not row.get("resolved_revision")
+                for row in state.maintenance_rejections
+            ):
+                self.state()[STATE]["requirements_pending"] = True
             outcome = "updated" if after > before else "unchanged"
-            return {
+            result = {
                 "outcome": outcome,
                 "maintenance_due": decision.trigger,
                 "requirements_initialized": initialized,
@@ -317,6 +564,12 @@ class CompassGate:
                 "maintenance_error": session.maintenance_status().error,
                 "brief": session.brief_for_request(),
             }
+            if flush_pending:
+                result["failure_review"] = failed_check_reviews(session.claims.snapshot(), session.evidence.snapshot())
+                result["completion_review"] = COMPLETION_REVIEW if result["failure_review"] else ""
+            if result["maintenance_error"] in {"", "partial_delta"} or accepted_partial:
+                self.queue_brief(session)
+            return result
         finally:
             self.save()
 

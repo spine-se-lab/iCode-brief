@@ -6,26 +6,24 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from typing import Final, Literal, get_args
 
 logger = logging.getLogger(__name__)
 
 ClaimKind = Literal["observation", "stated", "activity"]
 ClaimGrounding = Literal["repo", "issue", "agent_only", "self_check", "new_test", "repo_test"]
-ClaimVerdict = Literal["unverified", "supported", "contradicted", "stale"]
 CoverageLevel = Literal["none", "self_check", "stated", "repo", "new_test", "repo_test"]
 
 CLAIM_KINDS: Final[frozenset[str]] = frozenset(get_args(ClaimKind))
 CLAIM_GROUNDINGS: Final[frozenset[str]] = frozenset(get_args(ClaimGrounding))
-CLAIM_VERDICTS: Final[frozenset[str]] = frozenset(get_args(ClaimVerdict))
 COVERAGE_LEVELS: Final[frozenset[str]] = frozenset(get_args(CoverageLevel))
 #: Coverage that does not show a requirement holds: nothing, the agent's word, a
 #: self-check, or code that was only read. Reading code shows what exists, not how
 #: it behaves: on live trials an agent reading back its own implementation lifted
 #: every requirement to "repo" and the pre-submit review had nothing left to list.
 #: Test provenance alone is insufficient: is_weak_coverage also requires a
-#: currently supported test claim. Neither predicate establishes satisfaction.
+#: current test observation without unresolved conflicts. Neither predicate establishes satisfaction.
 WEAK_COVERAGE_LEVELS: Final[frozenset[str]] = frozenset({"none", "self_check", "stated", "repo"})
 # Storage safety bound, not the stylistic target for a concise claim.
 MAX_CLAIM_STATEMENT_LENGTH: Final[int] = 2048
@@ -94,6 +92,7 @@ def claim_payload_has_state(raw: object) -> bool:
             _optional_nonnegative_int(state.get("maintenance_degraded_after_step")) is not None,
             bool(state.get("requirement_coverage")),
             bool(state.get("weak_requirement_since")),
+            bool(state.get("maintenance_rejections")),
         )
     )
 
@@ -114,7 +113,8 @@ class ClaimRecord:
     evidence_digest: str = ""
     superseded_by: str = ""
     assumes_external_provision: bool = False
-    verdict: ClaimVerdict = "unverified"
+    # Host-owned freshness flag; never a model judgment about truth.
+    needs_refresh: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +123,69 @@ class RequirementCoverage:
 
     claim_ids: tuple[str, ...] = ()
     level: CoverageLevel = "none"
+
+
+@dataclass(frozen=True, slots=True)
+class RequirementCheck:
+    """Quoted comparison of one requirement/claim pair, never a coverage verdict."""
+
+    requirement_id: str
+    claim_id: str
+    requirement_text: str
+    claim_statement: str
+    items: tuple[tuple[str, str, str], ...]
+    checked_sequence: int = 0
+    resolutions: tuple[tuple[str, str, str, str], ...] = ()
+
+
+def parse_requirement_check(raw: object) -> RequirementCheck | None:
+    if not isinstance(raw, dict):
+        return None
+    rid, cid = raw.get("requirement_id"), raw.get("claim_id")
+    requirement, claim = raw.get("requirement_text"), raw.get("claim_statement")
+    if not (
+        isinstance(rid, str)
+        and _is_requirement_id(rid)
+        and isinstance(cid, str)
+        and parse_claim_id(cid) is not None
+        and isinstance(requirement, str)
+        and isinstance(claim, str)
+    ):
+        return None
+    items = raw.get("items")
+    if not isinstance(items, (list, tuple)) or not items:
+        return None
+    checked = []
+    for item in items:
+        if not isinstance(item, (list, tuple)) or len(item) != 3 or not all(isinstance(x, str) for x in item):
+            return None
+        req_quote, claim_quote, relation = item
+        if (
+            relation not in {"same", "different", "not_stated", "reading_differs"}
+            or not req_quote.strip()
+            or " ".join(req_quote.split()) not in " ".join(requirement.split())
+            or (relation != "not_stated" and not claim_quote.strip())
+            or (claim_quote and " ".join(claim_quote.split()) not in " ".join(claim.split()))
+        ):
+            return None
+        checked.append(tuple(item))
+    sequence = raw.get("checked_sequence", 0)
+    if type(sequence) is not int or sequence < 0:
+        return None
+    rows = raw.get("resolutions", ())
+    resolutions = [
+        tuple(row)
+        for row in (rows if isinstance(rows, (list, tuple)) else ())
+        if (
+            isinstance(row, (list, tuple))
+            and len(row) == 4
+            and all(isinstance(x, str) and x.strip() for x in row)
+            and re.fullmatch(r"E-\d{3,}", row[1])
+            and " ".join(row[0].split()) in " ".join(requirement.split())
+            and " ".join(row[3].split()) in " ".join(requirement.split())
+        )
+    ]
+    return RequirementCheck(rid, cid, requirement, claim, tuple(checked), sequence, tuple(resolutions))
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,6 +208,8 @@ class ClaimState:
 
     maintenance_cursor_version: int = 1
     last_maintenance_error: str = ""
+    maintenance_rejections: tuple[dict, ...] = ()
+    requirement_checks: tuple[RequirementCheck, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,8 +237,7 @@ def parse_claims(raw: object) -> ClaimSnapshot:
             record = _parse_record(entry)
             if record is not None and all(item.id != record.id for item in records):
                 records.append(record)
-                persisted_verdict = entry.get("verdict") if isinstance(entry, dict) else None
-                if persisted_verdict != record.verdict or entry.get("grounding") != record.grounding:
+                if "verdict" in entry or entry.get("grounding") != record.grounding:
                     claim_projection_cleaned = True
 
     known = {item.id for item in records}
@@ -197,6 +261,22 @@ def parse_claims(raw: object) -> ClaimSnapshot:
         requirement_coverage=_parse_requirement_coverage(raw_coverage, set(active_ids)),
         weak_requirement_since=_parse_weak_requirement_since(raw_weak_since),
         last_maintenance_error=_text(state_map.get("last_maintenance_error"))[:200],
+        maintenance_rejections=tuple(
+            dict(item) for item in state_map.get("maintenance_rejections", []) if isinstance(item, dict)
+        )
+        if isinstance(state_map.get("maintenance_rejections", []), (list, tuple))
+        else (),
+        requirement_checks=tuple(
+            (
+                check
+                if "checked_sequence" in row
+                else replace(check, checked_sequence=_nonnegative_int(state_map.get("processed_evidence_seq")))
+            )
+            for row in state_map.get("requirement_checks", [])[-MAX_CLAIMS:]
+            if (check := parse_requirement_check(row)) is not None and check.claim_id in known
+        )
+        if isinstance(state_map.get("requirement_checks"), list)
+        else (),
     )
     # Older versions advanced the cursor on failure. Reopen that missing range
     # once; modern checkpoints persist version 1 even during partial recovery.
@@ -251,6 +331,8 @@ def serialize_claims(snapshot: ClaimSnapshot) -> dict[str, object]:
             "last_maintenance_ok": snapshot.state.last_maintenance_ok,
             "maintenance_cursor_version": snapshot.state.maintenance_cursor_version,
             "last_maintenance_error": snapshot.state.last_maintenance_error,
+            "maintenance_rejections": list(snapshot.state.maintenance_rejections),
+            "requirement_checks": [asdict(check) for check in snapshot.state.requirement_checks],
             "maintenance_degraded_after_step": snapshot.state.maintenance_degraded_after_step,
             "requirement_coverage": {
                 requirement_id: {
@@ -282,7 +364,7 @@ def serialize_claim(record: ClaimRecord) -> dict[str, object]:
         "evidence_digest": record.evidence_digest,
         "superseded_by": record.superseded_by,
         "assumes_external_provision": record.assumes_external_provision,
-        "verdict": record.verdict,
+        "needs_refresh": record.needs_refresh,
     }
 
 
@@ -304,15 +386,10 @@ def _parse_record(raw: object) -> ClaimRecord | None:
     grounding = _text(raw.get("grounding"))
     if grounding not in CLAIM_GROUNDINGS:
         grounding = "agent_only"
-    verdict = _text(raw.get("verdict"))
-    if verdict not in CLAIM_VERDICTS:
-        verdict = "unverified"
     if not evidence_refs and not supporting:
         # Conversation-only decisions are valid persisted claims, not tool
         # facts. Restore them with the same provenance limits as commit().
         grounding = "agent_only"
-        if verdict != "stale":
-            verdict = "unverified"
     return ClaimRecord(
         id=record_id,
         statement=statement,
@@ -326,7 +403,13 @@ def _parse_record(raw: object) -> ClaimRecord | None:
         evidence_digest=_text(raw.get("evidence_digest"))[:MAX_CLAIM_DIGEST_LENGTH],
         superseded_by=_text(raw.get("superseded_by")),
         assumes_external_provision=raw.get("assumes_external_provision") is True,
-        verdict=verdict,  # type: ignore[arg-type]
+        # Legacy uncertainty/counterevidence must not become fresh test support
+        # merely because its obsolete truth label was removed.
+        needs_refresh=(
+            raw.get("needs_refresh") is True
+            or _text(raw.get("verdict")) in {"stale", "contradicted"}
+            or ("verdict" in raw and raw.get("verdict") != "supported" and grounding in {"new_test", "repo_test"})
+        ),
     )
 
 

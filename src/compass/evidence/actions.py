@@ -83,7 +83,13 @@ _GRADLE_VALUE_OPTIONS: Final[frozenset[str]] = frozenset(
 )
 _MAVEN_VALUE_OPTIONS: Final[frozenset[str]] = frozenset({"-f", "--file", "-s", "--settings", "-t", "--toolchains"})
 _BAZEL_VALUE_OPTIONS: Final[frozenset[str]] = frozenset(
-    {"--bazelrc", "--host_jvm_args", "--output_base", "--output_user_root", "--server_javabase"}
+    {
+        "--bazelrc",
+        "--host_jvm_args",
+        "--output_base",
+        "--output_user_root",
+        "--server_javabase",
+    }
 )
 _PACKAGE_MANAGER_VALUE_OPTIONS: Final[frozenset[str]] = frozenset(
     {"--cache", "--config", "--cwd", "--dir", "--prefix", "--store-dir"}
@@ -108,7 +114,14 @@ _UV_VALUE_OPTIONS: Final[frozenset[str]] = frozenset(
 )
 _COMMON_NO_EXECUTION_OPTIONS: Final[frozenset[str]] = frozenset({"-h", "--help", "-V", "--version"})
 _PYTEST_NO_EXECUTION_OPTIONS: Final[frozenset[str]] = frozenset(
-    {"--co", "--collect-only", "--fixtures", "--fixtures-per-test", "--setup-only", "--setup-plan"}
+    {
+        "--co",
+        "--collect-only",
+        "--fixtures",
+        "--fixtures-per-test",
+        "--setup-only",
+        "--setup-plan",
+    }
 )
 _EXECUTION_INFLUENCING_ENV_NAMES: Final[frozenset[str]] = frozenset(
     {
@@ -145,7 +158,11 @@ _EXECUTION_INFLUENCING_ENV_NAMES: Final[frozenset[str]] = frozenset(
         "ZDOTDIR",
     }
 )
-_EXECUTION_INFLUENCING_ENV_PREFIXES: Final[tuple[str, ...]] = ("DYLD_", "LD_", "NPM_CONFIG_")
+_EXECUTION_INFLUENCING_ENV_PREFIXES: Final[tuple[str, ...]] = (
+    "DYLD_",
+    "LD_",
+    "NPM_CONFIG_",
+)
 _TOX_VALUE_OPTIONS: Final[frozenset[str]] = frozenset(
     {
         "-c",
@@ -188,6 +205,14 @@ def inspect_action(
 ) -> ActionFacts:
     """Extract only facts justified by a completed action and visible output."""
     if not succeeded:
+        # A failed read still names the object observed (notably a missing
+        # file). Retain that dependency without claiming its content was read.
+        path = _argument_text(arguments, "path", "file_path")
+        command = _argument_text(arguments, "cmd", "command", "script")
+        if tool_kind == "filesystem.read" and path:
+            return ActionFacts(files=(normalize_path(path),))
+        if tool_kind == "shell" and classify_shell(command) == "read":
+            return ActionFacts(files=extract_files(command))
         return ActionFacts()
 
     path = _argument_text(arguments, "path", "file_path")
@@ -211,7 +236,12 @@ def inspect_action(
     if tool_kind != "shell" or not command:
         files = _dedupe([normalize_path(path)] if path else [])
         if tool_kind == "search":
-            files = _dedupe([*files, *(normalize_path(item) for item in _RESULT_FILE_RE.findall(result))])
+            files = _dedupe(
+                [
+                    *files,
+                    *(normalize_path(item) for item in _RESULT_FILE_RE.findall(result)),
+                ]
+            )
         return ActionFacts(files=files)
 
     category = classify_shell(command, created_paths=created_paths, modified_paths=modified_paths)
@@ -261,7 +291,14 @@ def inspect_action(
     # Tests and arbitrary programs can execute repository code and write files
     # without naming every target. Withholding a freshness claim is safer than
     # telling the worker that an old read is still current.
-    opaque = category in {"test", "new_test", "self_script", "environment", "reproduce", "other"}
+    opaque = category in {
+        "test",
+        "new_test",
+        "self_script",
+        "environment",
+        "reproduce",
+        "other",
+    }
     return ActionFacts(files=command_files, opaque_write=opaque)
 
 
@@ -279,13 +316,24 @@ def classify_shell(
     agent edited is no more independent than one it wrote from scratch.
     """
     command = _strip_cd_prefixes(command)
-    if re.search(r"\b(?:pip|pip3|conda|mamba|poetry|uv)\s+install|\bapt(?:-get)?\s+install", command):
+    if re.search(
+        r"\b(?:pip|pip3|conda|mamba|poetry|uv)\s+install|\bapt(?:-get)?\s+install",
+        command,
+    ):
         return "environment"
+    # A check may redirect its output to a log without editing source. Keep
+    # arbitrary/source redirections classified as changes and retain opaque_write.
+    check_attempt = is_verification_attempt(command)
+    mutation_command = command
+    if check_attempt:
+        mutation_command = _REDIRECT_RE.sub(
+            lambda match: "" if match.group(1).strip("\"'").endswith(".log") else match.group(0), command
+        )
     if re.search(
         r"\bsed\s+-i\b|\bgit\s+(?:apply|am)\b|\bpatch\s+-p\d?\b|"
         r"(?<![0-9>])(?:1)?>>?\s*\S+\.\w+|\b(?:cp|mv|touch)\b|"
         r"\bgit\s+(?:checkout|restore)\b[^\n|;&]*\s\S+\.\w+|(?:^|[\s;&|])rm\s+",
-        command,
+        mutation_command,
     ):
         return "change"
     test_command = is_test_command(command)
@@ -321,19 +369,64 @@ def classify_shell(
         return "self_script"
     if test_command:
         return "test"
-    if is_test_attempt(command):
+    if contains_test_attempt(command):
         # A filter after a runner is not a source-code read, and its exit code
         # cannot give the upstream test repository-test grounding.
         return "other"
-    if re.search(r"\bpython[\d.]*\s+(?:-c\b|-\s*<<|\S+\.py\b|$)", command):
+    if check_attempt:
         return "reproduce"
     if re.search(r"\b(?:cat|head|tail|less|more|nl)\b|\bsed\s+-n\b|\bgit\s+diff\b", command):
         return "read"
     if re.search(r"\b(?:grep|rg|ag)\b|\bfind\b\s+\S+\s+.*-name", command):
         return "search"
-    if re.search(r"\b(?:ls|tree|pwd)\b|\bgit\s+(?:status|log|rev-parse|branch|show)\b|^cd\s", command):
+    if re.search(
+        r"\b(?:ls|tree|pwd)\b|\bgit\s+(?:status|log|rev-parse|branch|show)\b|^cd\s",
+        command,
+    ):
         return "safe"
     return "other"
+
+
+def is_verification_attempt(command: str) -> bool:
+    """Recognize execution checks, without asserting their success.
+
+    Unlike is_test_command this also accepts status-masking tails: it assigns
+    only reproduction provenance, never repository-test grounding. Quoted
+    mentions (echo/grep) are not executed commands. Heredoc bodies are data.
+    """
+    header = command.split("\n", 1)[0]
+    if "<<" in header:
+        command = header.split("<<", 1)[0]
+    for stage in _shell_stages(command, allow_pipes=True):
+        argv = _unwrap_command_argv(stage, attempt_only=True)
+        if not argv:
+            continue
+        executable, arguments = _command_basename(argv[0]), argv[1:]
+        if _has_option(arguments, _COMMON_NO_EXECUTION_OPTIONS):
+            continue
+        if executable == "tsc":
+            return True
+        if executable == "bandit":
+            return True
+        if re.fullmatch(r"python[\d.]*", executable) and (
+            not arguments
+            or arguments[0] in {"-c", "-"}
+            or arguments[:2] == ("-m", "bandit")
+            or arguments[0].endswith(".py")
+        ):
+            return True
+        if executable == "node" and (
+            "<<" in header
+            or any(arg in {"-e", "--eval", "-p", "--print", "-"} for arg in arguments)
+            or any(arg.startswith(("--eval=", "--print=")) for arg in arguments)
+        ):
+            return True
+        if executable in {"npm", "pnpm", "yarn"} and arguments[:2] in {
+            ("run", "build"),
+            ("run", "typecheck"),
+        }:
+            return True
+    return False
 
 
 def is_read_only_command(command: str) -> bool:
@@ -355,7 +448,10 @@ def is_build_command(command: str) -> bool:
             return True
         if executable == "cargo" and arguments[0] in {"build", "check"}:
             return True
-        if executable in {"npm", "pnpm", "yarn"} and arguments[:2] in {("run", "build"), ("run", "typecheck")}:
+        if executable in {"npm", "pnpm", "yarn"} and arguments[:2] in {
+            ("run", "build"),
+            ("run", "typecheck"),
+        }:
             return True
     return False
 
@@ -405,6 +501,65 @@ def is_test_command(command: str) -> bool:
 def is_test_attempt(command: str) -> bool:
     """Recognize runner stages in pipelines/sequences without claiming they passed."""
     return _is_test_command(command, depth=0, allow_pipes=True)
+
+
+def opaque_command_reports_test_failure(command: str, output: str) -> bool:
+    """Retain failed runner reports when shell syntax cannot be classified.
+
+    Heredocs and loops are intentionally rejected by the status-proof parser.
+    That uncertainty must not discard an observed failure summary. This is a
+    review fallback only: it cannot grant test provenance or prove execution,
+    coverage or success. Simple read/echo commands still use normal classification.
+    """
+    if not command.strip() or _shell_stages(command, allow_pipes=True):
+        return False
+    output = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", output)
+    return bool(
+        (
+            re.search(r"(?m)^Test Suites:\s*[1-9]\d* failed\b", output)
+            and re.search(r"(?m)^Tests:\s*.*\b\d+ total\s*$", output)
+        )
+        # A pytest infrastructure abort may end with "2 passed" and no failed
+        # summary. Keep the runner report, without claiming any test coverage.
+        or (
+            re.search(r"(?m)^INTERNALERROR>\s+(?:Traceback|File )", output)
+            and re.search(r"(?m)^INTERNALERROR>.*(?:[/\\]_pytest[/\\]|\bpytest_internalerror\b)", output)
+            and re.search(r"(?m)^INTERNALERROR>\s+(?:[\w.]+(?:Error|Exception)|KeyboardInterrupt):", output)
+        )
+        or re.search(r"(?m)^=+ .*\b[1-9]\d* (?:failed|errors?)\b.* =+$", output)
+        or re.search(
+            r"(?m)^FAILED \((?:failures|errors)=[1-9]\d*(?:, (?:failures|errors)=\d+)?\)\s*$",
+            output,
+        )
+    )
+
+
+def pipefail_test_stage(command: str) -> str:
+    """Find a single final test pipeline whose zero status proves runner success.
+
+    The caller must independently establish shell pipefail and exit zero. Do
+    not inherit pipefail through nested shells or accept status-masking shell
+    control flow. Only harmless preparation may precede the runner.
+    """
+    operators: list[str] = []
+    segments = _status_proving_segments(command, allow_pipes=True, operators=operators)
+    stages = _shell_stages(command, allow_pipes=True)
+    if not stages or len(stages) != len(segments):
+        return ""
+    runner = None
+    for index, stage in enumerate(stages):
+        argv = _unwrap_command_argv(stage)
+        if not argv:
+            return ""
+        name = _command_basename(argv[0])
+        if runner is None and name not in {"bash", "sh", "zsh"} and _argv_is_test(stage, depth=0):
+            runner = index
+        elif runner is None:
+            if name not in {"cd", "ls", "sync"} or index >= len(operators) or operators[index] not in {";", "&&"}:
+                return ""
+        elif name not in {"tail", "cat", "head"} or operators[index - 1] != "|":
+            return ""
+    return segments[runner] if runner is not None else ""
 
 
 def _is_test_command(command: str, *, depth: int, allow_pipes: bool = False) -> bool:
@@ -476,7 +631,9 @@ def _argv_is_test(tokens: tuple[str, ...], *, depth: int, allow_pipes: bool = Fa
     return False
 
 
-def _shell_stages(command: str, *, allow_pipes: bool = False) -> tuple[tuple[str, ...], ...]:
+def _shell_stages(
+    command: str, *, allow_pipes: bool = False, attempt_only: bool = False
+) -> tuple[tuple[str, ...], ...]:
     """Parse only control flow whose successful status proves every prior stage.
 
     A simple command and an all-``&&`` chain preserve that implication.  Other
@@ -484,7 +641,7 @@ def _shell_stages(command: str, *, allow_pipes: bool = False) -> tuple[tuple[str
     so it is rejected rather than partially classified.
     """
     stages: list[tuple[str, ...]] = []
-    segments = _status_proving_segments(command, allow_pipes=allow_pipes)
+    segments = _status_proving_segments(command, allow_pipes=allow_pipes, attempt_only=attempt_only)
     if not segments:
         return ()
     try:
@@ -501,7 +658,9 @@ def _shell_stages(command: str, *, allow_pipes: bool = False) -> tuple[tuple[str
     return tuple(stages)
 
 
-def _status_proving_segments(command: str, *, allow_pipes: bool = False) -> tuple[str, ...]:
+def _status_proving_segments(
+    command: str, *, allow_pipes: bool = False, operators: list[str] | None = None, attempt_only: bool = False
+) -> tuple[str, ...]:
     segments: list[str] = []
     start = 0
     index = 0
@@ -539,12 +698,22 @@ def _status_proving_segments(command: str, *, allow_pipes: bool = False) -> tupl
         if character == "`" or (character == "$" and command[index + 1 : index + 2] == "("):
             return ()
         if character in {"|", ";"} and allow_pipes:
+            if attempt_only and command[index : index + 2] == "||":
+                segment = command[start:index].strip()
+                if not segment:
+                    return ()
+                segments.append(segment)
+                start = index + 2
+                index += 2
+                continue
             if command[index + 1 : index + 2] in {"|", "&", ";"}:
                 return ()
             segment = command[start:index].strip()
             if not segment:
                 return ()
             segments.append(segment)
+            if operators is not None:
+                operators.append(character)
             start = index + 1
             index += 1
             continue
@@ -568,6 +737,8 @@ def _status_proving_segments(command: str, *, allow_pipes: bool = False) -> tupl
             if not segment:
                 return ()
             segments.append(segment)
+            if operators is not None:
+                operators.append("&&")
             start = index + 2
             index += 2
             continue
@@ -836,7 +1007,10 @@ def _runner_skips_execution(executable: str, arguments: tuple[str, ...]) -> bool
     if executable == "rspec":
         return _has_option(arguments, frozenset({"--dry-run"}))
     if executable in {"jest", "vitest"}:
-        if _has_option(arguments, frozenset({"--clearCache", "--init", "--list", "--listTests", "--showConfig"})):
+        if _has_option(
+            arguments,
+            frozenset({"--clearCache", "--init", "--list", "--listTests", "--showConfig"}),
+        ):
             return True
         return executable == "vitest" and _first_positional(arguments) == "list"
     if executable == "tox":
@@ -1022,7 +1196,17 @@ def _looks_like_test_source(path: str) -> bool:
     return (
         any(part in {"test", "tests", "spec", "specs"} for part in parts[:-1])
         or name.startswith(("test_", "spec_"))
-        or name.endswith(("_test.py", "_test.go", "_test.rs", ".test.js", ".test.ts", ".spec.js", ".spec.ts"))
+        or name.endswith(
+            (
+                "_test.py",
+                "_test.go",
+                "_test.rs",
+                ".test.js",
+                ".test.ts",
+                ".spec.js",
+                ".spec.ts",
+            )
+        )
     )
 
 
@@ -1061,4 +1245,9 @@ def _dedupe(values) -> tuple[str, ...]:
 
 
 # Compatibility name used by existing host-independent observers.
-contains_test_attempt = is_test_attempt
+def contains_test_attempt(command: str) -> bool:
+    """Also recognize a runner before an OR tail, without proving its status."""
+    return any(
+        _argv_is_test(stage, depth=0, allow_pipes=True)
+        for stage in _shell_stages(command, allow_pipes=True, attempt_only=True)
+    )

@@ -101,7 +101,17 @@ class MaintenanceProbe:
         return ModelReply(json.dumps(payload))
 
 
-async def host_for(tmp_path, monkeypatch, responses, *, stream=False, failures=(), extra_clients=(), stored=False):
+async def host_for(
+    tmp_path,
+    monkeypatch,
+    responses,
+    *,
+    stream=False,
+    failures=(),
+    extra_clients=(),
+    stored=False,
+    surface=SessionSurface.TUI,
+):
     reads, writes = [], []
 
     @tool
@@ -141,6 +151,6 @@ async def host_for(tmp_path, monkeypatch, responses, *, stream=False, failures=(
         model_registry=models,
         state_store=JsonFileStateStore(tmp_path / "sessions"),
         cwd=str(tmp_path),
-        surface=SessionSurface.TUI,
+        surface=surface,
     )
     return host, client, probe, reads, writes

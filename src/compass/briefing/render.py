@@ -5,12 +5,10 @@
 from __future__ import annotations
 
 import re
-from itertools import zip_longest
 from typing import Final
 
-from compass.briefing.evidence import render_previously_read
+from compass.briefing.failures import failed_check_reviews
 from compass.briefing.policy import weak_requirements
-from compass.claims.coverage import is_weak_coverage
 from compass.claims.models import (
     ClaimGrounding,
     ClaimRecord,
@@ -34,13 +32,74 @@ _GROUNDING_ORDER: Final[dict[ClaimGrounding, int]] = {
     "issue": 5,
 }
 _COVERAGE_LABEL: Final[dict[str, str]] = {
-    "none": "no-evidence",
     "stated": "claimed",
     "self_check": "self-check",
     "repo": "code-read",
     "new_test": "session-test",
     "repo_test": "repo-tested",
 }
+# Shared by the Brief and Compass UI; explain provenance, never completion.
+_SOURCE_MEANINGS = {
+    "agent-only": "no recognized repository/test backing for this assertion",
+    "code-read": "repository content was read, not behavior-tested",
+    "issue": "task or issue document",
+    "self-check": "execution check recorded, not necessarily passed",
+    "session-test": "test added in this session",
+    "repo-test": "repository-original test",
+    "repo-tested": "repository-original test",
+    "no-evidence": "no usable related evidence",
+    "claimed": "agent statement only",
+}
+
+
+def claim_legend(labels) -> str:
+    labels = tuple(dict.fromkeys(labels))
+    meanings = "; ".join(f"{label} = {_SOURCE_MEANINGS[label]}" for label in labels if label in _SOURCE_MEANINGS)
+    return "Key: grounding = evidence source." + ("\n  " + meanings if meanings else "")
+
+
+BRIEF_READING_GUIDE = (
+    "How to read this Brief:\n"
+    "Goal = objective; R = requirement; K = constraint; C = recorded finding; E = evidence. "
+    "Trailing [C-IDs] link requirements to related findings; E-IDs link findings to evidence. "
+    "R/K source labels describe the strongest linked current evidence, not coverage of every clause. "
+    "These links and evidence labels do not certify completion.\n"
+    "Key: grounding = evidence source. code-read = repository content read; "
+    "session-test = test added this session; repo-test/repo-tested = repository-original test; "
+    "self-check = execution check (not necessarily passed); agent-only/claimed = agent statement; "
+    "issue = task document; stated = decision or assertion.\n"
+    "No linked claims = no related findings recorded; support unconfirmed = related findings exist, "
+    "but usable current support has not been established.\n"
+    "Use inspect_compass_brief with an R/K/C/E ID for full details."
+)
+
+
+def _claims_intro(snapshot: ClaimSnapshot, shown: int, labels=(), *, compact=False) -> str:
+    active = sum(item.id in snapshot.state.active_ids for item in snapshot.claims)
+    heading = f"Claims ({len(snapshot.claims)} total, {active} active, {shown} shown):\n"
+    return (
+        heading + 'All Claims (including history): inspect_compass_brief(["claims"]); '
+        "use a C-ID for full Claim details or E-ID for evidence details."
+    )
+
+
+def requirement_legend(levels=(), *, compact=False) -> str:
+    key = (
+        "Key: ! = no evidence, agent statement or one-off check; ? = code read, session-added test or recheck needed; "
+        "+ (or blank) = current repository-original test backing. These markers do not certify completion."
+    )
+    if compact:
+        return key
+    meanings = "; ".join(
+        f"{label} = {_SOURCE_MEANINGS[label]}" for label in dict.fromkeys(levels) if label in _SOURCE_MEANINGS
+    )
+    return (
+        key
+        + ("\n  " + meanings if meanings else "")
+        + ("\n  R = requirement; K = constraint; C = Claim; E = Evidence. Labels describe evidence, not satisfaction.")
+    )
+
+
 _RUNTIME_GOAL_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:\bCurrently at\b[^.;\n]*[.;]?|\bStep\s+\d+\b[^.;\n]*[.;]?)",
     re.IGNORECASE,
@@ -68,10 +127,12 @@ def render_active_brief(
     repo_path: str = "",
     max_already_read: int | None = None,
     brief_budget_chars: int | None = None,
+    requirement_excerpt_chars: int = _REQUIREMENT_LABEL_CHARS,
+    claim_excerpt_chars: int = _CLAIM_TEXT_CHARS,
     detail_entry: str = CANONICAL_DETAIL_ENTRY,
     detail_renderer=None,
 ) -> str:
-    """Render the complete active projection; explicit budgets retain legacy evaluation behavior."""
+    """Render active context; max_already_read is accepted for legacy callers but no longer displayed."""
     brief, _actions = render_active_brief_with_actions(
         snapshot,
         goal,
@@ -79,8 +140,9 @@ def render_active_brief(
         current_step=current_step,
         phase=phase,
         repo_path=repo_path,
-        max_already_read=max_already_read,
         brief_budget_chars=brief_budget_chars,
+        requirement_excerpt_chars=requirement_excerpt_chars,
+        claim_excerpt_chars=claim_excerpt_chars,
         detail_entry=detail_entry,
         detail_renderer=detail_renderer,
     )
@@ -97,10 +159,19 @@ def render_active_brief_with_actions(
     repo_path: str = "",
     max_already_read: int | None = None,
     brief_budget_chars: int | None = None,
+    requirement_excerpt_chars: int = _REQUIREMENT_LABEL_CHARS,
+    claim_excerpt_chars: int = _CLAIM_TEXT_CHARS,
     detail_entry: str = CANONICAL_DETAIL_ENTRY,
     detail_renderer=None,
 ) -> tuple[str, tuple[str, ...]]:
     """Render the Brief and report every deterministic budget action applied."""
+    guide = BRIEF_READING_GUIDE if brief_budget_chars is None or brief_budget_chars >= 3000 else ""
+    omitted_guide = not bool(guide)
+    open_loops = open_loop_reminder(
+        snapshot,
+        requirement_entries(goal),
+        current_step=current_step if current_step is not None else (evidence[-1].sequence if evidence else None),
+    )
     if brief_budget_chars is None:
         brief, actions = _render_canonical_brief(
             snapshot,
@@ -109,24 +180,22 @@ def render_active_brief_with_actions(
             current_step=current_step,
             phase=phase,
             repo_path=repo_path,
-            max_already_read=None,
             brief_budget_chars=None,
+            requirement_excerpt_chars=requirement_excerpt_chars,
+            claim_excerpt_chars=claim_excerpt_chars,
         )
         reference = _reference_contract(snapshot, goal, budget=None)
-        focus = _verification_focus(snapshot, goal, evidence, budget=None)
-        brief = "\n\n".join(section for section in (reference, brief, focus) if section)
+        brief = "\n\n".join(section for section in (guide, reference, brief, open_loops) if section)
         rendered = detail_renderer(brief) if detail_renderer else brief.replace(CANONICAL_DETAIL_ENTRY, detail_entry)
         return rendered, actions
     budget = max(1, brief_budget_chars)
-    canonical_budget = budget
+    omitted_open_loops = bool(open_loops and len(open_loops) + 100 > budget)
+    if omitted_open_loops:
+        open_loops = ""
+    canonical_budget = budget - (len(open_loops) + 2 if open_loops else 0) - (len(guide) + 2 if guide else 0)
     while True:
         reference = (
             _reference_contract(snapshot, goal, budget=canonical_budget * 2 // 5) if canonical_budget >= 1400 else ""
-        )
-        focus = (
-            _verification_focus(snapshot, goal, evidence, budget=min(650, canonical_budget // 3))
-            if canonical_budget >= 1400
-            else ""
         )
         brief, actions = _render_canonical_brief(
             snapshot,
@@ -135,23 +204,35 @@ def render_active_brief_with_actions(
             current_step=current_step,
             phase=phase,
             repo_path=repo_path,
-            max_already_read=max_already_read,
-            brief_budget_chars=canonical_budget
-            - len(focus)
-            - (2 if focus else 0)
-            - len(reference)
-            - (2 if reference else 0),
+            brief_budget_chars=canonical_budget - len(reference) - (2 if reference else 0),
+            requirement_excerpt_chars=requirement_excerpt_chars,
+            claim_excerpt_chars=claim_excerpt_chars,
         )
         if reference:
             brief = reference + "\n\n" + brief
-        if focus:
-            brief += "\n\n" + focus
+        if guide:
+            brief = guide + "\n\n" + brief
+        if open_loops:
+            brief += "\n\n" + open_loops
         rendered = detail_renderer(brief) if detail_renderer else brief.replace(CANONICAL_DETAIL_ENTRY, detail_entry)
         if len(rendered) <= budget:
-            return rendered, actions
+            return rendered, (
+                *actions,
+                *(("open_loops_omitted_for_budget",) if omitted_open_loops else ()),
+                *(("reading_guide_omitted_for_budget",) if omitted_guide else ()),
+            )
         # Re-render whole entries instead of cutting a Claim or host command.
         # The one-character omission marker contains no entry and always fits.
-        canonical_budget = max(1, canonical_budget - (len(rendered) - budget))
+        if canonical_budget == 1 and open_loops:
+            open_loops = ""
+            omitted_open_loops = True
+            canonical_budget = budget - (len(guide) + 2 if guide else 0)
+        elif canonical_budget == 1 and guide:
+            guide = ""
+            omitted_guide = True
+            canonical_budget = budget
+        else:
+            canonical_budget = max(1, canonical_budget - (len(rendered) - budget))
 
 
 def _reference_contract(snapshot: ClaimSnapshot, goal: GoalState, *, budget: int | None) -> str:
@@ -177,149 +258,6 @@ def _reference_contract(snapshot: ClaimSnapshot, goal: GoalState, *, budget: int
     return "\n".join(lines) if len(lines) > 1 else ""
 
 
-def _failed_check_claims(snapshot: ClaimSnapshot, evidence: tuple[EvidenceRecord, ...]):
-    """Follow merged provenance to the original failed scope, not the latest passing result.
-
-    A merge hides children from the active projection but does not resolve them.
-    Explicit correction/supersession still retires a check through the existing
-    claim protocol. Missing legacy children and cyclic data grant no evidence.
-    """
-    records = {item.id: item for item in snapshot.claims}
-    failed = {evidence_id(item.sequence): item for item in evidence if item.outcome == "error"}
-    behavior_claims = {
-        ref
-        for identity, coverage in snapshot.state.requirement_coverage.items()
-        if identity.startswith("R")
-        for ref in coverage.claim_ids
-    }
-    for parent in snapshot.claims:
-        if parent.id not in snapshot.state.active_ids:
-            continue
-        pending, seen = [(parent.id, False)], set()
-        while pending:
-            identity, expanded = pending.pop()
-            if identity in seen and not expanded:
-                continue
-            seen.add(identity)
-            item = records.get(identity)
-            if item is None or item.verdict == "stale" or item.superseded_by:
-                continue
-            if not expanded:
-                pending.append((identity, True))
-                pending.extend((child, False) for child in reversed(item.supporting_claim_ids))
-                continue
-            refs = tuple(
-                ref
-                for ref in item.evidence_refs
-                if ref in failed
-                and (
-                    failed[ref].kind == "test"
-                    or is_test_attempt(failed[ref].target)
-                    or (parent.id in behavior_claims and failed[ref].action_class in {"reproduce", "self_script"})
-                )
-            )
-            # Prefer the original leaf's scope over its compressed parent text.
-            if item.kind == "observation" and refs:
-                yield parent, item, refs
-
-
-def _verification_focus(
-    snapshot: ClaimSnapshot, goal: GoalState, evidence: tuple[EvidenceRecord, ...], *, budget: int
-) -> str:
-    """Questions derived from live references, never new findings or coverage credit."""
-    active = {
-        item.id: item
-        for item in snapshot.claims
-        if item.id in snapshot.state.active_ids and item.verdict != "stale" and not item.superseded_by
-    }
-    requirements = requirement_entries(goal)
-    # Rank existing facts, not inferred defects. A nonzero grep exit is not a
-    # failed behavior check; require a test attempt, or a reproduction/self-check
-    # already associated with a behavior requirement. Later references alone do
-    # not establish that the original error was resolved for the same input.
-    candidates: list[tuple[int, str, str, str]] = []
-    for parent, item, refs in _failed_check_claims(snapshot, evidence):
-        identities = tuple(dict.fromkeys((parent.id, item.id, *(refs if budget is None else refs[:2]))))
-        candidates.append(
-            (
-                0,
-                ", ".join(identities),
-                item.statement,
-                "Same-scope resolution needed; changed tests or unrelated passes do not resolve this error.",
-            )
-        )
-        if budget is not None:
-            break  # Bounded evaluation leaves room for separate contract checks.
-    for tension in tension_lines(active, snapshot.conflict_notes, unresolved_only=True):
-        refs, _, note = tension.removeprefix("- ").partition(": ")
-        candidates.append(
-            (4 if refs.startswith("K") else 1, refs, note, "Which check resolves these conflicting scopes?")
-        )
-    # Coverage/age warnings already live in the canonical Brief. Reusing the
-    # committed revision here lets the bounded review window visit other clauses
-    # instead of repeatedly asking about the same recently touched requirements.
-    # K entries can contain independently binding public shapes/invariants.
-    # Rotate the entire contract; giving every R a higher rank starves all K.
-    contract = [
-        entry
-        for pair in zip_longest(
-            [entry for entry in requirements if entry[0].startswith("R")],
-            [entry for entry in requirements if entry[0].startswith("K")],
-        )
-        for entry in pair
-        if entry is not None
-    ]
-    if contract:
-        offset = snapshot.state.revision % len(contract)
-        contract = contract[offset:] + contract[:offset]
-    for identity, content in contract:
-        coverage = snapshot.state.requirement_coverage.get(identity, RequirementCoverage())
-        links = [ref for ref in coverage.claim_ids if ref in active]
-        if budget is not None:
-            links = links[-2:]
-        refs = ", ".join((identity, *links))
-        if identity.startswith("K"):
-            question = "Which action checks this constraint?"
-        elif coverage.level in {"new_test", "repo_test", "self_check"}:
-            question = "Which caller/input exposes an assumption shared by implementation and tests?"
-        else:
-            question = "Which public entry points or clauses remain unchecked?"
-        candidates.append((3, refs, content, question))
-    if not candidates:
-        return ""
-    if budget is None:
-        return "\n".join(
-            [
-                "Verification focus — questions, not findings:",
-                *(
-                    f"- {refs}: {content} — {question}"
-                    for _, refs, content, question in sorted(candidates, key=lambda item: item[0])
-                ),
-            ]
-        )
-    lines = ["Verification focus — questions, not findings; excerpts: inspect IDs for full context:"]
-    row_budget = (budget - len(lines[0]) - 3) // 3
-    ordered = sorted(candidates, key=lambda item: item[0])
-    contract_shown = False
-    for priority, refs, content, question in ordered:
-        # Multiple unresolved conflicts must not consume every slot forever.
-        # Keep one slot for the rotating contract without clearing any conflict.
-        if len(lines) == 3 and contract and not contract_shown and priority != 3:
-            continue
-        prefix, suffix = f"- {refs}: ", f" — {question}"
-        allowance = min(
-            budget - len("\n".join(lines)) - 1, max(row_budget, budget * 2 // 3) if priority == 0 else row_budget
-        )
-        text_budget = allowance - len(prefix) - len(suffix)
-        if text_budget < 20:
-            continue
-        lines.append(prefix + statement_excerpt(" ".join(content.split()), text_budget) + suffix)
-        contract_shown |= priority == 3
-        if budget is not None and len(lines) == 4:
-            break
-    return "\n".join(lines) if len(lines) > 1 else ""
-
-
 def _render_canonical_brief(
     snapshot: ClaimSnapshot,
     goal: GoalState,
@@ -328,8 +266,9 @@ def _render_canonical_brief(
     current_step: int | None,
     phase: str,
     repo_path: str,
-    max_already_read: int | None,
     brief_budget_chars: int | None,
+    requirement_excerpt_chars: int = _REQUIREMENT_LABEL_CHARS,
+    claim_excerpt_chars: int = _CLAIM_TEXT_CHARS,
 ) -> tuple[str, tuple[str, ...]]:
     unbounded = brief_budget_chars is None
     latest_evidence_step = evidence[-1].sequence if evidence else 0
@@ -342,34 +281,36 @@ def _render_canonical_brief(
         active[item]
         for item in snapshot.state.active_ids
         if item in active
-        and (
-            unbounded
-            or (active[item].kind != "activity" and active[item].verdict != "stale" and not active[item].superseded_by)
-        )
+        and active[item].kind != "activity"
+        and not active[item].needs_refresh
+        and not active[item].superseded_by
     ]
     # A grep miss or shell/poll timeout is not by itself an unresolved behavior failure.
-    # Preserve old failed checks ahead of routine newer observations; age alone cannot resolve them.
+    # Failure history is independently indexed; select recent findings relevant to the current contract.
     failed_refs = {
         evidence_id(item.sequence)
         for item in evidence
         if item.outcome == "error" and (item.kind == "test" or is_test_attempt(item.target))
     }
-    failed_claim_ids = frozenset(parent.id for parent, _item, _refs in _failed_check_claims(snapshot, evidence))
-    shown.sort(key=lambda item: _claim_sort_key(item, failed_refs, failed_claim_ids))
+    failed_claim_ids = frozenset(
+        ref for review in failed_check_reviews(snapshot, evidence) for ref in review["claim_ids"]
+    )
+    related = {
+        ref
+        for identity, _ in requirement_entries(goal)
+        for ref in snapshot.state.requirement_coverage.get(identity, RequirementCoverage()).claim_ids
+    }
+    shown.sort(key=lambda item: (item.id not in related, *_claim_sort_key(item, failed_refs, failed_claim_ids)))
     actions: list[str] = []
-    all_tensions = tension_lines(active, snapshot.conflict_notes)
+    all_tensions = tension_lines(active, snapshot.conflict_notes, requirements=requirement_entries(goal))
     tension_count = len(all_tensions)
-    already_read_limit = None if unbounded else min(4, max(0, 4 if max_already_read is None else max_already_read))
-    if max_already_read is not None and already_read_limit is not None and max_already_read > already_read_limit:
-        actions.append("already_read_4")
-
     # Keep a small window of concrete observations/risks while shortening prose.
     # Otherwise a long contract can consume the entire Brief and hide every fact.
-    claim_limit = len(shown)
-    priority_claims = [item for item in shown if _priority_claim(item)]
+    claim_limit = min(10, len(shown))
+    priority_claims = [item for item in shown[:10] if _priority_claim(item)]
     claim_floor = min(3, len(priority_claims))
-    requirement_chars = None if unbounded else _REQUIREMENT_LABEL_CHARS
-    tension_chars = None if unbounded else 180
+    requirement_chars = None
+    claim_chars = None
 
     def _render(claims: int) -> str:
         return _render_brief(
@@ -382,48 +323,56 @@ def _render_canonical_brief(
             current_step=effective_current_step,
             phase=phase,
             repo_path=repo_path,
-            max_already_read=already_read_limit,
             requirement_chars=requirement_chars,
-            tension_chars=tension_chars,
+            claim_chars=claim_chars,
         )
 
     brief = _render(claim_limit)
     if unbounded:
         return brief, (f"tensions_rendered_{tension_count}", "tensions_suppressed_0")
     budget = max(1, brief_budget_chars)
-    while len(brief) > budget and already_read_limit > 0:
-        already_read_limit -= 1
-        actions.append(f"already_read_{already_read_limit}")
+    if len(brief) > budget:
+        requirement_chars = requirement_excerpt_chars
+        claim_chars = claim_excerpt_chars
+        actions.append("item_excerpts_applied")
         brief = _render(claim_limit)
     while len(brief) > budget and claim_limit > claim_floor:
         claim_limit -= 1
         brief = _render(claim_limit)
-    while len(brief) > budget and requirement_chars > 64:
+    while len(brief) > budget and requirement_chars is not None and requirement_chars > 64:
         requirement_chars = max(64, requirement_chars - 16)
         actions.append(f"requirement_chars_{requirement_chars}")
-        brief = _render(claim_limit)
-    while len(brief) > budget and tension_chars > 48:
-        tension_chars = max(48, tension_chars - 16)
-        actions.append(f"tension_chars_{tension_chars}")
         brief = _render(claim_limit)
     if len(brief) > budget:
         actions.append("brief_compacted")
         priority_lines: list[str] = []
+        priority_labels: list[str] = []
         priority_budget = budget // 2 if budget >= 700 else 0
         for item in priority_claims:
-            candidate = [*priority_lines, _claim_line(item, statement_chars=_CLAIM_TEXT_CHARS)]
-            if len("\n".join(candidate)) + 100 > priority_budget:
+            candidate = [*priority_lines, _claim_line(item, statement_chars=claim_excerpt_chars)]
+            labels = [*priority_labels, claim_source_label(item)]
+            if (
+                len("\n".join(candidate)) + len(_claims_intro(snapshot, len(candidate), labels, compact=True)) + 4
+                > priority_budget
+            ):
                 continue  # Omit this whole row, not every later row that would fit.
             priority_lines = candidate
+            priority_labels = labels
         claim_limit = len(priority_lines)
         priority_block = (
-            f"\nClaims ({len(active)} active, {claim_limit} shown; remaining details: inspect_compass_brief):\n"
+            "\n"
+            + _claims_intro(snapshot, claim_limit, priority_labels, compact=True)
+            + "\n"
             + "\n".join(priority_lines)
             if priority_lines
             else ""
         )
         if not priority_block and active and budget >= 300:
-            priority_block = f"\nClaims ({len(active)} active, 0 shown; details omitted: inspect_compass_brief)."
+            priority_block = (
+                "\nClaims ("
+                + str(len(snapshot.claims))
+                + ' total, 0 shown; details omitted): inspect_compass_brief(["claims"]).'
+            )
         brief = (
             _minimal_brief(
                 snapshot,
@@ -431,6 +380,7 @@ def _render_canonical_brief(
                 active=active,
                 current_step=effective_current_step,
                 budget=budget - len(priority_block),
+                requirement_chars=min(48, requirement_chars),
             )
             + priority_block
         )
@@ -458,9 +408,8 @@ def _render_brief(
     current_step: int | None,
     phase: str,
     repo_path: str,
-    max_already_read: int | None,
     requirement_chars: int | None,
-    tension_chars: int | None,
+    claim_chars: int | None,
 ) -> str:
     visible_claims = shown[:claim_limit]
     requirements = requirement_entries(goal)
@@ -473,102 +422,58 @@ def _render_brief(
             f"[maintenance degraded: last maintained through step {snapshot.state.processed_step}; "
             "later evidence is pending. Earlier claims are not current guarantees; unverified decisions remain assumptions.]"
         )
-    lines.extend(
-        [
-            "[Goal & Claims — Reminder]",
-            "Compiled only from evidence already recorded in this session. It adds no new facts.",
-            (
-                "Use the latest reminder. Call inspect_compass_brief with a C-ID, R-ID, or K-ID before relying on weak or "
-                "conflicting claims."
-            ),
-            "",
-            f"Goal: {description}",
-        ]
-    )
+    lines.append(f"Goal: {description}")
     lines.extend(_contract_warning(goal))
     lines.extend(_symptom_context(goal, compact=False, complete=requirement_chars is None))
     top_conflicts = requirement_conflicts(
-        active, snapshot.conflict_notes, limit=None if requirement_chars is None else _REQUIREMENT_CONFLICTS_SHOWN
+        active,
+        snapshot.conflict_notes,
+        requirements=requirements,
+        limit=None if requirement_chars is None else _REQUIREMENT_CONFLICTS_SHOWN,
     )
     if top_conflicts:
         lines.extend(("", *_requirement_conflict_block(top_conflicts)))
-    _append_weak_escalation(
-        lines,
-        snapshot,
-        requirements,
-        current_step=current_step,
-    )
     behavior_requirements = tuple(item for item in requirements if item[0].startswith("R"))
     constraints = tuple(item for item in requirements if item[0].startswith("K"))
     _append_requirement_section(
         lines,
         snapshot,
-        title="Requirements:"
-        if requirement_chars is None
-        else 'Requirements (issue text is in your prompt; full text: inspect_compass_brief(["R2"])):',
+        title="Requirements:",
         items=behavior_requirements,
         content_chars=requirement_chars,
     )
     _append_requirement_section(
         lines,
         snapshot,
-        title="Constraints (independently binding):"
-        if requirement_chars is None
-        else 'Constraints (independently binding; full text: inspect_compass_brief(["K1"])):',
+        title="Constraints:",
         items=constraints,
         content_chars=requirement_chars,
     )
-    if requirements:
-        lines.extend(
-            (
-                "",
-                (
-                    'Requirements and constraints marked "!" have no strong evidence yet; "?" means code-read, '
-                    "a newly-added test, or test claims without current support. Reading code does not show the behavior holds: until a test "
-                    "exercises it, a requirement stays open. Re-check each "
-                    'before finishing, covering every clause (e.g. both "provided" and "changed").'
-                ),
-            )
-        )
-
-    if any(item.kind == "stated" and item.grounding == "agent_only" for item in shown):
-        lines.extend(
-            (
-                "",
-                (
-                    "Unverified assumptions carried from earlier phases are marked grounding=agent-only below. "
-                    "Check the stated condition; a changed test input or expectation does not resolve the original gap. "
-                    "Use inspect_compass_brief by C-ID for details."
-                ),
-            )
-        )
-
-    lines.extend(("", f"Claims ({len(active)} active, {len(visible_claims)} shown):"))
+    lines.extend(
+        ("", _claims_intro(snapshot, len(visible_claims), (claim_source_label(item) for item in visible_claims)))
+    )
     if visible_claims:
-        lines.extend(
-            _claim_line(item, statement_chars=None if requirement_chars is None else _CLAIM_TEXT_CHARS)
-            for item in visible_claims
-        )
-        if len(shown) > len(visible_claims):
-            lines.append(f"- +{len(shown) - len(visible_claims)} more (inspect_compass_brief([]))")
+        lines.extend(_claim_line(item, statement_chars=claim_chars) for item in visible_claims)
     elif active:
-        lines.append("- Active claims omitted from this view; inspect_compass_brief([]) returns their details.")
+        lines.append(
+            '- Active claims omitted from this view; inspect_compass_brief(["claims"]) returns all recorded Claims.'
+        )
     else:
         lines.append("- No maintained claims yet.")
 
-    conflict_lines = [item for item in tension_lines(active, snapshot.conflict_notes) if item not in top_conflicts]
+    conflict_lines = [
+        item
+        for item in tension_lines(active, snapshot.conflict_notes, requirements=requirement_entries(goal))
+        if item not in top_conflicts
+    ]
     if conflict_lines:
         lines.extend(
             (
                 "",
                 "Tensions (judge before acting):",
-                *(_truncate_tension_line(item, tension_chars) for item in conflict_lines),
+                *conflict_lines,
             )
         )
-
-    already_read = render_previously_read(evidence, root=repo_path, max_files=max_already_read)
-    if already_read:
-        lines.extend(("", "Already read:", *already_read))
 
     lines.append(evidence_freshness(snapshot, evidence, current_step=current_step))
     return "\n".join(lines).strip()
@@ -590,6 +495,12 @@ def evidence_freshness(snapshot: ClaimSnapshot, evidence: tuple[EvidenceRecord, 
     return f"Evidence recorded: {recorded}; Steps since last reminder: {since}."
 
 
+def _coverage_label(coverage: RequirementCoverage) -> str:
+    if coverage.level == "none":
+        return "support unconfirmed" if coverage.claim_ids else "no linked claims"
+    return _COVERAGE_LABEL.get(coverage.level, coverage.level)
+
+
 def _append_requirement_section(
     lines: list[str],
     snapshot: ClaimSnapshot,
@@ -600,45 +511,66 @@ def _append_requirement_section(
 ) -> None:
     if not items:
         return
-    active = {item.id: item for item in snapshot.claims if item.id in snapshot.state.active_ids}
     lines.extend(("", title))
-    if title.startswith("Requirements"):
-        lines.append(
-            "  Label = strongest evidence found so far, not proof of satisfaction. [names] are literal "
-            "contract tokens an acceptance check compares verbatim."
-        )
     for requirement_id, content in items:
         coverage = snapshot.state.requirement_coverage.get(requirement_id, RequirementCoverage())
-        marker = (
-            "! "
-            if coverage.level in {"none", "self_check", "stated"}
-            else "? "
-            if coverage.level in {"repo", "new_test"} or is_weak_coverage(coverage, active)
-            else "  "
-        )
-        level = _COVERAGE_LABEL.get(coverage.level, coverage.level)
-        identifiers = f" {', '.join(coverage.claim_ids)}" if coverage.claim_ids else ""
-        lines.append(
-            f"  {marker}{requirement_id} {level:<12}{identifiers} — {_requirement_digest(content, content_chars)}"
-        )
+        level = _coverage_label(coverage)
+        identifiers = f" [{', '.join(coverage.claim_ids)}]" if coverage.claim_ids else ""
+        lines.append(f"  {requirement_id} {level}: {_requirement_digest(content, content_chars)}{identifiers}")
 
 
-def _append_weak_escalation(
-    lines: list[str],
-    snapshot: ClaimSnapshot,
-    requirements: tuple[tuple[str, str], ...],
-    *,
-    current_step: int | None,
-) -> None:
-    reminders = attention_lines(snapshot, requirements, current_step=current_step)
-    if not reminders:
-        return
-    lines.extend(("", "OPEN LOOPS — weak evidence has remained unresolved:"))
-    lines.extend(reminders)
+def open_loop_reminder(snapshot, requirements, *, current_step=None) -> str:
+    """A short index into overdue weak support; original rows remain inspectable."""
+    active = {item.id: item for item in snapshot.claims if item.id in snapshot.state.active_ids}
+    refs: list[str] = []
+    for _, identity, _, _ in weak_requirements(snapshot, requirements, current_step=current_step, minimum_age=11):
+        if not identity.startswith("R"):
+            continue
+        refs.append(identity)
+        coverage = snapshot.state.requirement_coverage.get(identity, RequirementCoverage())
+        related = [
+            active[ref]
+            for ref in coverage.claim_ids
+            if ref in active and active[ref].kind != "activity" and not active[ref].superseded_by
+        ]
+        related.sort(key=lambda item: (item.created_step, parse_claim_id(item.id) or 0), reverse=True)
+        if related and related[0].id not in refs:
+            refs.append(related[0].id)
+        if len(refs) >= 5:
+            break
+    if not refs:
+        return ""
+    lines = ["OPEN LOOPS — weak support:", "Suggest to deep look:"]
+    for kind in ("R", "C"):
+        group = [ref for ref in refs[:5] if ref.startswith(kind)]
+        if not group:
+            continue
+        if kind == "C":
+            # Only requirement items have a weak-since timer. Do not invent a Claim duration.
+            reason = "Related claims for the weak-support items above."
+        else:
+            verb = "has" if len(group) == 1 else "have"
+            reason = f"{verb} weak evidence for more than 10 steps."
+        lines.append(f"- [{', '.join(group)}] {reason}")
+    lines.append("You can consider to enhance their evidence.")
+    return "\n".join(lines)
+
+
+def append_before_open_loops(body: str, section: str) -> str:
+    """Keep the generated ID-only footer below delivery-only failure details."""
+    prefix, separator, footer = body.rpartition("\n\nOPEN LOOPS — weak support:\n")
+    if separator and re.fullmatch(
+        r"Suggest to deep look:\n"
+        r"(?:- \[(?:[RK]\d+|C-\d{3,})(?:, (?:[RK]\d+|C-\d{3,})){0,4}\] [^\n]+\n){1,3}"
+        r"You can consider to enhance their evidence\.",
+        footer,
+    ):
+        return prefix + section + separator + footer
+    return body + section
 
 
 def attention_lines(snapshot, requirements, *, current_step=None, minimum_age=24, content_chars=None) -> list[str]:
-    """The same weak-coverage reminders for model context and sidebar groups."""
+    """Detailed weak-coverage reminders for the read-only sidebar."""
     overdue = weak_requirements(snapshot, requirements, current_step=current_step, minimum_age=minimum_age)
     lines = []
     for age, requirement_id, severity, content in overdue:
@@ -649,9 +581,7 @@ def attention_lines(snapshot, requirements, *, current_step=None, minimum_age=24
 
 
 def _priority_claim(item: ClaimRecord) -> bool:
-    return item.verdict != "stale" and (
-        item.kind in {"observation", "stated"} or item.verdict == "contradicted" or bool(item.conflicts_with)
-    )
+    return not item.needs_refresh and (item.kind in {"observation", "stated"} or bool(item.conflicts_with))
 
 
 def _claim_sort_key(
@@ -659,26 +589,20 @@ def _claim_sort_key(
 ) -> tuple[int, ...]:
     # Only failed checks raise visibility, not every failed shell operation.
     latest_ref = max(item.evidence_refs, key=lambda ref: parse_evidence_id(ref) or 0, default="")
-    risk = (
-        item.verdict == "contradicted"
-        or bool(item.conflicts_with)
-        or item.id in failed_claim_ids
-        or bool(set(item.evidence_refs) & failed_refs)
-    )
+    risk = bool(item.conflicts_with) or item.id in failed_claim_ids or bool(set(item.evidence_refs) & failed_refs)
     return (
-        item.verdict == "stale",
+        item.needs_refresh,
         not _priority_claim(item),
-        not (item.kind == "stated" and item.verdict == "unverified"),
-        not risk,
         -(parse_evidence_id(latest_ref) or 0),
         -item.created_step,
+        not risk,
         _GROUNDING_ORDER[item.grounding],
         -(parse_claim_id(item.id) or 0),
     )
 
 
-def _claim_line(item: ClaimRecord, *, statement_chars: int | None) -> str:
-    grounding = {
+def claim_source_label(item: ClaimRecord) -> str:
+    return {
         "agent_only": "agent-only",
         "self_check": "self-check",
         "new_test": "session-test",
@@ -686,7 +610,11 @@ def _claim_line(item: ClaimRecord, *, statement_chars: int | None) -> str:
         "issue": "issue",
         "repo": "code-read",
     }[item.grounding]
-    status = f" [grounding={grounding} · verdict={item.verdict}]"
+
+
+def _claim_line(item: ClaimRecord, *, statement_chars: int | None) -> str:
+    grounding = claim_source_label(item)
+    status = f" [grounding={grounding}]"
     kind = " [stated]" if item.kind == "stated" else ""
     if statement_chars is None:
         provenance = ", ".join(item.evidence_refs)
@@ -716,12 +644,14 @@ def tension_lines(
     notes: tuple[tuple[str, str, str], ...],
     *,
     unresolved_only: bool = False,
+    requirements: tuple[tuple[str, str], ...] = (),
 ) -> list[str]:
     """Render tensions and resolution history, or only unresolved review work.
 
     Computing it from all active claims is what keeps a conflict visible when
     neither of its two claims made the shown window.
     """
+    contract_text = dict(requirements)
     note_map = {frozenset((a, b)): note for a, b, note in notes}
     seen: set[frozenset[str]] = set()
     lines: list[str] = []
@@ -732,14 +662,19 @@ def tension_lines(
                 continue
             seen.add(pair)
             other = active[other_id]
-            note = note_map.get(pair) or f"{item.statement} ↔ {other.statement}"
+            note = note_map.get(pair) or "Recorded conflict; compare both claims."
             if not note.startswith("resolved: ") and any(
-                claim.verdict == "stale" or claim.superseded_by for claim in (item, other)
+                claim.needs_refresh or claim.superseded_by for claim in (item, other)
             ):
                 continue
             if unresolved_only and note.startswith("resolved: "):
                 continue
-            lines.append(f"- {item.id} ↔ {other_id}: {note}")
+            line = f"- {item.id} ↔ {other_id}: {note}"
+            if not note.startswith("resolved: "):
+                line += (
+                    f"\n  {item.id} recorded claim: {item.statement}\n  {other_id} recorded claim: {other.statement}"
+                )
+            lines.append(line)
     for a, b, note in notes:
         if unresolved_only and note.startswith("resolved: "):
             continue
@@ -753,14 +688,16 @@ def tension_lines(
         if pair in seen or (claim_id not in active and not note.startswith("resolved: ")):
             continue
         claim = active.get(claim_id)
-        if (
-            not note.startswith("resolved: ")
-            and claim is not None
-            and (claim.verdict == "stale" or claim.superseded_by)
-        ):
+        if not note.startswith("resolved: ") and claim is not None and (claim.needs_refresh or claim.superseded_by):
             continue
         seen.add(pair)
-        lines.append(f"- {requirement_id} ↔ {claim_id}: {note}")
+        line = f"- {requirement_id} ↔ {claim_id}: {note}"
+        if not note.startswith("resolved: "):
+            if requirement_id in contract_text:
+                line += f"\n  {requirement_id} recorded contract: {contract_text[requirement_id]}"
+            if claim is not None:
+                line += f"\n  {claim_id} recorded claim: {claim.statement}"
+        lines.append(line)
     return lines
 
 
@@ -769,9 +706,14 @@ def requirement_conflicts(
     notes: tuple[tuple[str, str, str], ...],
     *,
     limit: int | None = _REQUIREMENT_CONFLICTS_SHOWN,
+    requirements: tuple[tuple[str, str], ...] = (),
 ) -> list[str]:
     """The newest unresolved requirement ↔ claim tensions, shown whole at the top of every Brief."""
-    lines = [line for line in tension_lines(active, notes, unresolved_only=True) if line[2:3] in {"R", "K"}]
+    lines = [
+        line
+        for line in tension_lines(active, notes, unresolved_only=True, requirements=requirements)
+        if line[2:3] in {"R", "K"}
+    ]
     return lines if limit is None else lines[-limit:]
 
 
@@ -837,15 +779,6 @@ def _requirement_digest(value: str, length: int | None) -> str:
     return f"{prose}{token_suffix}".strip()
 
 
-def _truncate_tension_line(line: str, length: int | None) -> str:
-    if length is None:
-        return line
-    prefix, separator, note = line.partition(": ")
-    if not separator:
-        return _truncate(line, length)
-    return f"{prefix}: {_requirement_digest(note, length)}"
-
-
 def _delivered_tension_count(brief: str, tensions: list[str]) -> int:
     return sum(line.partition(":")[0].removeprefix("- ") in brief for line in tensions)
 
@@ -857,14 +790,15 @@ def _minimal_brief(
     active: dict[str, ClaimRecord],
     current_step: int | None,
     budget: int,
+    requirement_chars: int = 48,
 ) -> str:
     """Build a compact critical index instead of slicing a full reminder mid-section."""
     requirements = requirement_entries(goal)
     step = max(snapshot.state.processed_step, current_step or 0)
-    top_conflicts = requirement_conflicts(active, snapshot.conflict_notes)
+    top_conflicts = requirement_conflicts(active, snapshot.conflict_notes, requirements=requirements)
     tensions = [
-        _truncate_tension_line(item, 32).removeprefix("- ")
-        for item in tension_lines(active, snapshot.conflict_notes)
+        item.removeprefix("- ")
+        for item in tension_lines(active, snapshot.conflict_notes, requirements=requirement_entries(goal))
         if item not in top_conflicts
     ]
     # Requirement tensions outrank claim-to-claim ones when not all fit.
@@ -879,6 +813,7 @@ def _minimal_brief(
         conflicts=top_conflicts,
         budget=budget,
         include_contract_content=True,
+        requirement_chars=requirement_chars,
     )
     if len(result) <= budget:
         return result
@@ -896,6 +831,7 @@ def _minimal_brief(
         conflicts=top_conflicts,
         budget=budget,
         include_contract_content=False,
+        requirement_chars=requirement_chars,
     )
     if len(result) <= budget:
         return result
@@ -912,16 +848,16 @@ def _render_minimal_brief(
     conflicts: list[str],
     budget: int,
     include_contract_content: bool,
+    requirement_chars: int = 48,
 ) -> str:
     """Render compact contract rows, optionally dropping only their prose."""
     lines: list[str] = []
-    active = {item.id: item for item in snapshot.claims if item.id in snapshot.state.active_ids}
     if snapshot.state.maintenance_degraded_after_step is not None:
         lines.append(
             f"[maintenance degraded: last maintained through step {snapshot.state.processed_step}; "
             "later evidence is pending. Earlier claims are not current guarantees; unverified decisions remain assumptions.]"
         )
-    lines.extend(("[Goal & Claims — compact reminder]", f"Goal: {_requirement_digest(goal.description, 80)}"))
+    lines.append(f"Goal: {_requirement_digest(goal.description, 80)}")
     lines.extend(_contract_warning(goal))
     lines.extend(_symptom_context(goal, compact=True))
     lines.extend(_requirement_conflict_block(conflicts))
@@ -932,24 +868,17 @@ def _render_minimal_brief(
         rows = []
         for requirement_id, content in items:
             coverage = snapshot.state.requirement_coverage.get(requirement_id, RequirementCoverage())
-            marker = (
-                "!"
-                if coverage.level in {"none", "self_check", "stated"}
-                else "?"
-                if coverage.level in {"repo", "new_test"} or is_weak_coverage(coverage, active)
-                else "+"
-            )
-            since = snapshot.state.weak_requirement_since.get(requirement_id)
-            age = f"/{max(0, step - since)}steps" if since is not None and marker == "!" else ""
-            row = f"{requirement_id}{marker}/{_COVERAGE_LABEL.get(coverage.level, coverage.level)}{age}"
+            row = f"{requirement_id}/{_coverage_label(coverage)}"
             # Behavioral requirement wording often carries exact output keys
             # that must remain visible.  On the ID-only fallback, retain that
             # bounded R prose while K rows remain traceable by their complete
             # ID list and can be expanded with inspect_compass_brief.
             if include_contract_content or prefix == "R":
-                row = f"{row} {_requirement_digest(content, 48)}"
+                row = f"{row} {_requirement_digest(content, requirement_chars)}"
+            if coverage.claim_ids:
+                row += f" [{', '.join(coverage.claim_ids)}]"
             rows.append(row)
-        lines.append(f"{title}: " + "; ".join(rows))
+        lines.extend((f"{title}:", *rows))
     footer = (
         f"Evidence step: {step}; Steps since last reminder: {max(0, step - snapshot.state.last_brief_step)}. "
         "inspect_compass_brief([...]) returns every full item."
@@ -998,7 +927,7 @@ def _traceable_contract_index(
         lines.append(
             f"{title}: {len(ids)} details omitted; IDs {_compact_id_ranges(ids)} — inspect_compass_brief by ID."
         )
-    tension_count = len(tension_lines(active, snapshot.conflict_notes))
+    tension_count = len(tension_lines(active, snapshot.conflict_notes, requirements=requirement_entries(goal)))
     if tension_count:
         lines.append(f"Tensions: {tension_count} details omitted — inspect_compass_brief([]).")
     lines.append(f"Evidence step: {step}; inspect_compass_brief([...]) returns every full item.")

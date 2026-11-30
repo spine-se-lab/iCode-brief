@@ -33,7 +33,6 @@ def sample():
         "verify",
         1,
         grounding="repo_test",
-        verdict="supported",
         evidence_refs=("E-001",),
     )
     hidden = replace(claim, id="C-002", statement="Historical claim")
@@ -81,7 +80,6 @@ def test_projection_uses_core_groups_active_claims_and_real_links():
         "constraints",
         "claims",
         "tensions",
-        "already-read",
         "attention",
         "freshness",
     )
@@ -215,7 +213,7 @@ async def test_narrow_popup_tabs_reach_every_module_without_opening_a_dialog():
         await pilot.pause()
         tabs = dialog.query_one(TabbedContent)
         tabs.get_tab("zone-goal").focus()
-        for key in ("requirements", "constraints", "claims", "tensions", "already-read", "attention", "freshness"):
+        for key in ("requirements", "constraints", "claims", "tensions", "attention", "freshness"):
             await pilot.press("right")
             assert tabs.active == "zone-" + key
             assert app.screen is dialog
@@ -254,7 +252,7 @@ def test_record_status_is_hidden_without_changing_stored_contracts():
     groups, lookup = brief_entries(state.goal_state, state.claim_snapshot, state.evidence_records)
     assert groups["goal"][0].body == state.goal_state.description
     assert "pending" not in groups["goal"][0].body
-    assert groups["requirements"][0].summary == "First page starts at item 1"
+    assert groups["requirements"][0].summary == "First page starts at item 1 [C-001]"
     assert groups["constraints"][0].summary == "Do not mutate input"
     for identity in ("R1", "R2", "K1"):
         assert "Record status" not in lookup[identity].body
@@ -280,7 +278,7 @@ def test_contract_details_keep_links_without_evidence_support(coverage, refs):
         entry = lookup[identity]
         assert f"Associated Claims\n  {refs}" in entry.body
         assert "Evidence support" not in entry.body
-        assert entry.meta == (f"Related claims: {refs}" if coverage and coverage.claim_ids else refs)
+        assert entry.meta == ("" if coverage and coverage.claim_ids else refs)
         assert "pass/fail result" not in entry.body
         assert "none ·" not in entry.meta
         assert entry.links == (coverage.claim_ids if coverage else ())

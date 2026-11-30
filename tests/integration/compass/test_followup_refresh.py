@@ -191,12 +191,15 @@ async def test_native_agent_receives_refreshed_brief_without_explicit_requiremen
         await host.run_until_final(FIRST, timeout=10)
         first = requests[-1][-1]
         assert first.call_id == "brief-first"
-        assert "Reproduce pagination" in str(first.result)
+        from tests.integration.compass.test_unified_delivery import briefs
+
+        assert "Reproduce pagination" in briefs(client.call_history[-1][0])[-1]
         await host.run_until_final(SECOND, timeout=10)
         second = requests[-1][-1]
         assert second.call_id == "brief-second"
-        assert "Fix pagination" in str(second.result)
-        assert "暂时不要修改文件" not in str(second.result)
+        delivered = briefs(client.call_history[-1][0])[-1]
+        assert "Fix pagination" in delivered
+        assert "暂时不要修改文件" not in delivered
         assert model.extractions == 2
     finally:
         await host.shutdown()

@@ -291,6 +291,131 @@ class CompassSession:
         ]
         return tuple(lines)
 
+    def review_requirements(self) -> dict:
+        """Full contract/claim comparison for explicit final review, not a verdict.
+
+        Include strong links too: relevance and passing tests do not demonstrate
+        every clause. This view adds no model call or new evidence.
+        """
+        snapshot = self._current_claims()
+        active = {item.id: item for item in snapshot.claims if item.id in snapshot.state.active_ids}
+        used = set()
+        requirements = []
+        for identity, content in requirement_entries(self.goals.snapshot()):
+            coverage = snapshot.state.requirement_coverage.get(identity)
+            refs = [ref for ref in coverage.claim_ids if ref in active] if coverage else []
+            used.update(refs)
+            requirements.append({"id": identity, "requirement": content, "claim_ids": refs})
+        return {
+            "requirements": requirements,
+            "comparison_history": [
+                {
+                    "requirement_id": c.requirement_id,
+                    "claim_id": c.claim_id,
+                    "items": c.items,
+                    "checked_sequence": c.checked_sequence,
+                    "resolutions": c.resolutions,
+                }
+                for c in snapshot.state.requirement_checks
+                if dict(requirement_entries(self.goals.snapshot())).get(c.requirement_id) == c.requirement_text
+            ],
+            "claims": [
+                {
+                    "id": item.id,
+                    "statement": item.statement,
+                    "evidence_refs": list(item.evidence_refs),
+                    "needs_refresh": item.needs_refresh,
+                }
+                for item in active.values()
+                if item.id in used
+            ],
+            "guidance": (
+                "Compare every full requirement with the linked claims and original Evidence, including clauses "
+                "whose tests passed. Links mean relevance, not completion. For repeated operations, check both "
+                "the first operation and later operations on changed inputs; inspect output contents and state "
+                "transitions, not only existence or a green test count. Derive expectations from the original "
+                "contract. If wording admits multiple readings, make the chosen interpretation explicit and "
+                "check its consequences; do not infer the intended behavior from the implementation. "
+                "Run missing focused checks or report them as unverified before concluding."
+            ),
+        }
+
+    def review_checks(self) -> tuple[str, ...]:
+        """Bounded, actionable checks; delivery and Claim wording cannot close them."""
+        snapshot = self._current_claims()
+        requirements = dict(requirement_entries(self.goals.snapshot()))
+        records = {c.id: c for c in snapshot.claims}
+        active = {
+            c.id: c
+            for c in snapshot.claims
+            if c.id in snapshot.state.active_ids and not c.needs_refresh and not c.superseded_by
+        }
+        checks = [
+            c for c in snapshot.state.requirement_checks if c.requirement_text == requirements.get(c.requirement_id)
+        ]
+        # Resolutions are source-quoted by the existing maintenance call. Keep
+        # the original open items so later candidate invalidation reopens them.
+        resolved = {}
+        for check in checks:
+            current = active.get(check.claim_id)
+            if current is None or current.statement != check.claim_statement:
+                continue
+            for clause, ref, _observation, _basis in check.resolutions:
+                if ref in current.evidence_refs:
+                    key = check.requirement_id, " ".join(clause.split())
+                    resolved[key] = max(resolved.get(key, 0), int(ref[2:]))
+        lines = [
+            line + "\nCheck: inspect both original observations and test the same condition; "
+            "a recorded tension is not a confirmed current defect."
+            for line in tension_lines(
+                active, snapshot.conflict_notes, unresolved_only=True, requirements=tuple(requirements.items())
+            )
+        ]
+        groups = {}
+        # Concrete differing readings precede absent descriptions; newest within
+        # a class. Group by requirement instead of five fragments of one clause.
+        pending = [
+            (check, req, quote, relation)
+            for check in reversed(checks)
+            for req, quote, relation in check.items
+            if relation in {"not_stated", "reading_differs"}
+        ]
+        pending.sort(key=lambda row: row[3] != "reading_differs")
+        seen = set()
+        for check, req, quote, relation in pending:
+            key = check.requirement_id, " ".join(req.split())
+            if key in seen or resolved.get(key, 0) > check.checked_sequence:
+                continue
+            seen.add(key)
+            groups.setdefault(check.requirement_id, []).append((check, req, quote, relation))
+        for rid, items in groups.items():
+            # Full clauses/observations remain in contract_review and inspection.
+            selected = items[:2]
+            expected = "; ".join(f'"{req}"' for _, req, _, _ in selected)
+            observed = []
+            refs = []
+            for check, _req, quote, _relation in selected:
+                claim = records.get(check.claim_id)
+                current = active.get(check.claim_id)
+                historical = current is None or current.statement != check.claim_statement
+                observed.append(
+                    f"{check.claim_id} (recorded{', now changed/inactive' if historical else ''}): "
+                    f'"{quote or check.claim_statement}"'
+                )
+                if claim and claim.statement == check.claim_statement:
+                    refs.extend(claim.evidence_refs)
+            more = f" {len(items) - 2} further clauses remain in the recorded comparisons." if len(items) > 2 else ""
+            lines.append(
+                f"{rid}: Requirement: {expected}. Recorded observation: {'; '.join(dict.fromkeys(observed))}. "
+                "Check: compare the same input/configuration and expected versus actual public result; "
+                "inspect the cited evidence, then run a focused check or give a contract-backed explanation. "
+                "For self-written or changed tests, cite the original contract for the expected value; "
+                "a green test alone cannot establish that expectation. Pending until that condition is checked; "
+                f"Claim replacement or another passing suite does not resolve it.{more}"
+                + (f" [{', '.join(dict.fromkeys(refs))}]" if refs else "")
+            )
+        return tuple(lines[:5])
+
     async def exploration_context(self, budget: int = 60_000, per_item: int = 8_000) -> str:
         """Recorded tool output so far, newest first within ``budget`` characters, for grounding a task contract."""
         parts, used = [], 0
@@ -429,6 +554,7 @@ class CompassSession:
         coverage=None,
         drain_conversation=True,
         reassess_requirements: bool = False,
+        recover_pending: tuple[str, ...] = (),
     ) -> None:
         async with self._maintenance_lock:
             if output.strip():
@@ -459,6 +585,7 @@ class CompassSession:
                     phase_output=output,
                     stage_end=stage_end,
                     reassess_requirements=reassess_requirements,
+                    recover_pending=recover_pending,
                     repo_path=self._repo_path(),
                     mechanical_requirement_coverage=coverage or {},
                     agent_statements=statement_batch or (((step, output),) if output else ()),
@@ -643,7 +770,7 @@ class CompassSession:
         await self._restore_artifact_references(state.get(STATE_KEY), values[1])
         await self.goals.restore(values[0])
         await self.evidence.restore(values[1])
-        await self.claims.restore(values[2])
+        await self.claims.restore(values[2], repo_path=self._repo_path())
         self.statements = statements
         self.user_inputs = user_inputs
         self.notifications = notifications

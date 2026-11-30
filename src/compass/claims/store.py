@@ -9,24 +9,25 @@ import errno
 import json
 import logging
 import re
+import shlex
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Final, Literal
 
 from compass.claims.coverage import CoverageRetraction, is_weak_coverage, retract_links
 from compass.claims.models import (
     CLAIM_KINDS,
-    CLAIM_VERDICTS,
     MAX_CLAIM_DIGEST_LENGTH,
     MAX_CLAIM_STATEMENT_LENGTH,
+    MAX_CLAIMS,
     ClaimGrounding,
     ClaimKind,
     ClaimRecord,
     ClaimSnapshot,
     ClaimState,
-    ClaimVerdict,
     CoverageLevel,
+    RequirementCheck,
     RequirementCoverage,
     claim_id,
     parse_claim_id,
@@ -35,7 +36,13 @@ from compass.claims.models import (
     serialize_claim,
     serialize_claims,
 )
-from compass.evidence.actions import is_read_only_command, is_test_attempt, is_test_command
+from compass.evidence.actions import (
+    contains_test_attempt,
+    extract_files,
+    is_read_only_command,
+    is_test_command,
+    pipefail_test_stage,
+)
 from compass.evidence.models import EvidenceRecord
 from compass.ports import MissingArtifactStore, SessionArtifactStore
 
@@ -88,7 +95,6 @@ class NewClaim:
     evidence_digest: str = ""
     grounding: ClaimGrounding | None = None
     assumes_external_provision: bool = False
-    verdict: ClaimVerdict = "unverified"
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,7 +102,6 @@ class ClaimAugment:
     id: str
     evidence_refs: tuple[str, ...] = ()
     evidence_digest: str = ""
-    verdict: ClaimVerdict | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,6 +145,7 @@ class ClaimDelta:
     deactivate: tuple[ClaimDeactivate, ...] = ()
     requirement_coverage: tuple[tuple[str, tuple[str, ...]], ...] = ()
     coverage_retractions: tuple[CoverageRetraction, ...] = ()
+    requirement_checks: tuple[RequirementCheck, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,6 +189,20 @@ class ClaimStore:
         self._evidence_lookup = evidence_lookup
         self._session_created_paths = session_created_paths
 
+    def _has_newer_observation(self, refs: tuple[str, ...], previous_refs: tuple[str, ...]) -> bool:
+        """Evidence existence and chronology, not a claim truth assessment."""
+        previous_seq = max((parse_evidence_id(ref) or 0 for ref in previous_refs), default=0)
+        previous = tuple(item for ref in previous_refs if (item := self._evidence_lookup(ref)) is not None)
+        test_scope = any(item.kind == "test" for item in previous)
+        return any(
+            (record := self._evidence_lookup(ref)) is not None
+            and record.sequence > previous_seq
+            and record.kind != "change"
+            and (not test_scope or record.kind == "test")
+            and record.action_class in {"read", "search", "test", "new_test", "self_script", "reproduce"}
+            for ref in refs
+        )
+
     def set_session_dir(self, session_dir: Path | None) -> None:
         """Update the audit directory after a session transition."""
         self._session_dir = session_dir
@@ -206,10 +226,20 @@ class ClaimStore:
             processed_evidence_seq=self._snapshot.state.processed_evidence_seq,
             repo_path=repo_path,
         )
+        claims = tuple(
+            replace(item, needs_refresh=True) if item.id in stale else item for item in self._snapshot.claims
+        )
         return replace(
             self._snapshot,
-            claims=tuple(
-                replace(item, verdict="stale") if item.id in stale else item for item in self._snapshot.claims
+            claims=claims,
+            state=replace(
+                self._snapshot.state,
+                requirement_coverage=_project_coverage(
+                    {key: value.claim_ids for key, value in self._snapshot.state.requirement_coverage.items()},
+                    {item.id: item for item in claims},
+                    set(self._snapshot.state.active_ids),
+                    self._snapshot.conflict_notes,
+                ),
             ),
         )
 
@@ -235,10 +265,58 @@ class ClaimStore:
             self._install(ClaimSnapshot())
             self._audit_lines = []
 
-    async def restore(self, raw: object) -> ClaimSnapshot:
+    async def restore(self, raw: object, *, repo_path: str = "") -> ClaimSnapshot:
         """Hydrate from ``chrys_claims`` and rebuild reverse indexes."""
         async with self._lock:
             snapshot = parse_claims(raw)
+            # Reconcile derived fields against recorded evidence, including old
+            # snapshots that lost failed-read dependencies. Never rewrite raw
+            # Evidence, statements, historical Briefs or maintenance cursors.
+            records = {item.id: item for item in snapshot.claims}
+            for item in snapshot.claims:
+                if (
+                    item.grounding == "agent_only"
+                    and item.kind == "observation"
+                    and not item.assumes_external_provision
+                ):
+                    grounding = self._derive_grounding(
+                        kind=item.kind,
+                        evidence_refs=item.evidence_refs,
+                        supporting_claim_ids=(),
+                        records=records,
+                        created_paths=frozenset(),
+                        repo_path=repo_path,
+                        statement=item.statement,
+                    )
+                    # Only migrate newly recognized check provenance; other
+                    # historical provenance cannot be reconstructed here.
+                    if grounding in {"self_check", "new_test", "repo_test"}:
+                        records[item.id] = replace(item, grounding=grounding)
+            stale = _claims_staled_by_changes(
+                tuple(records[item] for item in snapshot.state.active_ids),
+                records=records,
+                evidence_lookup=self._evidence_lookup,
+                evidence_delta_ids=frozenset(
+                    f"E-{seq:03}" for seq in range(1, snapshot.state.processed_evidence_seq + 1)
+                ),
+                processed_evidence_seq=0,
+                repo_path=repo_path,
+            )
+            for record_id in stale:
+                records[record_id] = replace(records[record_id], needs_refresh=True)
+            snapshot = replace(
+                snapshot,
+                claims=tuple(records[item.id] for item in snapshot.claims),
+                state=replace(
+                    snapshot.state,
+                    requirement_coverage=_project_coverage(
+                        {key: value.claim_ids for key, value in snapshot.state.requirement_coverage.items()},
+                        records,
+                        set(snapshot.state.active_ids),
+                        snapshot.conflict_notes,
+                    ),
+                ),
+            )
             self._install(snapshot)
             restored_audit = await asyncio.to_thread(self._read_audit_lines)
             self._audit_lines = restored_audit or [
@@ -305,6 +383,8 @@ class ClaimStore:
         maintenance_complete: bool = True,
         repo_path: str = "",
         has_agent_statements: bool = False,
+        isolate_invalid: bool = False,
+        required_assessment: frozenset[str] = frozenset(),
     ) -> ClaimCommitResult:
         """Validate and atomically install one maintenance delta and its Brief.
 
@@ -325,12 +405,61 @@ class ClaimStore:
             rejected_merges = 0
             next_sequence = self._next_sequence
             created_paths = self._session_created_paths()
+            rejections = [dict(row) for row in self._snapshot.state.maintenance_rejections]
+            accepted_keys: set[str] = set()
+            rejected_keys: set[str] = set()
 
-            # Verdicts describe a relationship to concrete evidence, so a
-            # later candidate mutation can make that relationship obsolete.
-            # Invalidate only claims that predate this transaction; new claims
-            # and explicit augments below can establish a fresh verdict from
-            # evidence in the same maintenance window.
+            if replace_requirement_coverage:
+                for row in rejections:
+                    if row.get("operation") in {"requirement_coverage", "contradiction_scan"} and not row.get(
+                        "resolved_revision"
+                    ):
+                        row["resolved_revision"] = self._snapshot.state.revision + 1
+                        row["resolution"] = "contract_replaced"
+
+            def new_claim_key(payload):
+                # Evidence/digest are exactly what a corrected proposal changes.
+                # Match only the same assertion and kind; no semantic guessing.
+                return "new_claims:" + json.dumps(
+                    {key: payload.get(key) for key in ("statement", "kind", "assumes_external_provision")},
+                    sort_keys=True,
+                )
+
+            def operation_key(field, item):
+                if field == "new_claims":
+                    return new_claim_key(asdict(item))
+                if field == "requirement_coverage":
+                    return f"{field}:{item[0]}"
+                if hasattr(item, "id"):
+                    return f"{field}:{item.id}"
+                return f"{field}:" + json.dumps(asdict(item), sort_keys=True)
+
+            def reject(field, index, item, error):
+                key = operation_key(field, item)
+                rejected_keys.add(key)
+                payload = json.loads(json.dumps(list(item) if field == "requirement_coverage" else asdict(item)))
+                if not any(
+                    row.get("key") == key and row.get("reason") == str(error) and not row.get("resolved_revision")
+                    for row in rejections
+                ):
+                    rejections.append(
+                        {
+                            "key": key,
+                            "operation": field,
+                            "index": index,
+                            "payload": payload,
+                            "reason": str(error),
+                            "revision": self._snapshot.state.revision + 1,
+                            "evidence_ids": sorted(allowed_evidence_ids),
+                            "new_claim_bindings": {f"<new:{i}>": ref for i, ref in enumerate(new_claim_ids) if ref},
+                        }
+                    )
+
+            def accept(field, item):
+                accepted_keys.add(operation_key(field, item))
+
+            # Candidate mutations invalidate earlier observations, independently
+            # of any model judgment. Only later observations can refresh them.
             stale_reasons = _claims_staled_by_changes(
                 tuple(records[record_id] for record_id in active if record_id in records),
                 records=records,
@@ -342,114 +471,150 @@ class ClaimStore:
             for record_id, change_refs in stale_reasons.items():
                 updated = replace(
                     records[record_id],
-                    verdict="stale",
+                    needs_refresh=True,
                     evidence_refs=_unique((*records[record_id].evidence_refs, *change_refs)),
                 )
                 records[record_id] = updated
                 changed[record_id] = updated
 
-            for item in delta.new_claims:
-                _validate_statement(item.statement)
-                if item.kind not in CLAIM_KINDS:
-                    raise ClaimCommitError(f"unknown claim kind: {item.kind}")
-                _validate_evidence_refs(item.evidence_refs, allowed_evidence_ids, required=item.kind != "stated")
-                if not item.evidence_refs and not has_agent_statements:
-                    raise ClaimCommitError("statement without recorded agent text or evidence")
-                if not item.assumes_external_provision and _HARNESS_ASSUMPTION_RE.search(item.statement):
-                    logger.warning(
-                        "claims: external-provision sentinel matched an unflagged claim: %s",
-                        item.statement.strip(),
+            for operation_index, item in enumerate(delta.new_claims):
+                try:
+                    _validate_statement(item.statement)
+                    if item.kind not in CLAIM_KINDS:
+                        raise ClaimCommitError(f"unknown claim kind: {item.kind}")
+                    _validate_evidence_refs(item.evidence_refs, allowed_evidence_ids, required=item.kind != "stated")
+                    if not item.evidence_refs and not has_agent_statements:
+                        raise ClaimCommitError("statement without recorded agent text or evidence")
+                    if not item.assumes_external_provision and _HARNESS_ASSUMPTION_RE.search(item.statement):
+                        logger.warning(
+                            "claims: external-provision sentinel matched an unflagged claim: %s",
+                            item.statement.strip(),
+                        )
+                    record_kind: ClaimKind = (
+                        "stated"
+                        if item.assumes_external_provision
+                        else "activity"
+                        if item.kind == "observation" and _ACTIVITY_RE.match(item.statement.strip())
+                        else item.kind
                     )
-                record_kind: ClaimKind = (
-                    "stated"
-                    if item.assumes_external_provision
-                    else "activity"
-                    if item.kind == "observation" and _ACTIVITY_RE.match(item.statement.strip())
-                    else item.kind
-                )
-                # A model's activity label must not hide a recorded failure or test result.
-                if record_kind == "activity" and any(
-                    (evidence := self._evidence_lookup(ref)) is not None
-                    and (evidence.outcome == "error" or evidence.kind == "test")
-                    for ref in item.evidence_refs
-                ):
-                    record_kind = "observation"
-                record_id = claim_id(next_sequence)
-                next_sequence += 1
-                grounding = item.grounding or self._derive_grounding(
-                    kind=record_kind,
-                    evidence_refs=_unique(item.evidence_refs),
-                    supporting_claim_ids=(),
-                    records=records,
-                    created_paths=created_paths,
-                    repo_path=repo_path,
-                    statement=item.statement.strip(),
-                )
-                if not item.evidence_refs:
-                    grounding = "agent_only"
-                if item.assumes_external_provision:
-                    grounding = _weaker_grounding(grounding, "agent_only")
-                record = ClaimRecord(
-                    id=record_id,
-                    statement=item.statement.strip(),
-                    kind=record_kind,
-                    phase=phase,
-                    created_step=processed_step,
-                    grounding=grounding,
-                    evidence_refs=_unique(item.evidence_refs),
-                    evidence_digest=item.evidence_digest.strip()[:MAX_CLAIM_DIGEST_LENGTH],
-                    assumes_external_provision=item.assumes_external_provision,
-                    verdict=_normalize_claim_verdict(item.verdict) if item.evidence_refs else "unverified",
-                )
-                records[record_id] = record
-                changed[record_id] = record
-                active.append(record_id)
-                active_set.add(record_id)
-                new_ids.append(record_id)
-                new_claim_ids.append(record_id)
+                    # A model's activity label must not hide a recorded failure or test result.
+                    if record_kind == "activity" and any(
+                        (evidence := self._evidence_lookup(ref)) is not None
+                        and (evidence.outcome == "error" or evidence.kind == "test")
+                        for ref in item.evidence_refs
+                    ):
+                        record_kind = "observation"
+                    record_id = claim_id(next_sequence)
+                    next_sequence += 1
+                    grounding = item.grounding or self._derive_grounding(
+                        kind=record_kind,
+                        evidence_refs=_unique(item.evidence_refs),
+                        supporting_claim_ids=(),
+                        records=records,
+                        created_paths=created_paths,
+                        repo_path=repo_path,
+                        statement=item.statement.strip(),
+                    )
+                    if not item.evidence_refs:
+                        grounding = "agent_only"
+                    if item.assumes_external_provision:
+                        grounding = _weaker_grounding(grounding, "agent_only")
+                    record = ClaimRecord(
+                        id=record_id,
+                        statement=item.statement.strip(),
+                        kind=record_kind,
+                        phase=phase,
+                        created_step=processed_step,
+                        grounding=grounding,
+                        evidence_refs=_unique(item.evidence_refs),
+                        evidence_digest=item.evidence_digest.strip()[:MAX_CLAIM_DIGEST_LENGTH],
+                        assumes_external_provision=item.assumes_external_provision,
+                    )
+                    pending_changes = _claims_staled_by_changes(
+                        (record,),
+                        records=records,
+                        evidence_lookup=self._evidence_lookup,
+                        evidence_delta_ids=evidence_delta_ids,
+                        processed_evidence_seq=self._snapshot.state.processed_evidence_seq,
+                        repo_path=repo_path,
+                    )
+                    if record_id in pending_changes:
+                        record = replace(
+                            record,
+                            needs_refresh=True,
+                            evidence_refs=_unique((*record.evidence_refs, *pending_changes[record_id])),
+                        )
+                    records[record_id] = record
+                    changed[record_id] = record
+                    active.append(record_id)
+                    active_set.add(record_id)
+                    new_ids.append(record_id)
+                    new_claim_ids.append(record_id)
+                    accept("new_claims", item)
+                except ClaimCommitError as exc:
+                    if not isolate_invalid:
+                        raise
+                    reject("new_claims", operation_index, item, exc)
+                    new_claim_ids.append("")
 
-            for item in delta.augment:
-                if item.id not in active_set:
-                    raise ClaimCommitError(f"augment references inactive claim: {item.id}")
-                _validate_evidence_refs(item.evidence_refs, allowed_evidence_ids, required=False)
-                current = records[item.id]
-                digest = item.evidence_digest.strip()[:MAX_CLAIM_DIGEST_LENGTH] or current.evidence_digest
-                updated = replace(
-                    current,
-                    evidence_refs=_unique((*current.evidence_refs, *item.evidence_refs)),
-                    evidence_digest=digest,
-                    verdict=(_normalize_claim_verdict(item.verdict) if item.verdict is not None else current.verdict),
-                )
-                updated = replace(
-                    updated,
-                    grounding=_stronger_grounding(
-                        current.grounding,
-                        self._derive_grounding(
-                            kind=updated.kind,
-                            evidence_refs=updated.evidence_refs,
-                            supporting_claim_ids=updated.supporting_claim_ids,
-                            records=records,
-                            created_paths=created_paths,
-                            repo_path=repo_path,
-                            statement=updated.statement,
+            for operation_index, item in enumerate(delta.augment):
+                try:
+                    if item.id not in active_set:
+                        raise ClaimCommitError(f"augment references inactive claim: {item.id}")
+                    _validate_evidence_refs(item.evidence_refs, allowed_evidence_ids, required=False)
+                    current = records[item.id]
+                    digest = item.evidence_digest.strip()[:MAX_CLAIM_DIGEST_LENGTH] or current.evidence_digest
+                    updated = replace(
+                        current,
+                        evidence_refs=_unique((*current.evidence_refs, *item.evidence_refs)),
+                        evidence_digest=digest,
+                        needs_refresh=current.needs_refresh
+                        and not self._has_newer_observation(item.evidence_refs, current.evidence_refs),
+                    )
+                    updated = replace(
+                        updated,
+                        grounding=_stronger_grounding(
+                            current.grounding,
+                            self._derive_grounding(
+                                kind=updated.kind,
+                                evidence_refs=updated.evidence_refs,
+                                supporting_claim_ids=updated.supporting_claim_ids,
+                                records=records,
+                                created_paths=created_paths,
+                                repo_path=repo_path,
+                                statement=updated.statement,
+                            ),
                         ),
-                    ),
-                )
-                records[item.id] = updated
-                changed[item.id] = updated
+                    )
+                    records[item.id] = updated
+                    changed[item.id] = updated
+                    accept("augment", item)
+                except ClaimCommitError as exc:
+                    if not isolate_invalid:
+                        raise
+                    reject("augment", operation_index, item, exc)
 
             child_to_parent: dict[str, str] = {}
-            for item in delta.merge:
+            for operation_index, item in enumerate(delta.merge):
                 try:
-                    _validate_merge(item, records=records, active_set=active_set)
+                    resolved_item = replace(
+                        item,
+                        supporting_claim_ids=tuple(
+                            _resolve_new_ref(ref, new_claim_ids) for ref in item.supporting_claim_ids
+                        ),
+                    )
+                    _validate_merge(resolved_item, records=records, active_set=active_set)
+                    supporting, inherited_refs = _merge_sources(resolved_item.supporting_claim_ids, records)
                 except ClaimCommitError as exc:
+                    if isolate_invalid:
+                        reject("merge", operation_index, item, exc)
                     rejected_merges += 1
                     logger.info("claims: rejected merge: %s", exc)
                     continue
-                supporting = _unique(item.supporting_claim_ids)
+                selected = _unique(resolved_item.supporting_claim_ids)
                 merged_grounding = self._derive_grounding(
                     kind="observation",
-                    evidence_refs=(),
+                    evidence_refs=inherited_refs,
                     supporting_claim_ids=supporting,
                     records=records,
                     created_paths=created_paths,
@@ -469,12 +634,13 @@ class ClaimStore:
                     phase=phase,
                     created_step=processed_step,
                     grounding=merged_grounding,
-                    verdict=_merged_claim_verdict(supporting, records),
+                    needs_refresh=any(records[cid].needs_refresh for cid in (*selected, *supporting)),
+                    evidence_refs=inherited_refs,
                     supporting_claim_ids=supporting,
                     conflicts_with=_unique(
                         tuple(
                             conflict
-                            for child_id in supporting
+                            for child_id in selected
                             for conflict in records[child_id].conflicts_with
                             if conflict not in supporting
                         )
@@ -482,12 +648,17 @@ class ClaimStore:
                 )
                 records[record_id] = record
                 changed[record_id] = record
-                active = [value for value in active if value not in supporting]
-                active_set.difference_update(supporting)
+                active = [value for value in active if value not in selected]
+                active_set.difference_update(selected)
                 active.append(record_id)
                 active_set.add(record_id)
                 new_ids.append(record_id)
-                child_to_parent.update(dict.fromkeys(supporting, record_id))
+                # Flatten prior remaps when several merges happen in the same delta.
+                child_to_parent = {
+                    key: record_id if value in selected else value for key, value in child_to_parent.items()
+                }
+                child_to_parent.update(dict.fromkeys((*selected, *supporting), record_id))
+                accept("merge", item)
 
             notes = list(self._snapshot.conflict_notes)
             if replace_requirement_coverage:
@@ -526,69 +697,115 @@ class ClaimStore:
                 notes = transferred_notes
 
             resolved_conflicts: list[ClaimConflict] = []
-            for item in delta.conflicts:
-                a = _resolve_new_ref(item.a, new_claim_ids)
-                b = _resolve_new_ref(item.b, new_claim_ids)
-                if a == b or a not in active_set or b not in active_set:
-                    raise ClaimCommitError(f"conflict must reference two active claims: {a}, {b}")
-                resolved_conflicts.append(ClaimConflict(a=a, b=b, note=item.note.strip()[:200]))
+            for operation_index, item in enumerate(delta.conflicts):
+                try:
+                    a = _resolve_new_ref(item.a, new_claim_ids)
+                    b = _resolve_new_ref(item.b, new_claim_ids)
+                    a, b = child_to_parent.get(a, a), child_to_parent.get(b, b)
+                    if a == b or a not in active_set or b not in active_set:
+                        raise ClaimCommitError(f"conflict must reference two active claims: {a}, {b}")
+                    resolved_conflicts.append(ClaimConflict(a=a, b=b, note=item.note.strip()[:200]))
+                    accept("conflicts", item)
+                except ClaimCommitError as exc:
+                    if not isolate_invalid:
+                        raise
+                    reject("conflicts", operation_index, item, exc)
 
             deactivated: set[str] = set()
-            for item in delta.deactivate:
-                if item.id not in records:
-                    raise ClaimCommitError(f"deactivate references unknown claim: {item.id}")
-                parent_ids = {
-                    record_id for record_id in active_set if item.id in records[record_id].supporting_claim_ids
-                }
-                if item.id not in active_set and not parent_ids:
-                    raise ClaimCommitError(f"deactivate references inactive claim: {item.id}")
-                if item.reason_kind not in {"agent_corrected", "user_corrected", "state_changed"}:
-                    raise ClaimCommitError(f"invalid deactivation reason: {item.reason_kind}")
-                _validate_evidence_refs(item.evidence_refs, allowed_evidence_ids, required=True)
-                superseded_by = _resolve_new_ref(item.superseded_by, new_claim_ids) if item.superseded_by else ""
-                if superseded_by and superseded_by not in active_set:
-                    raise ClaimCommitError(f"superseding claim is inactive: {superseded_by}")
-                if superseded_by == item.id:
-                    raise ClaimCommitError("a claim cannot supersede itself")
-                current = records[item.id]
-                if item.reason_kind == "state_changed":
-                    successor = records.get(superseded_by)
-                    previous = self._claims_by_id.get(item.id, current)
-                    previous_seq = max((parse_evidence_id(ref) or 0 for ref in previous.evidence_refs), default=0)
-                    if (
-                        successor is None
-                        or successor.kind != "observation"
-                        or successor.verdict != "supported"
-                        or not any(
-                            ref in successor.evidence_refs and (parse_evidence_id(ref) or 0) > previous_seq
-                            for ref in item.evidence_refs
-                        )
-                    ):
-                        raise ClaimCommitError(
-                            "state change requires a supported replacement with newer supplied evidence"
-                        )
+            candidates = []
+            for operation_index, item in enumerate(delta.deactivate):
+                try:
+                    if item.id not in records:
+                        raise ClaimCommitError(f"deactivate references unknown claim: {item.id}")
+                    parent_ids = {
+                        record_id for record_id in active_set if item.id in records[record_id].supporting_claim_ids
+                    }
+                    if item.id not in active_set and not parent_ids:
+                        raise ClaimCommitError(f"deactivate references inactive claim: {item.id}")
+                    if item.reason_kind not in {"agent_corrected", "user_corrected", "state_changed"}:
+                        raise ClaimCommitError(f"invalid deactivation reason: {item.reason_kind}")
+                    _validate_evidence_refs(item.evidence_refs, allowed_evidence_ids, required=True)
+                    superseded_by = _resolve_new_ref(item.superseded_by, new_claim_ids) if item.superseded_by else ""
+                    superseded_by = child_to_parent.get(superseded_by, superseded_by)
+                    if superseded_by and superseded_by not in active_set:
+                        raise ClaimCommitError(f"superseding claim is inactive: {superseded_by}")
+                    if superseded_by == item.id:
+                        raise ClaimCommitError("a claim cannot supersede itself")
+                    current = records[item.id]
+                    if item.reason_kind == "state_changed":
+                        successor = records.get(superseded_by)
+                        previous = self._claims_by_id.get(item.id, current)
+                        prefix = "state change requires a current observation replacement: "
+                        if successor is None:
+                            raise ClaimCommitError(prefix + "missing_successor; provide an active replacement Claim")
+                        if successor.kind != "observation":
+                            raise ClaimCommitError(
+                                prefix + f"successor_not_observation; {successor.id} is {successor.kind}"
+                            )
+                        if successor.needs_refresh or successor.assumes_external_provision:
+                            raise ClaimCommitError(
+                                prefix
+                                + f"successor_not_current; {successor.id} needs refresh or assumes external provision"
+                            )
+                        shared = tuple(ref for ref in item.evidence_refs if ref in successor.evidence_refs)
+                        if not shared:
+                            raise ClaimCommitError(
+                                prefix + f"disjoint_evidence; proposed={item.evidence_refs}, "
+                                f"successor {successor.id}={successor.evidence_refs}; cite shared recorded evidence"
+                            )
+                        if not self._has_newer_observation(shared, previous.evidence_refs):
+                            previous_seq = max(
+                                (parse_evidence_id(ref) or 0 for ref in previous.evidence_refs), default=0
+                            )
+                            facts = [
+                                f"{ref}: seq={record.sequence}, kind={record.kind}, action={record.action_class}"
+                                if (record := self._evidence_lookup(ref)) is not None
+                                else f"{ref}: missing record"
+                                for ref in shared
+                            ]
+                            raise ClaimCommitError(
+                                prefix
+                                + f"no_eligible_newer_observation; previous_max_seq={previous_seq}; "
+                                + "; ".join(facts)
+                                + "; a previous test requires a newer test observation"
+                            )
+
+                    candidates.append((operation_index, item, superseded_by, parent_ids))
+                except ClaimCommitError as exc:
+                    if not isolate_invalid:
+                        raise
+                    reject("deactivate", operation_index, item, exc)
+
+            # Validate cross-operation dependencies before mutating any Claim.
+            while True:
+                deactivated = {item.id for _, item, _, _ in candidates}
+                previous = set()
+                while previous != deactivated:
+                    previous = set(deactivated)
+                    deactivated.update(
+                        record_id
+                        for record_id in active_set
+                        if any(child in deactivated for child in records[record_id].supporting_claim_ids)
+                    )
+                invalid = [entry for entry in candidates if entry[2] and entry[2] in deactivated]
+                if not invalid:
+                    break
+                if not isolate_invalid:
+                    raise ClaimCommitError("state change replacement must remain active")
+                for index, item, _, _ in invalid:
+                    reject("deactivate", index, item, "state change replacement must remain active")
+                candidates = [entry for entry in candidates if entry not in invalid]
+            for _, item, superseded_by, _ in candidates:
                 updated = replace(
-                    current,
-                    evidence_refs=_unique((*current.evidence_refs, *item.evidence_refs)),
+                    records[item.id],
+                    evidence_refs=_unique((*records[item.id].evidence_refs, *item.evidence_refs)),
                     superseded_by=superseded_by,
                 )
                 records[item.id] = updated
                 changed[item.id] = updated
-                deactivated.add(item.id)
-                deactivated.update(parent_ids)
-
-            if deactivated:
-                for record_id in tuple(active):
-                    record = records[record_id]
-                    if any(child in deactivated for child in record.supporting_claim_ids):
-                        deactivated.add(record_id)
-                if any(
-                    item.reason_kind == "state_changed" and records[item.id].superseded_by in deactivated
-                    for item in delta.deactivate
-                ):
-                    raise ClaimCommitError("state change replacement must remain active")
-                active = [value for value in active if value not in deactivated]
-                active_set.difference_update(deactivated)
+                accept("deactivate", item)
+            active = [value for value in active if value not in deactivated]
+            active_set.difference_update(deactivated)
 
             for item in resolved_conflicts:
                 for left, right in ((item.a, item.b), (item.b, item.a)):
@@ -612,7 +829,14 @@ class ClaimStore:
                     continue
                 if not item.claim_id:
                     continue
-                record_id = _resolve_new_ref(item.claim_id, new_claim_ids)
+                try:
+                    record_id = _resolve_new_ref(item.claim_id, new_claim_ids)
+                    record_id = child_to_parent.get(record_id, record_id)
+                except ClaimCommitError as exc:
+                    if not isolate_invalid:
+                        raise
+                    reject("contradiction_scan", 0, item, exc)
+                    continue
                 if record_id not in active_set:
                     logger.warning(
                         "claims: dropped contradiction row for %s referencing inactive claim %s",
@@ -626,7 +850,7 @@ class ClaimStore:
                 # contract without repository support. Record the tension, never
                 # promote it to a fact or let an unsupported claim resolve one.
                 ungrounded_conflict = record.kind != "activity" and item.verdict == "conflict"
-                if record.verdict == "stale" or record.superseded_by or not (grounded or ungrounded_conflict):
+                if record.needs_refresh or record.superseded_by or not (grounded or ungrounded_conflict):
                     logger.warning(
                         "claims: dropped contradiction row for %s referencing ineligible claim %s",
                         requirement_id,
@@ -691,7 +915,7 @@ class ClaimStore:
                 **child_to_parent,
                 **{
                     item.id: records[item.id].superseded_by
-                    for item in delta.deactivate
+                    for _, item, _, _ in candidates
                     if item.reason_kind == "state_changed"
                 },
             }
@@ -712,20 +936,29 @@ class ClaimStore:
             # Full replacement is reserved for explicit trusted Store callers;
             # model maintenance (including phase-end) never requests it.
             added_pairs = set()
-            for requirement_id, covered_by in delta.requirement_coverage:
-                if requirement_id not in requirement_ids:
-                    logger.info("claims: ignored unknown requirement coverage id %s", requirement_id)
-                    continue
+            seen_coverage: set[str] = set()
+            for index, (requirement_id, covered_by) in enumerate(delta.requirement_coverage):
+                row = (requirement_id, covered_by)
                 try:
+                    if requirement_id not in requirement_ids:
+                        raise ClaimCommitError(f"unknown requirement coverage id: {requirement_id}")
+                    if requirement_id in seen_coverage:
+                        raise ClaimCommitError(f"duplicate requirement coverage row: {requirement_id}")
+                    seen_coverage.add(requirement_id)
                     resolved = _unique(tuple(_resolve_new_ref(value, new_claim_ids) for value in covered_by))
-                except ClaimCommitError:
-                    logger.info("claims: ignored invalid coverage for %s", requirement_id)
-                    continue
-                if any(record_id not in active_set for record_id in resolved):
-                    logger.info("claims: ignored inactive coverage for %s", requirement_id)
+                    resolved = _unique(tuple(child_to_parent.get(value, value) for value in resolved))
+                    if any(record_id not in active_set for record_id in resolved):
+                        raise ClaimCommitError(f"coverage references inactive claims: {covered_by}")
+                except ClaimCommitError as exc:
+                    if isolate_invalid:
+                        reject("requirement_coverage", index, row, exc)
+                    logger.info("claims: ignored invalid coverage for %s: %s", requirement_id, exc)
                     continue
                 coverage_ids[requirement_id] = _unique((*coverage_ids.get(requirement_id, ()), *resolved))
                 added_pairs.update((requirement_id, value) for value in resolved)
+                accept("requirement_coverage", row)
+            for requirement_id in sorted(required_assessment - seen_coverage):
+                reject("requirement_coverage", -1, (requirement_id, ()), "missing current requirement assessment")
             coverage_ids, retracted = retract_links(
                 coverage_ids,
                 delta.coverage_retractions,
@@ -745,6 +978,46 @@ class ClaimStore:
                         requirement_id, processed_step
                     )
 
+            for row in rejections:
+                # Legacy rejection keys included the invalid evidence refs.
+                # Preserve the audit key; normalize only for repair matching.
+                key = (
+                    new_claim_key(row["payload"])
+                    if row.get("operation") == "new_claims" and isinstance(row.get("payload"), dict)
+                    else row.get("key")
+                )
+                if key in accepted_keys - rejected_keys and not row.get("resolved_revision"):
+                    row["resolved_revision"] = self._snapshot.state.revision + 1
+                    row["resolution"] = "validated_corrected_operation"
+            pending_rejections = any(not row.get("resolved_revision") for row in rejections)
+
+            # Keep quoted open conditions independently of Claim lifecycle. A later
+            # summary, stale Claim or omitted comparison is not a resolution.
+            checks = (
+                {}
+                if replace_requirement_coverage
+                else {
+                    (c.requirement_id, c.claim_id, c.requirement_text, c.claim_statement): c
+                    for c in self._snapshot.state.requirement_checks
+                }
+            )
+            for check in delta.requirement_checks:
+                key = check.requirement_id, check.claim_id, check.requirement_text, check.claim_statement
+                previous = checks.get(key)
+                if previous:
+                    check = replace(
+                        check,
+                        items=tuple(dict.fromkeys((*previous.items, *check.items))),
+                        checked_sequence=previous.checked_sequence,
+                        resolutions=tuple(dict.fromkeys((*previous.resolutions, *check.resolutions))),
+                    )
+                elif not check.checked_sequence:
+                    check = replace(check, checked_sequence=processed_evidence_seq)
+                checks[key] = check
+            checks = tuple(c for c in checks.values() if not requirement_ids or c.requirement_id in requirement_ids)[
+                -MAX_CLAIMS:
+            ]
+
             state = ClaimState(
                 revision=self._snapshot.state.revision + 1,
                 active_ids=tuple(active),
@@ -755,7 +1028,9 @@ class ClaimStore:
                 # call cooldown.  Preserve its independently persisted cursor.
                 last_maintenance_attempt_step=self._snapshot.state.last_maintenance_attempt_step,
                 last_brief_step=self._snapshot.state.last_brief_step,
-                last_maintenance_ok=True,
+                last_maintenance_ok=not pending_rejections,
+                last_maintenance_error="partial_delta" if pending_rejections else "",
+                maintenance_rejections=tuple(rejections),
                 maintenance_degraded_after_step=(
                     None
                     if brief_renderer is not None and append_brief and maintenance_complete
@@ -763,6 +1038,7 @@ class ClaimStore:
                 ),
                 requirement_coverage=coverage,
                 weak_requirement_since=weak_requirement_since,
+                requirement_checks=checks,
             )
             ordered = tuple(sorted(records.values(), key=lambda record: parse_claim_id(record.id) or 0))
             snapshot = ClaimSnapshot(
@@ -852,11 +1128,18 @@ class ClaimStore:
                 continue
             evidence_paths = (*evidence.files, evidence.target)
             has_shell_action = evidence.tool_kind == KIND_SHELL
+            if has_shell_action and evidence.action_class in {"reproduce", "self_script"}:
+                # This labels the source of an observation, not success. Keep
+                # exit status/output and failed-check history intact even for
+                # scanners that return nonzero when they find an issue.
+                candidates.append("self_check")
+                continue
             if (
                 has_shell_action
                 and evidence.kind == "test"
-                and is_test_attempt(evidence.target)
+                and contains_test_attempt(evidence.action_input or evidence.target)
                 and not is_test_command(evidence.target)
+                and not _recorded_test_pipeline(evidence)
             ):
                 # Attempt-only pipelines cannot become test support, including
                 # when their named paths happen to be candidate-authored tests.
@@ -1034,13 +1317,43 @@ def _validate_merge(
         raise ClaimCommitError("merge requires at least two distinct supporting claims")
     if any(record_id not in active_set for record_id in supporting):
         raise ClaimCommitError("merge references an inactive claim")
-    if any(records[record_id].supporting_claim_ids for record_id in supporting):
-        raise ClaimCommitError("merge nesting is limited to one level")
     if any(other in supporting for record_id in supporting for other in records[record_id].conflicts_with):
         raise ClaimCommitError("merge would fold a recorded conflict into one claim")
+    if any(records[record_id].kind != "observation" for record_id in supporting):
+        raise ClaimCommitError("merge requires observations; preserve agent-stated assumptions separately")
     old_length = sum(len(records[record_id].statement) for record_id in supporting)
     if len(item.statement.strip()) >= old_length:
         raise ClaimCommitError("merge does not reduce the rendered claim length")
+
+
+def _merge_sources(ids: tuple[str, ...], records: dict[str, ClaimRecord]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Flatten lineage while retaining evidence added directly to earlier summaries."""
+    leaves: list[str] = []
+    refs: list[str] = []
+    visited: set[str] = set()
+    visiting: set[str] = set()
+
+    def visit(identity: str) -> None:
+        if identity in visiting:
+            raise ClaimCommitError("merge lineage contains a cycle")
+        if identity in visited:
+            return
+        if identity not in records:
+            raise ClaimCommitError(f"merge lineage references unknown claim: {identity}")
+        visiting.add(identity)
+        claim = records[identity]
+        refs.extend(claim.evidence_refs)
+        if claim.supporting_claim_ids:
+            for child in claim.supporting_claim_ids:
+                visit(child)
+        else:
+            leaves.append(identity)
+        visiting.remove(identity)
+        visited.add(identity)
+
+    for identity in ids:
+        visit(identity)
+    return _unique(tuple(leaves)), _unique(tuple(refs))
 
 
 def _validate_evidence_refs(refs: tuple[str, ...], allowed: frozenset[str], *, required: bool) -> None:
@@ -1064,6 +1377,8 @@ def _resolve_new_ref(value: str, new_ids: list[str]) -> str:
         raise ClaimCommitError(f"invalid new-claim reference: {value}") from exc
     if index < 0 or index >= len(new_ids):
         raise ClaimCommitError(f"new-claim reference is out of range: {value}")
+    if not new_ids[index]:
+        raise ClaimCommitError(f"new-claim reference was rejected: {value}")
     return new_ids[index]
 
 
@@ -1110,6 +1425,21 @@ def _is_repo_path(path: str, repo_path: str) -> bool:
     return True
 
 
+def _recorded_test_pipeline(evidence: EvidenceRecord) -> bool:
+    # record_observation persists test/new_test only after establishing
+    # pipefail + zero status for a supported pipeline. Reuse that provenance;
+    # a target-only reparse would throw it away. Never grant it to old 'other'
+    # attempts, status-masking tails or a nonzero/unknown shell result.
+    return (
+        evidence.tool_kind == KIND_SHELL
+        and evidence.kind == "test"
+        and evidence.action_class in {"test", "new_test"}
+        and evidence.outcome == "ok"
+        and evidence.exit_code == 0
+        and bool(pipefail_test_stage(evidence.action_input or evidence.target))
+    )
+
+
 def _is_repository_test(evidence: EvidenceRecord) -> bool:
     # New records persist the action classifier's exact decision.  Reclassify
     # the target only for old session records that predate ``action_class``.
@@ -1118,7 +1448,7 @@ def _is_repository_test(evidence: EvidenceRecord) -> bool:
     # necessarily a repository test runner.
     if evidence.tool_kind == KIND_SHELL:
         if evidence.action_class == "test":
-            return not evidence.target or is_test_command(evidence.target)
+            return not evidence.target or is_test_command(evidence.target) or _recorded_test_pipeline(evidence)
         return not evidence.action_class and is_test_command(evidence.target)
     # Sessions written before tool-kind and action-class provenance existed
     # can retain repo-test grounding, but only when their target parses as an
@@ -1159,6 +1489,7 @@ def _coverage_level(claim_ids: tuple[str, ...], records: dict[str, ClaimRecord])
         record = records.get(record_id)
         if (
             record is None
+            or record.needs_refresh
             or record.kind == "activity"
             or record.grounding == "issue"
             or record.assumes_external_provision
@@ -1171,21 +1502,6 @@ def _coverage_level(claim_ids: tuple[str, ...], records: dict[str, ClaimRecord])
     return max(levels, key=priorities.__getitem__)
 
 
-def _normalize_claim_verdict(value: object) -> ClaimVerdict:
-    """Fail closed when an untyped caller supplies an unknown verdict."""
-    return value if isinstance(value, str) and value in CLAIM_VERDICTS else "unverified"  # type: ignore[return-value]
-
-
-def _merged_claim_verdict(claim_ids: tuple[str, ...], records: dict[str, ClaimRecord]) -> ClaimVerdict:
-    """Conservatively propagate child verdicts into a merged claim."""
-    verdicts = tuple(records[record_id].verdict for record_id in claim_ids if record_id in records)
-    if "stale" in verdicts:
-        return "stale"
-    if verdicts and all(verdict == verdicts[0] for verdict in verdicts):
-        return verdicts[0]
-    return "unverified"
-
-
 def _claims_staled_by_changes(
     claims: tuple[ClaimRecord, ...],
     *,
@@ -1195,7 +1511,7 @@ def _claims_staled_by_changes(
     processed_evidence_seq: int,
     repo_path: str,
 ) -> dict[str, tuple[str, ...]]:
-    """Map active decided claims to later mutations that invalidate their verdict."""
+    """Map claims to recorded changes after their last cited observation."""
     changes = tuple(
         sorted(
             (
@@ -1216,8 +1532,6 @@ def _claims_staled_by_changes(
     opaque_change_refs = tuple(evidence_ref for evidence_ref, evidence in changes if evidence.opaque_write)
     stale: dict[str, tuple[str, ...]] = {}
     for claim in claims:
-        if claim.verdict not in {"supported", "contradicted"}:
-            continue
         sources = (claim, *(records[item] for item in claim.supporting_claim_ids if item in records))
         evidence = tuple(
             item
@@ -1225,6 +1539,10 @@ def _claims_staled_by_changes(
             for evidence_ref in source.evidence_refs
             if (item := evidence_lookup(evidence_ref)) is not None
         )
+        if not evidence:
+            continue
+        observations = tuple(item for item in evidence if item.kind != "change")
+        observed_seq = max(item.sequence for item in (observations or evidence))
         evidence_paths = frozenset(path for item in evidence for path in _evidence_paths(item, repo_path))
         related_changes = tuple(
             evidence_ref for evidence_ref, paths in change_paths.items() if paths.intersection(evidence_paths)
@@ -1233,16 +1551,61 @@ def _claims_staled_by_changes(
             source.grounding in {"self_check", "new_test", "repo_test"} for source in sources
         )
         if test_conclusion:
-            related_changes = tuple(evidence_ref for evidence_ref, _evidence in changes)
+            related_changes = tuple(
+                evidence_ref
+                for evidence_ref, change in changes
+                if evidence_ref in related_changes or _could_change_test_candidate(change, repo_path)
+            )
         elif opaque_change_refs:
             related_changes = _unique((*related_changes, *opaque_change_refs))
+        related_changes = tuple(ref for ref in related_changes if (parse_evidence_id(ref) or 0) > observed_seq)
         if related_changes:
             stale[claim.id] = related_changes
     return stale
 
 
+def _could_change_test_candidate(change: EvidenceRecord, repo_path: str) -> bool:
+    """Known writes outside the candidate do not invalidate every test run.
+
+    Keep opaque writes, unknown paths and any repository change conservative;
+    explicit external test inputs are handled by path intersection above.
+    """
+    paths = _unique((*change.files, *change.creation_candidates, *change.deleted_files))
+    if not repo_path or change.opaque_write or not paths:
+        return True
+    command = change.action_input or change.target
+    for path in paths:
+        if "$" in path:
+            # Only resolve a whole variable with one literal assignment in this
+            # same recorded command (e.g. the temporary GIT_INDEX_FILE).
+            match = re.fullmatch(r"\$(?:([A-Za-z_]\w*)|\{([A-Za-z_]\w*)\})", path)
+            if match is None:
+                return True
+            name = match[1] or match[2]
+            assignments = re.findall(rf"(?:^|[;\n])\s*(?:export\s+)?{name}=([^;\n]+)", command)
+            if len(assignments) != 1:
+                return True
+            try:
+                values = shlex.split(assignments[0])
+            except ValueError:
+                return True
+            if len(values) != 1 or any(c in values[0] for c in "$`~"):
+                return True
+            path = values[0]
+        if any(c in path for c in "$`~*?["):
+            return True
+        candidate = _normalized_path(path, change.working_dir or repo_path)
+        if candidate.is_relative_to(_normalized_path(repo_path, "")):
+            return True
+    return False
+
+
 def _evidence_paths(evidence: EvidenceRecord, repo_path: str) -> frozenset[Path]:
     paths = _unique((*evidence.files, *evidence.creation_candidates, *evidence.deleted_files))
+    if not paths and evidence.tool_kind == KIND_SHELL and evidence.action_class == "read":
+        # Legacy failed reads predate dependency capture. Do not treat the
+        # command itself as a path, or promote its failed read to code evidence.
+        paths = extract_files(evidence.action_input or evidence.target)
     if (
         not paths
         and evidence.target
@@ -1250,7 +1613,7 @@ def _evidence_paths(evidence: EvidenceRecord, repo_path: str) -> frozenset[Path]
         and "." in Path(evidence.target).name
     ):
         paths = (evidence.target,)
-    return frozenset(_normalized_path(path, repo_path) for path in paths)
+    return frozenset(_normalized_path(path, evidence.working_dir or repo_path) for path in paths)
 
 
 def _is_requirement_id(value: str) -> bool:

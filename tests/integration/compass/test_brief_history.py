@@ -97,7 +97,11 @@ def test_compact_brief_rows_are_separate_and_literal_without_losing_text():
         "Constraints: K1+/repo-tested Do not remove tests; K2?/code-read Keep signatures.\n"
     )
     rendered = brief_text(source)
-    assert re.sub(r"\s+", "", rendered.plain) == re.sub(r"\s+", "", source)
+    from compass.briefing.render import requirement_legend
+
+    without_keys = rendered.plain.replace("  " + requirement_legend() + "\n", "")
+    assert re.sub(r"\s+", "", without_keys) == re.sub(r"\s+", "", source)
+    assert rendered.plain.count("Key:") == 2
     for identity in ("R1", "R2", "K1", "K2"):
         assert f"\n  {identity}" in rendered.plain
         assert any(rendered.plain[span.start : span.end] == identity for span in rendered.spans)

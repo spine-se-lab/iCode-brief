@@ -92,12 +92,18 @@ def test_chinese_constraints_are_split_and_where_annotation_deduplicated():
 
 
 @pytest.mark.asyncio
-async def test_missing_assessment_is_repaired_before_committing(tmp_path):
+async def test_missing_assessment_preserves_valid_claim_and_can_be_repaired(tmp_path):
+    # An omitted row is now durable pending work, rather than rejecting a
+    # valid Claim and reissuing the same whole-window model call.
     model = AssessmentModel(failures=1)
     gate = await setup_gate(tmp_path, model)
     result = await gate.update_brief()
-    assert len(model.calls) == 2
+    assert len(model.calls) == 2  # initial batch, then one dedicated repair
+    assert not model.calls[1]["evidence_delta"]
     assert result["processed_evidence_seq"] == 1
+    rows = gate.session.claims.snapshot().state.maintenance_rejections
+    assert rows and all(row.get("resolved_revision") for row in rows)
+    assert "Maintenance incomplete" not in result["brief"]
     assert not result["maintenance_error"]
     assert gate.session.claims.snapshot().state.requirement_coverage["R1"].claim_ids == ("C-001",)
     assert len(gate.session.claims.snapshot().claims) == 1
@@ -105,16 +111,23 @@ async def test_missing_assessment_is_repaired_before_committing(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_repeated_missing_assessment_retains_evidence_for_retry(tmp_path):
+async def test_repeated_missing_assessment_keeps_pending_row_without_starving_evidence(tmp_path):
     model = AssessmentModel(failures=99)
     gate = await setup_gate(tmp_path, model)
     result = await gate.update_brief()
-    assert result["maintenance_error"]
-    assert result["processed_evidence_seq"] == 0
-    assert not gate.session.claims.snapshot().claims
-    assert len(model.calls) == 2
+    assert result["maintenance_error"] == "partial_delta"
+    assert result["processed_evidence_seq"] == 1
+    assert len(gate.session.claims.snapshot().claims) == 1
+    gate.observe(observation("test"))
+    result = await gate.update_brief()
+    assert result["processed_evidence_seq"] == 2
+    rows = gate.session.claims.snapshot().state.maintenance_rejections
+    assert len(rows) == 1 and not rows[0].get("resolved_revision")
+    assert model.calls[-1]["pending_maintenance_operations"]
     model.failures = 0
-    assert (await gate.update_brief())["processed_evidence_seq"] == 1
+    result = await gate.update_brief()
+    assert not result["maintenance_error"]
+    assert result["processed_evidence_seq"] == 2
 
 
 @pytest.mark.asyncio
@@ -169,8 +182,11 @@ async def test_ordinary_read_still_waits_for_original_batch_window(tmp_path):
     gate.capture_user_input("task", "pagination tests must pass")
     await gate.update_requirements()
     gate.observe(observation())
-    assert (await gate.update_brief())["maintenance_due"] is False
+    assert await gate.automatic_brief() is None
     assert model.calls == []
+    result = await gate.update_brief()
+    assert result["processed_evidence_seq"] == 1 and not result["maintenance_error"]
+    assert len(model.calls) == 1
 
 
 @pytest.mark.parametrize("rows", [(), (("R1", ("C-999",)),), (("R2", ()),), (("R1", ()), ("R1", ()))])

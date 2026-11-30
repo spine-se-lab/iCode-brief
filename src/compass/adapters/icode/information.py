@@ -6,6 +6,7 @@ Compass evidence. A tool result is not automatically proof of a repository fact.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import Awaitable, Callable, Sequence
@@ -19,16 +20,45 @@ from chrys.foundation.platform.paths import resolve_workspace_path
 from chrys.foundation.tool_result_metadata import result_text_exit_code
 from chrys.kernel import ChatResponse, ContextProvider, Message
 from chrys.kernel.middleware import ChatContext, ChatMiddleware
+from chrys.service.tools.builtins.shell import _PIPEFAIL_SHELLS
 from compass.evidence.observation import ToolObservation
 from compass.gate.controller import CompassGate
 from compass.provenance import dump, sha
 
 from .storage import Artifacts
+from .text_commands import task_input
 
 if TYPE_CHECKING:
     from chrys.service.profiles.models.schema import ModelProfile
 
 logger = logging.getLogger(__name__)
+
+
+def _statement(message: Message) -> str:
+    """R5 statement format: visible reply plus the first readable reasoning field.
+
+    Some gateways mirror reasoning in text and JSON replay fields. Read one
+    representation, without decoding encrypted payloads or treating it as Evidence.
+    """
+    for content in message.contents:
+        if content.type != "text_reasoning":
+            continue
+        thought = content.text
+        if not thought:
+            try:
+                details = json.loads(content.protected_data or "null")
+            except ValueError:
+                continue
+            if isinstance(details, list):
+                details = "".join(
+                    item["text"] for item in details if isinstance(item, dict) and isinstance(item.get("text"), str)
+                )
+            thought = details if isinstance(details, str) else ""
+        if thought.strip():
+            return f"{message.text}\n[reasoning]\n{thought.strip()}".strip()
+    return message.text
+
+
 EVIDENCE_KINDS = frozenset({"filesystem.read", "filesystem.write", "search", "shell"})
 
 
@@ -40,7 +70,11 @@ class InformationInput:
         self.artifacts = artifacts
         self.path = gate.directory / "adapter-input.jsonl"
         # Deliberately select identity fields; never serialize credentials, headers or options.
-        self.model_identity = {"profile_id": profile.id, "provider": profile.provider, "model_id": profile.model_id}
+        self.model_identity = {
+            "profile_id": profile.id,
+            "provider": profile.provider,
+            "model_id": profile.model_id,
+        }
 
     def _check_origin(self, origin: InvocationOrigin | None, context: ToolContext | None = None) -> InvocationOrigin:
         if (
@@ -80,9 +114,16 @@ class InformationInput:
             # The checkpoint/evidence store still reports its own failures independently.
             logger.warning("Compass input audit unavailable (%s)", type(exc).__name__)
 
-    def user_input(self, text: str, origin: InvocationOrigin | None, context: TurnContext | None = None) -> None:
+    def user_input(
+        self,
+        text: str,
+        origin: InvocationOrigin | None,
+        context: TurnContext | None = None,
+    ) -> None:
         origin = self._check_origin(origin, context)
-        self.gate.capture_user_input(origin.invocation_id, text)
+        task_text = task_input(text)
+        if task_text is not None:
+            self.gate.capture_user_input(origin.invocation_id, task_text)
         self._record(
             "turn_context" if context is not None else "bound_user_input",
             origin,
@@ -109,15 +150,24 @@ class InformationInput:
             else str(call.context.cwd)
         )
         exit_code = result_text_exit_code(result.text) if call.kind == "shell" else None
+        # The pinned native shell executor launches these tool names with -o pipefail.
+        # This host capability belongs in the adapter, never inferred by the core.
+        shell_pipefail = call.kind == "shell" and call.name in _PIPEFAIL_SHELLS
         self._record(
             "after_tool",
             origin,
             context=self._context(call.context),
-            tool={"name": call.name, "kind": call.kind, "call_id": call.call_id, "arguments": call.arguments},
+            tool={
+                "name": call.name,
+                "kind": call.kind,
+                "call_id": call.call_id,
+                "arguments": call.arguments,
+            },
             result=asdict(result),
             working_dir=cwd,
             working_dir_source="shell.workdir_resolved" if isinstance(requested, str) and requested else "context.cwd",
             exit_code=exit_code,
+            shell_pipefail=shell_pipefail,
             exit_code_source="result_text_suffix" if exit_code is not None else "not_provided",
             evidence_eligible=eligible,
             disposition=disposition,
@@ -131,6 +181,7 @@ class InformationInput:
                     result=result.text,
                     failed=result.failed,
                     exit_code=exit_code,
+                    shell_pipefail=shell_pipefail,
                     working_dir=cwd,
                     phase="icode",
                     invocation_id=origin.invocation_id,
@@ -139,14 +190,14 @@ class InformationInput:
             )
 
     async def assistant_messages(self, messages: Sequence[Message], origin: InvocationOrigin | None) -> None:
-        """Capture completed public replies before their tools run, never reasoning or injected history."""
+        """Capture finalized replies and readable reasoning as statements, not tool Evidence."""
         origin = self._check_origin(origin)
         async with self.gate.lock:
             session = await self.gate.ready()
             for message in messages:
                 if message.role != "assistant":
                     continue
-                text = "\n".join(item.text for item in message.contents if item.type == "text" and item.text)
+                text = _statement(message)
                 if not text.strip():
                     continue
                 # Provider IDs are not the host's tool-event IDs. Retain them in
@@ -158,20 +209,42 @@ class InformationInput:
                     text=text,
                     order=len(session.statements.seen),
                 ):
-                    self._record("assistant_reply", origin, message_id=identity, text=text, provider_call_ids=calls)
+                    self._record(
+                        "assistant_reply",
+                        origin,
+                        message_id=identity,
+                        text=text,
+                        provider_call_ids=calls,
+                    )
             self.gate.save()
 
 
-class PublicStatements(ContextProvider, ChatMiddleware):
-    """Observe finalized main-model replies without changing responses or adding model calls."""
+class CompassLLMResponseCaptureMiddleware(ContextProvider, ChatMiddleware):
+    """Capture replies and readable reasoning without changing the main response."""
 
     def __init__(self, information: InformationInput, origin: Callable[[], InvocationOrigin]) -> None:
-        ContextProvider.__init__(self, "compass-public-statements")
+        ContextProvider.__init__(self, "compass-llm-response-capture")
         self.information = information
         self.origin = origin
+        from .delivery import CompassBriefDeliveryMiddleware
+
+        self.delivery = CompassBriefDeliveryMiddleware(information.gate, origin)
 
     async def before_run(self, *, agent, session, context, state) -> None:
+        context.extend_middleware("compass-brief-delivery", self.delivery)
         context.extend_middleware(self.source_id, self)
+
+    async def after_run(self, *, agent, session, context, state) -> None:
+        # The already registered ContextProvider receives completed turns. Never
+        # run the main agent again or represent this persisted snapshot as delivery.
+        try:
+            self.information._check_origin(self.origin())
+            async with asyncio.timeout(240):
+                outcome = await self.information.gate.finish_turn()
+                if outcome and outcome["maintenance_error"]:
+                    logger.warning("Compass turn-end maintenance did not commit; pending evidence retained")
+        except Exception as exc:
+            logger.warning("Compass turn-end maintenance failed (%s)", type(exc).__name__)
 
     async def process(self, context: ChatContext, call_next: Callable[[], Awaitable[None]]) -> None:
         origin = self.origin()
@@ -180,7 +253,7 @@ class PublicStatements(ContextProvider, ChatMiddleware):
             try:
                 await self.information.assistant_messages(response.messages, origin)
             except Exception as exc:
-                logger.warning("Compass public statement capture failed (%s)", type(exc).__name__)
+                logger.warning("Compass assistant statement capture failed (%s)", type(exc).__name__)
             return response
 
         if context.stream:

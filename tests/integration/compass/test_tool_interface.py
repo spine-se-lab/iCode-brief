@@ -37,11 +37,12 @@ def results(client):
 
 
 @pytest.mark.asyncio
-async def test_tools_are_exactly_three_and_host_can_write_without_handoff(tmp_path, monkeypatch):
+async def test_tools_are_exactly_four_and_host_can_write_without_handoff(tmp_path, monkeypatch):
     assert {t.name for t in extension.tools} == {
         "inspect_compass_brief",
         "update_compass_requirements",
         "update_compass_brief",
+        "review_compass_brief",
     }
     assert not extension.before_tool_hooks
     host, client, probe, _, writes = await host_for(tmp_path, monkeypatch, [write(), MockResponse(text="done")])
@@ -66,7 +67,11 @@ async def test_query_is_read_only_and_missing_task_does_not_fail_turn(tmp_path, 
     try:
         result = await host.run_until_final("Explain", timeout=10)
         assert result.text == "done" and len(probe.extractions) == 1
-        payloads = [json.loads(text) for text in results(client) if text.startswith('{"outcome"')]
+        payloads = [
+            json.loads(text)
+            for text in results(client)
+            if text.startswith('{"outcome"') and "maintenance_error" in json.loads(text)
+        ]
         assert payloads[0]["requirements_initialized"] is True
     finally:
         await host.shutdown()
@@ -92,13 +97,16 @@ async def test_one_tool_creates_and_updates_contract_without_dropping_evidence(t
         runtime = runtime_for(host)
         assert len(runtime.gate.session.evidence.snapshot()) == 1
         assert any("def f(items)" in text for text in results(client))
-        assert runtime.gate.session.claims.snapshot().state.last_maintenance_attempt_step == 0
+        # The completed turn flushes E-001 and must commit a successful cursor.
+        state = runtime.gate.session.claims.snapshot().state
+        assert state.last_maintenance_ok and state.processed_evidence_seq == 1
+        assert state.last_maintenance_attempt_step == 1
     finally:
         await host.shutdown()
 
 
 @pytest.mark.asyncio
-async def test_brief_tool_waits_then_maintains_once_at_core_threshold(tmp_path, monkeypatch):
+async def test_brief_tool_drains_pending_work_and_reuses_unchanged_brief(tmp_path, monkeypatch):
     host, client, probe, _, _ = await host_for(
         tmp_path,
         monkeypatch,
@@ -107,13 +115,21 @@ async def test_brief_tool_waits_then_maintains_once_at_core_threshold(tmp_path, 
     try:
         result = await host.run_until_final("Fix empty input", timeout=10)
         assert result.text == "done"
-        payloads = [json.loads(text) for text in results(client) if text.startswith('{"outcome"')]
+        payloads = [
+            json.loads(text)
+            for text in results(client)
+            if text.startswith('{"outcome"') and "maintenance_error" in json.loads(text)
+        ]
         assert len(payloads) == 3
-        assert payloads[0]["maintenance_due"] is False
-        assert payloads[1]["maintenance_due"] is False  # automatic hook already maintained
-        assert any("[Compass automatic check]" in text for text in results(client))
+        assert payloads[0]["maintenance_due"] is True
+        assert payloads[0]["processed_evidence_seq"] == 1
+        assert payloads[1]["maintenance_due"] is True
+        assert payloads[1]["processed_evidence_seq"] == 4
+        assert all(not p["maintenance_error"] for p in payloads)
+        assert not any("[Compass automatic check]" in text for text in results(client))
         assert runtime_for(host).gate.session.claims.snapshot().state.processed_evidence_seq == 4
         assert payloads[2]["maintenance_due"] is False
+        assert payloads[2]["delivery"] == "already_in_request"
         assert len(probe.extractions) == 1
         assert len(runtime_for(host).gate.session.evidence.snapshot()) == 4
         assert runtime_for(host).gate.session.claims.snapshot().state.last_maintenance_attempt_step == 4
@@ -155,7 +171,11 @@ async def test_snapshot_restore_preserves_pending_window(tmp_path, monkeypatch):
         assert len(runtime.gate.session.evidence.snapshot()) == 4
         assert runtime.gate.session.claims.snapshot().state.last_maintenance_attempt_step == 4
         assert len(probe.extractions) == 2  # the new user message refreshes the contract once
-        outcome = next(json.loads(text) for text in results(_client) if text.startswith('{"outcome"'))
+        outcome = next(
+            json.loads(text)
+            for text in results(_client)
+            if text.startswith('{"outcome"') and "maintenance_error" in json.loads(text)
+        )
         assert not outcome["maintenance_error"]
         claims = runtime.gate.session.claims.snapshot()
         assert claims.state.maintenance_degraded_after_step is None

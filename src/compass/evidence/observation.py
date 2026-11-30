@@ -12,6 +12,7 @@ from compass.evidence.actions import (
     inspect_action,
     is_test_attempt,
     is_test_command,
+    pipefail_test_stage,
 )
 from compass.evidence.models import EvidenceKind, evidence_excerpt
 
@@ -32,6 +33,7 @@ class ToolObservation:
     tool_call_id: str = ""
     action_input: str = ""
     step: int = 0
+    shell_pipefail: bool = False
 
 
 async def record_observation(tracker, observation: ToolObservation):
@@ -48,13 +50,18 @@ async def record_observation(tracker, observation: ToolObservation):
         # A test file written by a program (python -c, a script) never
         # reaches the tracker; git still sees it as untracked or modified.
         modified_paths |= await _git_dirty_paths(observation.working_dir)
+    proven_stage = pipefail_test_stage(command) if observation.shell_pipefail and exit_code == 0 and not errored else ""
     shell_class = (
         classify_shell(command, created_paths=created_paths, modified_paths=modified_paths)
         if tool_kind == "shell"
         else ""
     )
+    if proven_stage and shell_class == "other":
+        shell_class = classify_shell(proven_stage, created_paths=created_paths, modified_paths=modified_paths)
     kind = _classify(tool_kind, shell_class, errored=errored)
-    unverified_test_attempt = bool(command and not is_test_command(command) and contains_test_attempt(command))
+    unverified_test_attempt = bool(
+        command and not proven_stage and not is_test_command(command) and contains_test_attempt(command)
+    )
     if unverified_test_attempt:
         # "ok" still describes the shell tool, not pytest. Do not grant repo-test
         # grounding (or infer pass/fail) from a successful pipeline's last stage.

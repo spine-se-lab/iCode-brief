@@ -112,8 +112,10 @@
     "briefing/freshness.py": {
       "original": "src/compass_brief/briefing/freshness.py",
       "original_sha256": "95e40d3ce3fbf0958eb9ddcb17c444fe64af0193eb315e6043a7d7687f6bb8b9",
-      "sha256": "ae1216e1a4f11a08bf87f830ff6328377b16f01a7368b5cca8122ede56f45329",
-      "original_ast_sha256": "de8ff68a8ca9bdb12aea29c7cd5d3e36cb37129ae139671b3a903ca6ac80e2e0"
+      "sha256": "0240c33167ef6610f65c3176456ed8f9e624b54d1ebb3c2c0971da636c4de31b",
+      "original_ast_sha256": "de8ff68a8ca9bdb12aea29c7cd5d3e36cb37129ae139671b3a903ca6ac80e2e0",
+      "adapted_ast_sha256": "0e10b3c84610051de567b13bc6ea99930dce96b89717cb8a485b2e4758428de4",
+      "behavior_change": " 2026-11-27 (0014): remove Claim verdict from native model, output and persistence; preserve code-owned needs_refresh, evidence-based replacement checks and legacy migration. No claim truth classification; conflict verdicts are unchanged."
     },
     "briefing/notifications.py": {
       "original": "src/compass_brief/briefing/notifications.py",
@@ -130,10 +132,11 @@
     "briefing/render.py": {
       "original": "src/compass_brief/briefing/render.py",
       "original_sha256": "f649a0d9a4225d79c5eb077de3a11f89575f2ec53d630486ed1423945e8ab7a5",
-      "sha256": "d4d147abf208576765eb5963512e9ecfb264e3483af74e1cec8076078c05aad3",
+      "sha256": "431b02008ece3984c9d7ac90485636f5ec69bb82f5125dcd3c89caaa766b0daf",
       "original_ast_sha256": "61628ac71436aa090dac28beac37531bba67486b1d0999d81ab2b230f3dad4fc",
-      "adapted_ast_sha256": "1989834a6b25ae0d976ea92c7e9bd4777c7d180b34013ff25313ab221c368444",
-      "behavior_change": "2026-11-24: render existing Goal symptom entries as reported background, not current verified behavior or requirements. Full Brief shows bounded excerpts and a Goal inspection pointer; compact Brief shows a count and pointer. Shared renderer change also applies to independent evaluation, affects Brief text/budget, and is not claimed behavior-equivalent to upstream. 2026-11-24: failed-check focus follows merged child provenance and retains the original failure scope across unrelated later passes. Rendering and priority change also applies to independent evaluation; explicit stale/superseded claims still retire through the existing protocol. 2026-11-24: default Brief rendering is unbounded and preserves full Goal/R/K, active claims, reference IDs, tensions, symptoms, verification focus and read coverage. Explicit finite budgets retain the legacy bounded mode. Applies to product and any evaluation callers using defaults; no equivalence or benchmark improvement claimed. 2026-11-24: default Brief and requirement display is complete without clipping; see behavior_changes for file-specific scope and explicit-budget compatibility."
+      "adapted_ast_sha256": "08ec6e1a152e2a2ee6c9349eb5abb02f8b3b21bc98451231beb601bc6b06b0ac",
+      "behavior_change": "2026-11-24: render existing Goal symptom entries as reported background, not current verified behavior or requirements. Full Brief shows bounded excerpts and a Goal inspection pointer; compact Brief shows a count and pointer. Shared renderer change also applies to independent evaluation, affects Brief text/budget, and is not claimed behavior-equivalent to upstream. 2026-11-24: failed-check focus follows merged child provenance and retains the original failure scope across unrelated later passes. Rendering and priority change also applies to independent evaluation; explicit stale/superseded claims still retire through the existing protocol. 2026-11-24: default Brief rendering is unbounded and preserves full Goal/R/K, active claims, reference IDs, tensions, symptoms, verification focus and read coverage. Explicit finite budgets retain the legacy bounded mode. Applies to product and any evaluation callers using defaults; no equivalence or benchmark improvement claimed. 2026-11-24: default Brief and requirement display is complete without clipping; see behavior_changes for file-specific scope and explicit-budget compatibility. 2026-11-27: optional per-item compressed excerpt lengths; defaults preserve prior rendering and unbounded calls remain complete. Native config activates options only after total Brief overflow. 2026-11-27 (0014): remove Claim verdict from native model, output and persistence; preserve code-owned needs_refresh, evidence-based replacement checks and legacy migration. No claim truth classification; conflict verdicts are unchanged. 2026-11-27 (0015): explain provenance and coverage symbols at the beginning of each section, including bounded Briefs; no evidence classification changes. 2026-11-27 (0016): Open loops is an ID-only footer of at most five references; existing age and weak-support criteria preserved. Delivery failure details precede the footer; budgets remain enforced. 2026-11-27 (0017): remove Already read display and budget trimming; retain internal evidence. Requirement/Constraint Claim references follow content in brackets. 2026-11-27 (0018): remove Verification focus questions; retain historical failed checks in Failure review and reproject cached delivery once. 2026-11-27 (0019): group Open loops by R/K/C, at most five IDs. R/K must remain weak for more than ten steps; related Claims carry no invented duration. Footer remains last and budgeted. 2026-11-27 (0020): tensions repeat recorded Claim and R/K text alongside conflict notes. Budget fallback omits whole tension blocks rather than clipping source clauses. Resolved history is unchanged. 2026-11-27 (0021): add read-only claims selector for all stored Claims, including inactive history. Brief Claims headings expose total/active/shown counts and all-Claim/Evidence inspection guidance. 2026-11-27 (0022): add opening reading guidance for Goal/R/K/C, associations and Evidence links; explain partial display and all-Claim inspection. Counts toward budget, omitted explicitly for small budgets. 2026-11-28 (0025): concise section legends and behavior-level Claim maintenance; preserve evidence, scopes and history. 2026-11-28 (0026): One global legend, ten current relevant Claims, full text before budget overflow and concise failure index. 2026-11-28 (0028): Remove Failure review from the Brief display; preserve failed-check inspection and final review. 2026-11-28 (0029): Recognize compiler/build/Node observations; distinguish rejected replacements; bound repair attempts; exclude maintenance diagnostics from Brief. 2026-11-29 (0030): Preserve execution-check provenance independently of exit status; retain failed-read dependencies; exclude stale support and reconcile restored projections.",
+      "transform": " 2026-11-25: historical failed-check review is derived from original evidence, independent of claim retirement; explicit completion review requires same-condition evidence or contract-grounded assertion correction, not a current-defect verdict. No host loop changes or forced continuation."
     },
     "claims/__init__.py": {
       "original": "src/compass_brief/claims/__init__.py",
@@ -144,38 +147,44 @@
     "claims/coverage.py": {
       "original": "src/compass_brief/claims/coverage.py",
       "original_sha256": "fb3b6676ba964c184d3e42538f49b0dddf72d270aed929a2f4bbc6810c9c06c5",
-      "sha256": "733c8a0f110e1a090a05896eb5b57c0099dba492ab71e3dee1c00ea0bf5eb1fc",
-      "original_ast_sha256": "e4e9c246b263d99558052192f236210f02cac697cc0fa83965bc9389ae0384ea"
+      "sha256": "ee6e9baeb3828c2805b69434016939209884ff7baa0f92b07df1229c8daa3448",
+      "original_ast_sha256": "e4e9c246b263d99558052192f236210f02cac697cc0fa83965bc9389ae0384ea",
+      "adapted_ast_sha256": "7e4c72cf41e5b71b2f51573c67b7ee60a36e2eaf4879da86aa6ba81ccff257c1",
+      "behavior_change": " 2026-11-27 (0014): remove Claim verdict from native model, output and persistence; preserve code-owned needs_refresh, evidence-based replacement checks and legacy migration. No claim truth classification; conflict verdicts are unchanged."
     },
     "claims/inspection.py": {
       "original": "src/compass_brief/claims/inspection.py",
       "original_sha256": "4a848c9ed24e86e494364008f83b078756d996c7506c1def339c65328a97ce78",
-      "sha256": "c794eeb85b4b9560f5bc6143366368549c991bbb711b12b66f41316fec44e311",
+      "sha256": "9f6f6bd839edeb72186cbb46d3fbfc0d8bc6a1f20eb16090b8519a851f7ca43b",
       "original_ast_sha256": "e7a17a235237c36d551cc11c34502759b03b7cddf607fe0a2113637bc3967ea0",
-      "adapted_ast_sha256": "626cc663f985e7e405d376e2355344e148d86f1a35903bbcc628997f81b470ff",
-      "behavior_change": "2026-11-24: display the complete stored evidence excerpt in detail queries; evidence ingestion semantics unchanged. 2026-11-24: default Brief and requirement display is complete without clipping; see behavior_changes for file-specific scope and explicit-budget compatibility."
+      "adapted_ast_sha256": "0d724395ca51c77e135110a182298455ee99ed9fa3b5320acd089885a6fe7a00",
+      "behavior_change": "2026-11-24: display the complete stored evidence excerpt in detail queries; evidence ingestion semantics unchanged. 2026-11-24: default Brief and requirement display is complete without clipping; see behavior_changes for file-specific scope and explicit-budget compatibility. 2026-11-27 (0014): remove Claim verdict from native model, output and persistence; preserve code-owned needs_refresh, evidence-based replacement checks and legacy migration. No claim truth classification; conflict verdicts are unchanged. 2026-11-27 (0015): explain provenance and coverage symbols at the beginning of each section, including bounded Briefs; no evidence classification changes. 2026-11-27 (0021): add read-only claims selector for all stored Claims, including inactive history. Brief Claims headings expose total/active/shown counts and all-Claim/Evidence inspection guidance."
     },
     "claims/maintenance.py": {
       "original": "src/compass_brief/claims/maintenance.py",
       "original_sha256": "7a2f17077a532afdfc13f0a7ff368c1e7cfc10672db7108d5af593a7cf04c140",
-      "sha256": "a19aaa05198085df6c150539a4dfcdcf96aadb436af0d04fff9cd42fe9df4422",
+      "sha256": "8e17ee8326a9cbe110f1c9c0dd6fb2c1334ba8a2cb8823a01129e9ae8f0ff563",
       "original_ast_sha256": "8e272403e31c43053776303e397ac52d060219f480a9bc31dd2a8ecc7577c74f",
-      "adapted_ast_sha256": "c5c9e8c400977de3d327bae245e2b3a0d4721ff44951b7a06d09a55eb437cf63",
-      "behavior_change": "2026-11-23: opt-in requirement reassessment with historical evidence. 2026-11-24: invalid current-contract conflict excerpts are discarded per row rather than rejecting the window; this validation change also affects independent evaluation. 2026-11-24: default Brief has no character budget and no automatic size/phase folding; explicit finite-budget evaluation callers retain folding. 2026-11-24: default Brief and requirement display is complete without clipping; see behavior_changes for file-specific scope and explicit-budget compatibility.",
-      "adaptation_note": "; 2026-11-23: repository fact/contract separation, CJK clause dedup, opt-in complete requirement reassessment and explicit extraction policy refresh."
+      "adapted_ast_sha256": "3d9e6c4042298c152baf582ac14dcccf050050853b5d9923e151c75af81973f7",
+      "behavior_change": "2026-11-23: opt-in requirement reassessment with historical evidence. 2026-11-24: invalid current-contract conflict excerpts are discarded per row rather than rejecting the window; this validation change also affects independent evaluation. 2026-11-24: default Brief has no character budget and no automatic size/phase folding; explicit finite-budget evaluation callers retain folding. 2026-11-24: default Brief and requirement display is complete without clipping; see behavior_changes for file-specific scope and explicit-budget compatibility. 2026-11-27 (0014): remove Claim verdict from native model, output and persistence; preserve code-owned needs_refresh, evidence-based replacement checks and legacy migration. No claim truth classification; conflict verdicts are unchanged. 2026-11-28 (0024): retain opaque pytest abort reports, repair same-assertion rejection keys, expose original evidence references and full contract comparison in advisory review. 2026-11-28 (0025): concise section legends and behavior-level Claim maintenance; preserve evidence, scopes and history. 2026-11-28 (0027): Behavior-level Claim consolidation, repeated flat lineage merges and same-response new references; preserve original history and failures. 2026-11-28 (0029): Recognize compiler/build/Node observations; distinguish rejected replacements; bound repair attempts; exclude maintenance diagnostics from Brief. 2026-11-29 (0031): Persist quoted requirement comparisons and expose up to five current pair-scoped verification questions in explicit review; no additional model calls or conflict validation changes.",
+      "adaptation_note": "Eicrud regression: host-declared pipeline evidence and candidate-scoped test invalidation; original AST retained for audit."
     },
     "claims/models.py": {
       "original": "src/compass_brief/claims/models.py",
       "original_sha256": "0e194072f9db25a7e9e415e9660723eb30fc64d7cb78f2711e0769279a04d0ff",
-      "sha256": "0e194072f9db25a7e9e415e9660723eb30fc64d7cb78f2711e0769279a04d0ff",
-      "original_ast_sha256": "201fa004dd68084df8e9e22dde688422c38c8c1ddc762a4cb1e140c0c8f1b0f8"
+      "sha256": "951a1596fd828d099f574571c288caf34f91732f54dc20094f943f82fe2bf697",
+      "original_ast_sha256": "201fa004dd68084df8e9e22dde688422c38c8c1ddc762a4cb1e140c0c8f1b0f8",
+      "adapted_ast_sha256": "b675aa59a1ce45135ca898145ad49e31023df86a9eac3d5db2f95c993f8d2237",
+      "behavior_change": " 2026-11-27 (0014): remove Claim verdict from native model, output and persistence; preserve code-owned needs_refresh, evidence-based replacement checks and legacy migration. No claim truth classification; conflict verdicts are unchanged. 2026-11-29 (0031): Persist quoted requirement comparisons and expose up to five current pair-scoped verification questions in explicit review; no additional model calls or conflict validation changes."
     },
     "claims/store.py": {
       "original": "src/compass_brief/claims/store.py",
       "original_sha256": "384949708cdc14d80b9ad135ac190f9b777a752d78a7a3786bae8a8a43f8ce2d",
-      "sha256": "885b2aec605dcc77833f2ad231f8e3b27486854c7e07b4b655275517939b8b3f",
+      "sha256": "0d829602a89c7e3cb6c0973ec23e31e16b20aca471caacc20ee160183436a0e7",
       "original_ast_sha256": "908ca35f797ade378364b6afc21232823c4c7884aa4ac68d50e22af963254914",
-      "adapted_ast_sha256": "c7eff65939d816cd0c63a9547a5a40b204b19fbc6ab127e79f655d28f4fdf014"
+      "adapted_ast_sha256": "67c33f4df5d3f75833c9f95264dc205e7a6db72e2123e263da41a4e1664829ba",
+      "adaptation_note": "Eicrud regression: host-declared pipeline evidence and candidate-scoped test invalidation; original AST retained for audit.",
+      "behavior_change": " 2026-11-27 (0014): remove Claim verdict from native model, output and persistence; preserve code-owned needs_refresh, evidence-based replacement checks and legacy migration. No claim truth classification; conflict verdicts are unchanged. 2026-11-28 (0024): retain opaque pytest abort reports, repair same-assertion rejection keys, expose original evidence references and full contract comparison in advisory review. 2026-11-28 (0027): Behavior-level Claim consolidation, repeated flat lineage merges and same-response new references; preserve original history and failures. 2026-11-28 (0029): Recognize compiler/build/Node observations; distinguish rejected replacements; bound repair attempts; exclude maintenance diagnostics from Brief. 2026-11-29 (0030): Preserve execution-check provenance independently of exit status; retain failed-read dependencies; exclude stale support and reconcile restored projections. 2026-11-29 (0031): Persist quoted requirement comparisons and expose up to five current pair-scoped verification questions in explicit review; no additional model calls or conflict validation changes."
     },
     "conversation/__init__.py": {
       "original": "src/compass_brief/conversation/__init__.py",
@@ -204,8 +213,11 @@
     "evidence/actions.py": {
       "original": "src/compass_brief/evidence/actions.py",
       "original_sha256": "d2893294173365d2301f89350a38a308fc6a774a26221c1fa2a69536764439dd",
-      "sha256": "81437afe11a66be3a3f1aa60bd34e8f85c38dbb9919c3990872761e2911d5c45",
-      "original_ast_sha256": "a424b5414275d3113a9dc337fa10edbb118e791bb028a77cf695167355da79dc"
+      "sha256": "c6a20bf29470005ad07a6cfc2a093109dc911ab14c15da2c66aaa4dfa218412c",
+      "original_ast_sha256": "a424b5414275d3113a9dc337fa10edbb118e791bb028a77cf695167355da79dc",
+      "adapted_ast_sha256": "b59d8ff47c86b7fccab6611c68b428d8d654d1d25b993a53f13a34e045ffd681",
+      "adaptation_note": "Historical failed-runner summaries in opaque shell commands are retained for review; success grounding unchanged. Original hashes retained.",
+      "behavior_change": " 2026-11-28 (0024): retain opaque pytest abort reports, repair same-assertion rejection keys, expose original evidence references and full contract comparison in advisory review. 2026-11-28 (0029): Recognize compiler/build/Node observations; distinguish rejected replacements; bound repair attempts; exclude maintenance diagnostics from Brief. 2026-11-29 (0030): Preserve execution-check provenance independently of exit status; retain failed-read dependencies; exclude stale support and reconcile restored projections."
     },
     "evidence/models.py": {
       "original": "src/compass_brief/evidence/models.py",
@@ -216,10 +228,11 @@
     "evidence/observation.py": {
       "original": "src/compass_brief/evidence/observation.py",
       "original_sha256": "b628270f1db22dd23c68de9291c8e2b9f7f7436976e3a4fab8e3d55b545cb51c",
-      "sha256": "20f1bef0064d3b74c30b3a22befeff1d435d59f5c392bcf42d88efcfc279762a",
+      "sha256": "a4446e5f7febe143368f1b386e739c8ba0e3d8951dd702a0be5eb0b51e0b2466",
       "original_ast_sha256": "5e8f6858a0be73fe7aae7aa5614a7ca6ab8288bcee0131009475e0b2e4cccff8",
-      "adapted_ast_sha256": "0ed98ca01b62f6f333548beb62004a8cad0f3d4a5358370efd626c8def268e24",
-      "behavior_change": " 2026-11-24: populate missing action_input from actual supplied command/arguments at observation capture; preserve explicit input. Applies to both product and independent evaluation, with existing bounded evidence storage."
+      "adapted_ast_sha256": "eedb2eabecf69924a66a979d6d4adecf130df223c7f83944378cb8ca31567628",
+      "behavior_change": " 2026-11-24: populate missing action_input from actual supplied command/arguments at observation capture; preserve explicit input. Applies to both product and independent evaluation, with existing bounded evidence storage.",
+      "adaptation_note": "Eicrud regression: host-declared pipeline evidence and candidate-scoped test invalidation; original AST retained for audit."
     },
     "evidence/semantics.py": {
       "original": "src/compass_brief/evidence/semantics.py",
@@ -278,10 +291,10 @@
     "session.py": {
       "original": "src/compass_brief/session.py",
       "original_sha256": "e47914be14086cc2966e1d7174e5935581d82e1bdbf7f74135c1e5f5ed4ef0d8",
-      "sha256": "ad8a22d0995ff582c05a983e60381e7a9fe19b4994015a4cab2a38cd44b94d9e",
+      "sha256": "642adabd1c0db1031cb834fbb58c0ca19972158c45d7b79052e5afce0f7f2007",
       "original_ast_sha256": "af6c23c43e3963e07e57ecddf56c001c09d97df096515e99bc6e4a39f64c77e0",
-      "adapted_ast_sha256": "da0415e38d0d9760f64d3e0544334290316d3afb019208d7b9016d934a4c0e02",
-      "behavior_change": "2026-11-20: extraction deduplicates by (user text, repository context), including successful fallback recovery and checkpoint restoration. Other core behavior unchanged. Deduplication only skips extraction when Goal and behavioral Requirements still exist. 2026-11-23: opt-in reassess_requirements permits reassessment with historical evidence and no new delta; default False preserves evaluation behavior. 2026-11-24: default Brief and requirement display is complete without clipping; see behavior_changes for file-specific scope and explicit-budget compatibility.",
+      "adapted_ast_sha256": "1f09f880f68d879404de3963db37b00b5528f4a103703136afac296a481e1b0c",
+      "behavior_change": "2026-11-20: extraction deduplicates by (user text, repository context), including successful fallback recovery and checkpoint restoration. Other core behavior unchanged. Deduplication only skips extraction when Goal and behavioral Requirements still exist. 2026-11-23: opt-in reassess_requirements permits reassessment with historical evidence and no new delta; default False preserves evaluation behavior. 2026-11-24: default Brief and requirement display is complete without clipping; see behavior_changes for file-specific scope and explicit-budget compatibility. 2026-11-28 (0024): retain opaque pytest abort reports, repair same-assertion rejection keys, expose original evidence references and full contract comparison in advisory review. 2026-11-28 (0029): Recognize compiler/build/Node observations; distinguish rejected replacements; bound repair attempts; exclude maintenance diagnostics from Brief. 2026-11-29 (0030): Preserve execution-check provenance independently of exit status; retain failed-read dependencies; exclude stale support and reconcile restored projections. 2026-11-29 (0031): Persist quoted requirement comparisons and expose up to five current pair-scoped verification questions in explicit review; no additional model calls or conflict validation changes.",
       "adaptation_note": "; 2026-11-23: repository fact/contract separation, CJK clause dedup, opt-in complete requirement reassessment and explicit extraction policy refresh."
     },
     "state.py": {
@@ -368,11 +381,140 @@
   "behavior_changes": {
     "session.py": "Requirement extraction is deduplicated by (user text, repository context); revised contracts receive ordered user messages. Default agent delivery uses an unbounded full Brief instead of a 6000-character projection.",
     "task_contract/extraction.py": "2026-11-24: remove character truncation of extracted goal, objective, symptom and reproduction text; requirement and constraint text remains complete. Shared extraction change also applies to evaluation. Preserve full Goal/objective/symptom/reproduction text and all fallback requirement entries.",
-    "claims/maintenance.py": "2026-11-23: opt-in requirement reassessment with historical evidence. 2026-11-24: invalid current-contract conflict excerpts are discarded per row rather than rejecting the window; this validation change also affects independent evaluation. 2026-11-24: default Brief has no character budget and no automatic size/phase folding; explicit finite-budget evaluation callers retain folding. Unbounded default does not trigger size/count/phase Claim folding; explicit finite budgets retain folding.",
-    "claims/store.py": "Replacing the task contract invalidates R/K coverage and R/K conflict notes.",
-    "briefing/render.py": "2026-11-24: render existing Goal symptom entries as reported background, not current verified behavior or requirements. Full Brief shows bounded excerpts and a Goal inspection pointer; compact Brief shows a count and pointer. Shared renderer change also applies to independent evaluation, affects Brief text/budget, and is not claimed behavior-equivalent to upstream. 2026-11-24: failed-check focus follows merged child provenance and retains the original failure scope across unrelated later passes. Rendering and priority change also applies to independent evaluation; explicit stale/superseded claims still retire through the existing protocol. 2026-11-24: default Brief rendering is unbounded and preserves full Goal/R/K, active claims, reference IDs, tensions, symptoms, verification focus and read coverage. Explicit finite budgets retain the legacy bounded mode. Applies to product and any evaluation callers using defaults; no equivalence or benchmark improvement claimed. Unbounded default renders complete contract and active Claim text, references, symptoms, tensions, verification focus and read coverage. Explicit finite budgets retain the legacy evaluation path.",
+    "claims/maintenance.py": "2026-11-23: opt-in requirement reassessment with historical evidence. 2026-11-24: invalid current-contract conflict excerpts are discarded per row rather than rejecting the window; this validation change also affects independent evaluation. 2026-11-24: default Brief has no character budget and no automatic size/phase folding; explicit finite-budget evaluation callers retain folding. Unbounded default does not trigger size/count/phase Claim folding; explicit finite budgets retain folding. 2026-11-26: maintenance-recovery increment 0007; see maintenance_recovery_20261126 for persisted partial operations, semantic validation and delivery changes.",
+    "claims/store.py": "Replacing the task contract invalidates R/K coverage and R/K conflict notes. 2026-11-26: maintenance-recovery increment 0007; see maintenance_recovery_20261126 for persisted partial operations, semantic validation and delivery changes.",
+    "briefing/render.py": "2026-11-24: render existing Goal symptom entries as reported background, not current verified behavior or requirements. Full Brief shows bounded excerpts and a Goal inspection pointer; compact Brief shows a count and pointer. Shared renderer change also applies to independent evaluation, affects Brief text/budget, and is not claimed behavior-equivalent to upstream. 2026-11-24: failed-check focus follows merged child provenance and retains the original failure scope across unrelated later passes. Rendering and priority change also applies to independent evaluation; explicit stale/superseded claims still retire through the existing protocol. 2026-11-24: default Brief rendering is unbounded and preserves full Goal/R/K, active claims, reference IDs, tensions, symptoms, verification focus and read coverage. Explicit finite budgets retain the legacy bounded mode. Applies to product and any evaluation callers using defaults; no equivalence or benchmark improvement claimed. Unbounded default renders complete contract and active Claim text, references, symptoms, tensions, verification focus and read coverage. Explicit finite budgets retain the legacy evaluation path. 2026-11-25: historical failed-check review is derived from original evidence, independent of claim retirement; explicit completion review requires same-condition evidence or contract-grounded assertion correction, not a current-defect verdict. No host loop changes or forced continuation. 2026-11-26: maintenance-recovery increment 0007; see maintenance_recovery_20261126 for persisted partial operations, semantic validation and delivery changes.",
     "evidence/observation.py": " 2026-11-24: populate missing action_input from actual supplied command/arguments at observation capture; preserve explicit input. Applies to both product and independent evaluation, with existing bounded evidence storage.",
     "briefing/evidence.py": "2026-11-24: max_files=None renders every tracked file and read range for complete Briefs; finite legacy evidence-context callers retain their limits. An explicit None file limit renders all recorded files and read ranges.",
-    "claims/inspection.py": "2026-11-24: display the complete stored evidence excerpt in detail queries; evidence ingestion semantics unchanged. Detail queries return the full stored evidence excerpt."
+    "claims/inspection.py": "2026-11-24: display the complete stored evidence excerpt in detail queries; evidence ingestion semantics unchanged. Detail queries return the full stored evidence excerpt.",
+    "adapters/icode/text_commands.py": "2026-11-25: recognize only the exact installed Compass Markdown shortcut. Read-only commands do not enter task extraction; update goal forwards only its user-supplied change, retaining the full original prompt in adapter audit. Unknown or edited prompts are preserved. Product adapter only; independent evaluation unchanged.",
+    "adapters/icode/tui/command.py": "2026-11-25: native status/history popup moves to /compass ui; /compass is a Markdown prompt shortcut rendered in chat. Existing maintenance button remains.",
+    "gate/controller.py": "2026-11-25: explicit refresh drains all pending evidence; product turn-end snapshots flush initialized contracts without repeating an identical failed window. Automatic batching and independent evaluation remain unchanged. 2026-11-25: historical failed-check review is derived from original evidence, independent of claim retirement; explicit completion review requires same-condition evidence or contract-grounded assertion correction, not a current-defect verdict. No host loop changes or forced continuation.",
+    "adapters/icode/information.py": "2026-11-25: existing ContextProvider.after_run saves a bounded tail snapshot; no main-agent retry or delivery assertion.",
+    "adapters/icode/tools.py": "2026-11-25: explicit refresh guidance covers final checks, failed scopes and unresolved requirement inspection. 2026-11-25: historical failed-check review is derived from original evidence, independent of claim retirement; explicit completion review requires same-condition evidence or contract-grounded assertion correction, not a current-defect verdict. No host loop changes or forced continuation.",
+    "briefing/failures.py": " 2026-11-25: historical failed-check review is derived from original evidence, independent of claim retirement; explicit completion review requires same-condition evidence or contract-grounded assertion correction, not a current-defect verdict. No host loop changes or forced continuation.",
+    "provenance.py": "2026-11-25: verify native failure-review support files separately from the original core migration table; original source and submission prompt hashes remain pinned.",
+    "claims/models.py": " 2026-11-26: maintenance-recovery increment 0007; see maintenance_recovery_20261126 for persisted partial operations, semantic validation and delivery changes."
+  },
+  "native_files_sha256": {
+    "briefing/failures.py": "11a72e701b1b4ecdd4c783ba9672a608682db0119035e59aabcc7c7cb49911e5",
+    "gate/controller.py": "97f778dfb14b68070bbcc792ac09a867d768a8cae0d152d830f21787925e4be3",
+    "adapters/icode/tools.py": "e6decec47ad1d19ec18dc9e014a3707dc457db9f2384ac3be2e70561e57a3a93",
+    "adapters/icode/information.py": "a6d12a9e1c33d065db8f5f6ac80f6ed223de00559a739d8770eaf3bf2c644035",
+    "adapters/icode/middleware.py": "565c7f31a818aaacf0ead3cd27059c8c1c050b2840dc21242245620358b731cd",
+    "cli.py": "8b269057588442b9b37fd6af203edc6f0d8dc7d8f395c675f2bc2fa66199cf23",
+    "adapters/icode/delivery.py": "c494cedc230e3363f11df124838b1ca0025908e18db2d17bbdf103c8dfc8868f",
+    "adapters/icode/host.py": "76285d263a0d9504829ede96fff25bad9053ba0c314b50dc0e746d6b455528ab",
+    "adapters/icode/tool_session.py": "aff17d635719e11ed9abc09172a4fc3d4e98a83be6a0d9b9e755f43f0defde61",
+    "model_calls/diagnostics.py": "f6f2957569e8c8e6271b3c1fc024326b74190d7a3fe66ed791d6bf664d368e41",
+    "adapters/icode/diagnostics.py": "efb0f066c4f2c097fad786ce617cdd301250671f4d4463e8e4c9d75bce3e96be",
+    "adapters/icode/interactive_model.py": "36027f8cd6b017461fbf0cc0ff23426226bf6e6d4abe6e690697197145b217be",
+    "adapters/icode/config.py": "2a51b9e563d4bce296102a6922169fb423bdce59520823b46a3558fb79b4b553",
+    "briefing/budget.py": "0df679b09352bae9a56c1c24884e7d9d42aaf60b0b2670749e8a906d55df9cf5",
+    "adapters/icode/tui/command.py": "841a9c23f766d1f7f3ab7b3dcb67cc7e3f5e7d69b61ed564277073d6cfaa9a34",
+    "adapters/icode/text_commands.py": "615b859e4e7dae5256892e891ae3f1a4f3597d7d4872044b9fd260befece4f86",
+    "adapters/icode/shortcuts/compass.md": "d88f3db6bd618615e721e29571a12ba7c5b17f50f01a90215b63c9dd23329c4b"
+  },
+  "eicrud_evidence_delivery_20261125": {
+    "changes": [
+      "evidence/observation.py",
+      "evidence/actions.py",
+      "briefing/failures.py",
+      "claims/store.py",
+      "claims/maintenance.py",
+      "adapters/icode/information.py",
+      "adapters/icode/tools.py",
+      "adapters/icode/middleware.py"
+    ],
+    "host_code_changes": false,
+    "scope": "Native 0.37 Compass; shared evidence/store changes also affect independent evaluation. No historical result equivalence claimed."
+  },
+  "unified_native_delivery_20261126": {
+    "host_code_changes": false,
+    "entry": "native icode run with compass extension",
+    "scope": "Request outbox and native adapter; synchronous maintenance. Legacy evaluation modules retained for historical tests only; cli no longer dispatches them. No performance equivalence claimed."
+  },
+  "native_behavior_changes": {
+    "evidence/actions.py": "2026-11-26: Preserve reported test failures from unclassified heredoc/loop commands without granting test-success grounding.",
+    "briefing/failures.py": "2026-11-26: Preserve reported test failures from unclassified heredoc/loop commands without granting test-success grounding.",
+    "adapters/icode/information.py": " 2026-11-27: capture finalized readable text_reasoning using R5 first-readable-field semantics, including plain JSON replay fallback; feed StatementBuffer as agent statements, never tool Evidence.",
+    "0014_claim_verdict_removal": "Claim truth labels removed; legacy records are decoded without rewriting history. Freshness is code-owned, test-provenance coverage excludes fresh-evidence/conflict risks; replacement requires actual later observations. Native TUI/headless share the changes; no iCode code edits.",
+    "0015_section_legends": "Brief and UI explain symbols before section rows; legacy Brief display gains keys without rewriting its stored body. Keys share display definitions; no iCode code changes.",
+    "0016_compact_open_loops": "Only the Open loops Brief presentation changes: at most five valid R/K/C IDs at the bottom; full sidebar and archived evidence retained, no host edits.",
+    "0017_read_links_display": "Already read removed from generated Brief and UI, including historical display only. R/K related Claim references follow content in brackets; evidence records and navigation retained, no iCode code changes.",
+    "0018_no_verification_focus": "Verification focus removed from generated Brief and historical UI display. Historical failures retained, cache projection updated without a model call; no iCode edits.",
+    "0019_grouped_open_loops": "Grouped Open loops footer, R/K threshold >10 steps; related Claims not assigned R/K ages. At most five IDs, budget and final position retained; cached delivery reprojected without model calls.",
+    "0020_tension_context": "Tensions in Brief and UI repeat recorded source text, retaining conflict notes and resolved history. Whole-block budget omissions remain explicit; cached delivery reprojected once without a model call.",
+    "0021_inspect_all_claims": "Read-only claims selector includes all stored Claims with evidence references and explicit current Brief membership. Claims introduction explains counts, all-Claim lookup, and C/E detail lookup; cache reprojects without a model call.",
+    "0022_reading_guide": "Opening Brief guide explains Goal/R/K/C, related Claim and Evidence IDs, incomplete display and inspection; associations are not completion. Budget-aware, operational warnings preserved, cache reprojects without model calls.",
+    "0023_simple_commands": "Compass-owned command definition opens UI with /compass status; /compass check and update use one Markdown prompt. No host source changes; exact-template guard separates management text from task changes.",
+    "0024_vulture_review_recovery": "Opaque pytest INTERNALERROR reports survive historical failure review. Same-statement/kind new Claim corrections resolve legacy rejection keys after validation; deactivation guards unchanged. Review returns full R/K-to-Claim/Evidence comparison with repeated-operation guidance, without another model call or completion verdict.",
+    "0025_concise_claims": "Deduplicate Brief guidance; prefer behavior-level findings and augment existing propositions. Keep exact technical detail in evidence digest; preserve distinct failures and historical records. Refresh cached projection to version 8.",
+    "0026_concise_claims": "Deduplicate Brief guidance; prefer behavior-level findings and augment existing propositions. Keep exact technical detail in evidence digest; preserve distinct failures and historical records. Refresh cached projection to version 9.",
+    "0026_simple_brief": "One global Brief legend; remove redundant coverage symbols. Show at most ten current Claims, prioritizing current-contract relevance then recent evidence. Try full text before configured excerpts. Show one historical failure index; keep original failures in inspection and detailed review tools. Refresh cached projection to version 9; no Claim or Evidence mutation.",
+    "0027_behavior_claims": "Consolidate compatible behavior findings with flat history-preserving merge lineage; support same-delta new references and transfer coverage/conflicts. Prompt distinguishes evidence increments from decision-relevant conclusions; original evidence and failed-scope history remain unchanged.",
+    "0028_no_failure_section": "Remove the standalone Failure review section from Brief rendering and budget fallback. Reproject old cached Briefs. Preserve original failed Evidence, inspection and explicit final review.",
+    "0029_maintenance_recovery": "Recognize compiler/build/Node observations without test credit. Preserve disjoint-reference validation and historical failed probes. Bound recovery to one batch per refresh and two attempts per operation across restore. Exclude all maintenance diagnostics from Brief; retain inspection and diagnostic records.",
+    "0030_evidence_freshness": "Recognize recorded execution-check provenance without asserting success. Retain failed-read paths for mutation invalidation; stale Claims no longer supply coverage. Reconcile restored current projections without rewriting raw evidence or historical Briefs. Applies to native daily/headless and current independent core, not frozen R5.",
+    "0031_requirement_comparison_limits": "Retain source-validated not_stated/reading_differs comparisons using the existing maintenance call and atomic snapshots. Explicit review prioritizes at most five pair-scoped checks; inactive/stale Claims and changed requirement texts are filtered. Missing statement is not missing implementation. No added model calls, ordinary Brief sections, or host edits; frozen R5 unchanged.",
+    "0032_clear_support_labels": "Brief distinguishes no linked claims from linked claims with unconfirmed support; no evidence promotion or ledger mutation. Open Loops selects only requirements and their related claims, excluding constraints. Cached delivery projection 13; no iCode edits or host deployment.",
+    "0033_focused_advisory_review": "Group pending comparisons by requirement, prioritize recorded tensions/differing readings, preserve pending conditions across Claim lifecycle and restore, and accept only source-quoted newer same-condition resolutions from the existing comparison call. Soft review only; no new model call, no iCode change, no automatic Brief layout or delivery change. No R5 quality parity claim.",
+    "0034_update_only_delivery": "Only pending, unacknowledged Brief versions enter a main request. No unchanged snapshot replay after acknowledgement or restart. Preserve request-local messages, outbox, acknowledgement boundary and native retry behavior; no iCode edits."
+  },
+  "opaque_failure_review_20261126": {
+    "host_code_changes": false,
+    "scope": "Native Compass shared review helper, including all current entrypoints; no change to frozen R5 or success classifier."
+  },
+  "maintenance_recovery_20261126": {
+    "scope": "Native Compass adapter diagnostics and shared claim maintenance used by TUI and headless run. No iCode host edits; no frozen R5 or old packaged core changes.",
+    "diagnostics": "Owner-only per-call request/response plus correlated window failure/commit events; selected-model identity and controls, credential redaction, fail-open diagnostic writes.",
+    "partial_commit": "Normal maintenance isolates invalid semantic operations, retains supported-successor guards, atomically persists accepted changes and unresolved rejection ledger. Strict trusted callers remain atomic.",
+    "assessment": "Invalid/missing coverage rows become durable pending assessments rather than rejecting other valid operations.",
+    "delivery": "Partial Brief reaches next native request with explicit incomplete-maintenance notice and maintenance inspection.",
+    "compatibility": "New optional state field; old sessions load without it. Shared maintenance/render changes also apply to callers of this current core; no behavior equivalence to frozen R5 is claimed."
+  },
+  "request_context_delivery_20261127": {
+    "host_code_changes": false,
+    "scope": "Native TUI and headless Compass extension only; no InjectionMiddleware dependency. Existing evaluation reference modules and frozen R5 unchanged.",
+    "delivery": "Initialization registers Compass-owned request middleware. Every non-continuation main request receives the complete latest committed Brief, including after acknowledgement and restart; no new chat-history injection or Messages entry.",
+    "persistence": "Existing Compass snapshots, failure review, rejection ledger and request acknowledgement retained. Old injected history is not deleted. Request entry is not provider acceptance or task completion."
+  },
+  "readable_reasoning_capture_20261127": {
+    "scope": "Native TUI and headless main-session response capture; no iCode changes.",
+    "semantics": "Visible text plus [reasoning] and first nonempty readable reasoning field. Plain JSON strings/text lists accepted; opaque/encrypted payloads ignored. No partial stream deltas captured.",
+    "maintenance": "Existing statement buffering, deduplication, checkpointing and maintenance acknowledgement retained; collection does not establish supported claims.",
+    "boundary": "Restores R5 readable statement extraction; not a performance parity claim. Increment 0009 after 0008; not installed."
+  },
+  "brief_delivery_budget_20261127": {
+    "scope": "Native TUI and headless shared Compass gate; no iCode changes. Independent legacy evaluation and core maintenance folding unchanged.",
+    "configuration": "compass.json in host config directory: brief_budget_chars defaults to 15000 characters; null unlimited; invalid values fail explicitly.",
+    "semantics": "Render full body including historical failure review first, then use existing bounded renderer only above threshold. Metadata envelope excluded from character count. Stored records, full inspection and UI snapshots remain complete.",
+    "restore": "Reproject durable outbox on configured-budget change before request, without model call. Persist configured budget, original character count and compression actions.",
+    "failures": "Compressed Brief retains historical-check warning and full failure_review lookup; Evidence IDs included when they fit. No failed observation is deleted."
+  },
+  "brief_item_budget_20261127": {
+    "scope": "Native TUI and headless use shared Compass configuration; no iCode edits. Optional renderer arguments preserve default behavior for other callers.",
+    "defaults": {
+      "requirement_excerpt_chars": 80,
+      "claim_excerpt_chars": 160
+    },
+    "trigger": "Only forwarded to bounded renderer after full Brief body exceeds configured total budget. Full records and explicit inspection remain unchanged.",
+    "compression": "Requirement setting also applies to Constraints; existing 64/48 fallback and total-budget priorities retained. Critical contract identifiers may exceed prose targets. Stated decisions remain whole or are omitted as whole rows.",
+    "restore": "Item-only changes reproject next delivery and persist new settings, without model calls."
+  },
+  "requirements_call_guidance_20261127": {
+    "scope": "Native Compass tool description and three-sentence context instructions only; no iCode or runtime trigger/deduplication changes.",
+    "guidance": "Initialize missing contract, refresh changed user requirements or relevant new repository findings. A successful update must not be repeated without new relevant input; editing alone is not a requirement-refresh trigger.",
+    "boundary": "Prompt guidance can discourage redundant calls but does not mechanically prevent them; existing unchanged-input extraction deduplication remains."
+  },
+  "advisory_review_tool_20261127": {
+    "scope": "Native Compass TUI/headless fourth tool review_compass_brief; no iCode changes or changes to frozen mini-swe submission interception.",
+    "order": "Under gate lock: check committed Brief first, skip without initialization if absent, reuse existing explicit pending-evidence refresh, then derive soft review from session.final_review and original failed-check evidence.",
+    "failure": "Failed refresh returns review_incomplete without presenting old review as current; partial commits include accepted state and explicit pending-rejection warning. Cancellation propagates. Unprocessed evidence also marks the review incomplete, even without a reported maintenance error.",
+    "delivery": "Review reminders return as tool result; updated budgeted Brief uses normal next-request delivery. No second review-model call, hard submission gate or forced continuation.",
+    "guidance": "Call after final tests before commit/submission/completion only with existing Brief; reuse unchanged review, no separate update tool call immediately before review."
+  },
+  "native_adjustments": {
+    "0035_publication_style": "Publication-only lint and format normalization; no change to Brief delivery or advisory review policy. Regression checks rerun on target branch including separately authorized existing host command matcher."
   }
 }

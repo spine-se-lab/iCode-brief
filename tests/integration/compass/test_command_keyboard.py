@@ -17,6 +17,7 @@ async def test_typed_compass_subcommand_and_manual_maintenance(tmp_path, monkeyp
         await host.run_until_final("Read this repository", timeout=10)
 
         class DisplayEngine(ShutdownOnlyEngine):
+            is_running = False
             session_id = host.engine.session_id
             session_dir = host.engine.session_dir
 
@@ -30,13 +31,12 @@ async def test_typed_compass_subcommand_and_manual_maintenance(tmp_path, monkeyp
                 ),
                 pilot=pilot,
             )
-            await pilot.press("/", "c", "o", "m", "p", "a", "s", "s", "space", "s", "t", "a", "t", "u", "s", "enter")
+            await pilot.press(*"/compass", "space", *"status", "enter")
             await wait_for(
                 lambda: isinstance(app.screen, CompassStatusDialog) and app.screen.is_mounted, pilot=pilot, timeout=5
             )
             assert not probe.prompts
-            await pilot.press("escape")
-            await pilot.press(*"/compass", "enter")
+            await pilot.click("#compass-maintain")
             await wait_for(
                 lambda: isinstance(app.screen, MaintenanceDialog) and app.screen.is_mounted and app.screen.finished,
                 pilot=pilot,
@@ -45,6 +45,7 @@ async def test_typed_compass_subcommand_and_manual_maintenance(tmp_path, monkeyp
             assert len(probe.extractions) == 1
             assert len(client.call_history) == 1
             await pilot.press("escape")
+            await pilot.press("escape")  # close status after closing maintenance
             notices = []
             original_notify = app.notify
 
@@ -53,9 +54,9 @@ async def test_typed_compass_subcommand_and_manual_maintenance(tmp_path, monkeyp
                 return original_notify(message, **kwargs)
 
             monkeypatch.setattr(app, "notify", notify)
-            await pilot.press(*"/compass", "space", *"nonsense", "enter")
+            await pilot.press(*"/compass", "space", *"status", "space", *"nonsense", "enter")
             await wait_for(lambda: notices, pilot=pilot)
-            assert any("Use /compass or /compass status" in message for message in notices)
+            assert any("Use /compass status" in message for message in notices)
             assert app.screen is app._main_screen
             assert len(probe.extractions) == 1
             assert len(client.call_history) == 1

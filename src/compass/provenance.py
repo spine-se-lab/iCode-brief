@@ -26,6 +26,9 @@ def verify_source(root):
     for name, record in manifest["files"].items():
         if hashlib.sha256((root / name).read_bytes()).hexdigest() != record["sha256"]:
             raise RuntimeError("Compass source mismatch: " + name)
+    for name, expected in manifest.get("native_files_sha256", {}).items():
+        if hashlib.sha256((root / name).read_bytes()).hexdigest() != expected:
+            raise RuntimeError("Compass source mismatch: " + name)
     from compass import session as core
 
     if Path(core.__file__).resolve() != root / "session.py":
