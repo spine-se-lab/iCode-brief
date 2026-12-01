@@ -172,19 +172,19 @@
     "claims/models.py": {
       "original": "src/compass_brief/claims/models.py",
       "original_sha256": "0e194072f9db25a7e9e415e9660723eb30fc64d7cb78f2711e0769279a04d0ff",
-      "sha256": "adf347993af16a74e7273390cb57118c12a94b4a296fabb201bbf397b9223060",
+      "sha256": "364664a4a30d2f5f0a91dd719a65b23ecfc2221035128bc95c584afee61298c2",
       "original_ast_sha256": "201fa004dd68084df8e9e22dde688422c38c8c1ddc762a4cb1e140c0c8f1b0f8",
-      "adapted_ast_sha256": "2e865d8539fadc252d10afc90e071315ba6b6b0b840969bfff6ac126658ed5d4",
+      "adapted_ast_sha256": "ba3fc66a61ada117085b3c53de54dc8c6684da86f58a36951658e9c6e5578057",
       "behavior_change": " 2026-11-27 (0014): remove Claim verdict from native model, output and persistence; preserve code-owned needs_refresh, evidence-based replacement checks and legacy migration. No claim truth classification; conflict verdicts are unchanged. 2026-11-29 (0031): Persist quoted requirement comparisons and expose up to five current pair-scoped verification questions in explicit review; no additional model calls or conflict validation changes.",
-      "adaptation_note": "; 0039: concrete review questions and source-quoted exact-question resolution; historical failed-tension priority separated. No iCode edits."
+      "adaptation_note": "; 0039: concrete review questions and source-quoted exact-question resolution; historical failed-tension priority separated. No iCode edits. 0042: per-question creation sequence, conservative legacy timestamp migration, and actual outbox delivery status."
     },
     "claims/store.py": {
       "original": "src/compass_brief/claims/store.py",
       "original_sha256": "384949708cdc14d80b9ad135ac190f9b777a752d78a7a3786bae8a8a43f8ce2d",
-      "sha256": "bb2cb1e00eefaaa1b44e292a7531cb5f175e8bbb9323034420795852f6ebf9ef",
+      "sha256": "4ce277c7a3d1eff4614d477ea3409c3979b7477efac6569c0ac400f4f1004082",
       "original_ast_sha256": "908ca35f797ade378364b6afc21232823c4c7884aa4ac68d50e22af963254914",
-      "adapted_ast_sha256": "c07cfe3e75b528c887ff29cc220f0cd62698734ccb8b0e040aa8abd4b05bd9c4",
-      "adaptation_note": "Eicrud regression: host-declared pipeline evidence and candidate-scoped test invalidation; original AST retained for audit.; 0039: concrete review questions and source-quoted exact-question resolution; historical failed-tension priority separated. No iCode edits.",
+      "adapted_ast_sha256": "495d9353c431ad158c2f46be9163a0eacdd22e282678b5f475cc9b593923978e",
+      "adaptation_note": "Eicrud regression: host-declared pipeline evidence and candidate-scoped test invalidation; original AST retained for audit.; 0039: concrete review questions and source-quoted exact-question resolution; historical failed-tension priority separated. No iCode edits. 0042: per-question creation sequence, conservative legacy timestamp migration, and actual outbox delivery status.",
       "behavior_change": " 2026-11-27 (0014): remove Claim verdict from native model, output and persistence; preserve code-owned needs_refresh, evidence-based replacement checks and legacy migration. No claim truth classification; conflict verdicts are unchanged. 2026-11-28 (0024): retain opaque pytest abort reports, repair same-assertion rejection keys, expose original evidence references and full contract comparison in advisory review. 2026-11-28 (0027): Behavior-level Claim consolidation, repeated flat lineage merges and same-response new references; preserve original history and failures. 2026-11-28 (0029): Recognize compiler/build/Node observations; distinguish rejected replacements; bound repair attempts; exclude maintenance diagnostics from Brief. 2026-11-29 (0030): Preserve execution-check provenance independently of exit status; retain failed-read dependencies; exclude stale support and reconcile restored projections. 2026-11-29 (0031): Persist quoted requirement comparisons and expose up to five current pair-scoped verification questions in explicit review; no additional model calls or conflict validation changes."
     },
     "conversation/__init__.py": {
@@ -292,11 +292,11 @@
     "session.py": {
       "original": "src/compass_brief/session.py",
       "original_sha256": "e47914be14086cc2966e1d7174e5935581d82e1bdbf7f74135c1e5f5ed4ef0d8",
-      "sha256": "f9523fb8cff7e110121bab4b4491c5b098615979f782a341d65138051172911e",
+      "sha256": "0a542831c4d17be94081c3f3b51e9c39302949d4ea1e159bc9fdd751696c5c1b",
       "original_ast_sha256": "af6c23c43e3963e07e57ecddf56c001c09d97df096515e99bc6e4a39f64c77e0",
-      "adapted_ast_sha256": "eba017889b045bd3ea9b272106d56d0ce4ac1efced53e7b6ec4f711c2c094e70",
+      "adapted_ast_sha256": "c96ed490842608859cb999f32f539abf040154b81e7a17c6b90c1ae6d1ffd102",
       "behavior_change": "2026-11-20: extraction deduplicates by (user text, repository context), including successful fallback recovery and checkpoint restoration. Other core behavior unchanged. Deduplication only skips extraction when Goal and behavioral Requirements still exist. 2026-11-23: opt-in reassess_requirements permits reassessment with historical evidence and no new delta; default False preserves evaluation behavior. 2026-11-24: default Brief and requirement display is complete without clipping; see behavior_changes for file-specific scope and explicit-budget compatibility. 2026-11-28 (0024): retain opaque pytest abort reports, repair same-assertion rejection keys, expose original evidence references and full contract comparison in advisory review. 2026-11-28 (0029): Recognize compiler/build/Node observations; distinguish rejected replacements; bound repair attempts; exclude maintenance diagnostics from Brief. 2026-11-29 (0030): Preserve execution-check provenance independently of exit status; retain failed-read dependencies; exclude stale support and reconcile restored projections. 2026-11-29 (0031): Persist quoted requirement comparisons and expose up to five current pair-scoped verification questions in explicit review; no additional model calls or conflict validation changes.",
-      "adaptation_note": "; 2026-11-23: repository fact/contract separation, CJK clause dedup, opt-in complete requirement reassessment and explicit extraction policy refresh.; 0039: concrete review questions and source-quoted exact-question resolution; historical failed-tension priority separated. No iCode edits."
+      "adaptation_note": "; 2026-11-23: repository fact/contract separation, CJK clause dedup, opt-in complete requirement reassessment and explicit extraction policy refresh.; 0039: concrete review questions and source-quoted exact-question resolution; historical failed-tension priority separated. No iCode edits. 0042: per-question creation sequence, conservative legacy timestamp migration, and actual outbox delivery status."
     },
     "state.py": {
       "original": "src/compass_brief/state.py",
@@ -400,7 +400,7 @@
   "native_files_sha256": {
     "briefing/failures.py": "11a72e701b1b4ecdd4c783ba9672a608682db0119035e59aabcc7c7cb49911e5",
     "gate/controller.py": "7907c43498a8c5c858ac72499fe29b0163d11847921c4912bb17eaac58db2caf",
-    "adapters/icode/tools.py": "e6decec47ad1d19ec18dc9e014a3707dc457db9f2384ac3be2e70561e57a3a93",
+    "adapters/icode/tools.py": "7bfa5b8fb2963f869bfb5711ece21c994a3af05e1c206168b015e9c44bfb0385",
     "adapters/icode/information.py": "c13d08fc73d2114c4aecc7daf1e1679a13ddef04edd8c99c6d19f84031e2e3c3",
     "adapters/icode/middleware.py": "565c7f31a818aaacf0ead3cd27059c8c1c050b2840dc21242245620358b731cd",
     "cli.py": "8b269057588442b9b37fd6af203edc6f0d8dc7d8f395c675f2bc2fa66199cf23",
@@ -520,6 +520,7 @@
     "0038_section_legends": "Brief-only requirement/constraint symbols replace per-row support labels; shared symbol legend at first contract section, grounding legend only at Claims with displayed sources. Parenthesized related IDs; unchanged support classification, Claim selection, failure retention and 15000-character policy. Restored outboxes reproject once without model calls. No iCode changes or installation.",
     "0039_specific_review_questions": "Reuse the existing requirement comparison model call to persist bounded concrete verification questions with exact contract quotes. Resolve a question only via its exact identity and newer linked successful source-quoted evidence; generic clause resolutions cannot close it. Prioritize specific questions over generic gaps; label failed-test tensions as historical observations without retiring claims or deleting failures. Capture explicitly untested task-grounded reasoning conditions. No iCode changes; semantic sufficiency still depends on maintenance model judgments. Reuse historical failure classification for legacy kind=error and retain paired Vitest failed-report summaries in opaque compound commands; never grant success/coverage from this fallback.",
     "0040_augmented_requirement_review": "Compare new Claims and active existing Claims whose committed evidence references increased. Preserve prior current-contract comparison bindings when selecting pairs, including pre-edit Claims with subsequent evidence. Keep limits, quotation validation, histories and delivery unchanged; repeated refs/digest-only/rejected augments do not schedule comparisons. This restores previously skipped comparison calls, so calls can increase in affected windows.",
-    "0041_durable_injection_delivery": "Use the existing host-owned InjectionMiddleware discovered through Agent.middleware. Queue each new Brief once; reuse host loop retention, durable history and retry checkpoints. Acknowledge only actual request payloads. No changes to iCode code; standard injection UI visibility applies."
+    "0041_durable_injection_delivery": "Use the existing host-owned InjectionMiddleware discovered through Agent.middleware. Queue each new Brief once; reuse host loop retention, durable history and retry checkpoints. Acknowledge only actual request payloads. No changes to iCode code; standard injection UI visibility applies.",
+    "0042_question_timing_and_delivery_status": "Persist a host-owned first-seen sequence for each review question, preserve it across merges and restores, and require later evidence to close it. Legacy missing timestamps conservatively use the saved evidence cursor. Tool delivery status follows the actual outbox independently of partial maintenance errors. No iCode code changes."
   }
 }

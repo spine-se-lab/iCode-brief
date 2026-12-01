@@ -138,9 +138,11 @@ class RequirementCheck:
     resolutions: tuple[tuple[str, str, str, str], ...] = ()
     questions: tuple[tuple[str, str], ...] = ()
     question_resolutions: tuple[tuple[str, str, str, str], ...] = ()
+    # Host-owned first-seen evidence sequence for each question, independent of the pair.
+    question_sequences: tuple[tuple[str, int], ...] = ()
 
 
-def parse_requirement_check(raw: object) -> RequirementCheck | None:
+def parse_requirement_check(raw: object, *, legacy_question_sequence: int | None = None) -> RequirementCheck | None:
     if not isinstance(raw, dict):
         return None
     rid, cid = raw.get("requirement_id"), raw.get("claim_id")
@@ -210,8 +212,34 @@ def parse_requirement_check(raw: object) -> RequirementCheck | None:
         and re.fullmatch(r"E-\d{3,}", row[1])
         and " ".join(row[3].split()) in " ".join(requirement.split())
     )
+    question_sequences = {}
+    rows = raw.get("question_sequences", ())
+    for row in rows if isinstance(rows, (list, tuple)) else ():
+        if (
+            isinstance(row, (list, tuple))
+            and len(row) == 2
+            and isinstance(row[0], str)
+            and any(question == row[0] for _, question in questions)
+            and type(row[1]) is int
+            and row[1] >= 0
+        ):
+            question_sequences[row[0]] = max(question_sequences.get(row[0], 0), row[1])
+    if legacy_question_sequence is not None:
+        # Legacy merged questions have no recoverable creation time. Use the saved
+        # cursor once, conservatively requiring fresh evidence; persist that bound.
+        for _, question in questions:
+            question_sequences.setdefault(question, max(sequence, legacy_question_sequence))
     return RequirementCheck(
-        rid, cid, requirement, claim, tuple(checked), sequence, tuple(resolutions), questions, question_resolutions
+        rid,
+        cid,
+        requirement,
+        claim,
+        tuple(checked),
+        sequence,
+        tuple(resolutions),
+        questions,
+        question_resolutions,
+        tuple(question_sequences.items()),
     )
 
 
@@ -300,7 +328,13 @@ def parse_claims(raw: object) -> ClaimSnapshot:
                 else replace(check, checked_sequence=_nonnegative_int(state_map.get("processed_evidence_seq")))
             )
             for row in state_map.get("requirement_checks", [])[-MAX_CLAIMS:]
-            if (check := parse_requirement_check(row)) is not None and check.claim_id in known
+            if (
+                check := parse_requirement_check(
+                    row, legacy_question_sequence=_nonnegative_int(state_map.get("processed_evidence_seq"))
+                )
+            )
+            is not None
+            and check.claim_id in known
         )
         if isinstance(state_map.get("requirement_checks"), list)
         else (),

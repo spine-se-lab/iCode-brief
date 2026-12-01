@@ -318,6 +318,7 @@ class CompassSession:
                     "checked_sequence": c.checked_sequence,
                     "resolutions": c.resolutions,
                     "questions": c.questions,
+                    "question_sequences": c.question_sequences,
                     "question_resolutions": c.question_resolutions,
                 }
                 for c in snapshot.state.requirement_checks
@@ -412,7 +413,8 @@ class CompassSession:
         for check in reversed(checks):
             for clause, question in check.questions:
                 key = check.requirement_id, question
-                if key in seen_questions or answered.get(key, 0) > check.checked_sequence:
+                created_sequence = dict(check.question_sequences).get(question, check.checked_sequence)
+                if key in seen_questions or answered.get(key, 0) > created_sequence:
                     continue
                 seen_questions.add(key)
                 claim = records.get(check.claim_id)

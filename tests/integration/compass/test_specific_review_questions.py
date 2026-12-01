@@ -58,7 +58,7 @@ def test_concrete_question_survives_restart_and_precedes_generic_passes(question
     restored = parse_claims(json.loads(json.dumps(serialize_claims(snapshot))))
     lines = CompassSession.review_checks(view(restored, req))
     assert question in lines[0] and "unverified" in lines[0]
-    assert restored.state.requirement_checks[0] == check
+    assert restored.state.requirement_checks[0] == replace(check, question_sequences=((question, 1),))
     assert (
         CompassSession.review_requirements(view(restored, req))["comparison_history"][0]["questions"] == check.questions
     )
@@ -156,7 +156,9 @@ async def test_only_source_quoted_exact_question_resolution_can_close_pending_ch
         snapshot = replace(snapshot, claims=(old, replace(new, needs_refresh=True)))
     lines = CompassSession.review_checks(view(snapshot, req))
     assert any(question in line for line in lines) == (variant != "valid")
-    assert snapshot.state.requirement_checks[0] == pending
+    assert snapshot.state.requirement_checks[0] == replace(
+        pending, question_sequences=((question, pending.checked_sequence),)
+    )
 
 
 @pytest.mark.asyncio

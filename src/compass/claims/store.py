@@ -1004,6 +1004,14 @@ class ClaimStore:
             for check in delta.requirement_checks:
                 key = check.requirement_id, check.claim_id, check.requirement_text, check.claim_statement
                 previous = checks.get(key)
+                # Timestamp new questions at this commit, never at the older pair's check.
+                question_sequences = dict(previous.question_sequences) if previous else {}
+                if previous:
+                    for _, question in previous.questions:
+                        question_sequences.setdefault(question, previous.checked_sequence)
+                for _, question in check.questions:
+                    question_sequences.setdefault(question, processed_evidence_seq)
+                check = replace(check, question_sequences=tuple(question_sequences.items()))
                 if previous:
                     check = replace(
                         check,

@@ -110,14 +110,18 @@ def make_tool_extension() -> Extension:
         """
         runtime = tool_session(ctx)
         outcome = json.loads(await runtime.update_brief())
-        delivery = "before_next_model_request" if runtime.gate.pending_brief() else "already_in_request"
+        # Maintenance health and the durable delivery queue are independent.
+        if runtime.gate.pending_brief():
+            delivery = "before_next_model_request"
+        else:
+            delivery = "already_in_request" if runtime.gate.latest_brief() else "not_queued"
         return dump(
             {
                 key: value
                 for key, value in outcome.items()
                 if key not in {"brief", "failure_review", "completion_review"}
             }
-            | {"delivery": "not_queued" if outcome.get("maintenance_error") else delivery}
+            | {"delivery": delivery}
         )
 
     @tools.tool(requires_approval=False, max_result_tokens=0)
