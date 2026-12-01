@@ -317,6 +317,32 @@ _REQUIREMENT_CHECK_SCHEMA: Final[dict[str, Any]] = {
                             "required": ["requirement_item", "evidence_id", "evidence_quote", "contract_quote"],
                         },
                     },
+                    "questions": {
+                        "type": "array",
+                        "maxItems": 2,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {
+                                "requirement_item": {"type": "string"},
+                                "question": {"type": "string", "maxLength": 500},
+                            },
+                            "required": ["requirement_item", "question"],
+                        },
+                    },
+                    "question_resolutions": {
+                        "type": "array",
+                        "maxItems": 5,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {
+                                key: {"type": "string"}
+                                for key in ("question", "evidence_id", "evidence_quote", "contract_quote")
+                            },
+                            "required": ["question", "evidence_id", "evidence_quote", "contract_quote"],
+                        },
+                    },
                     "verdict": {"type": "string", "enum": ["consistent", "inconsistent", "reading_differs"]},
                     "incompatibility": {"type": "string", "maxLength": 240},
                     "requirement_excerpt": {"type": "string", "maxLength": 80},
@@ -379,6 +405,17 @@ and a verbatim contract_quote from that requirement. The observation must establ
 expected/actual result or explain the interpretation. For self-written/changed tests, verify that the expectation
 follows the original contract, not the implementation output. If these are absent or ambiguous, return no
 resolution. Quoting evidence authenticates its source, not its semantic sufficiency; remain conservative.
+For an unverified interpretation or a concrete missing condition, supply up to two questions, each tied to an
+exact requirement_item from your not_stated/reading_differs comparison. Name the public entry point, input or
+configuration, and observable result to check, using only the supplied requirement, Claim and evidence.
+Prefer recorded assumptions and explicitly untested edge cases over generic passing-suite summaries.
+Ask about combinations of behaviors when the public requirement includes them; separate feature checks do
+not establish their composition. Do not invent hidden-test expectations or present questions as known defects.
+If no specific grounded question can be formed, omit questions rather than writing "add more tests".
+For pending_questions, use question_resolutions only when the exact question was checked. Copy its question
+verbatim and cite new evidence showing that SAME entry point, input/configuration and expected/actual result.
+A similar helper, default-only configuration or broad green suite cannot close a different pending question.
+If an expected result is ambiguous in the original contract, ask for contract-backed justification, not a guessed value.
 Return the JSON instance only, one row per pair, matching the supplied response schema.
 Schema metadata (type, title, properties, additionalProperties) are NOT instance fields.
 """
@@ -407,7 +444,9 @@ Rules:
   test does not independently establish that its chosen rule follows the requirement.
 - Text after "[reasoning]" in an agent statement is the agent's working thought; a long block arrives in
   consecutive parts. Take only
-  conclusions it acts on; skip hypotheses it rejects, plans, and restated context.
+  conclusions it acts on and concrete unresolved behavior questions grounded in the task or observed work.
+  Preserve an explicitly untested condition as an uncertain stated Claim, not as a proven defect or a completed check.
+  Skip hypotheses it rejects, generic plans, and restated context.
 - Check every stated claim (new or active) against evidence_delta and retrieved_evidence. When a visible source
   line establishes incompatible behavior under the SAME condition, emit an observation claim quoting that line
   with its E-ID and a conflict between the two claims whose note quotes both. Without evidence either way, keep
@@ -671,7 +710,7 @@ class ClaimMaintenance:
             started = time.monotonic()
             self._window_input_tokens = 0
             snapshot = self._store.snapshot()
-            previous_ids = {item.id for item in snapshot.claims}
+            previous_evidence = {item.id: frozenset(item.evidence_refs) for item in snapshot.claims}
             previous_brief_step = snapshot.state.last_brief_step
             evidence = self._evidence.snapshot()
             delta_items = tuple(item for item in evidence if item.sequence > snapshot.state.processed_evidence_seq)
@@ -802,9 +841,16 @@ class ClaimMaintenance:
                         repo_path=repo_path,
                     )
                     overflow_actions.append("phase_fold" if fold_scope else "model_fold")
+                # Compare committed changes, not proposed augment operations: rejected,
+                # duplicate-reference and digest-only updates must not schedule a recheck.
                 await self._check_requirements(
                     client,
-                    [item.id for item in self._store.active_claims() if item.id not in previous_ids],
+                    [
+                        item.id
+                        for item in self._store.active_claims()
+                        if item.id not in previous_evidence
+                        or frozenset(item.evidence_refs) - previous_evidence[item.id]
+                    ],
                     phase=phase,
                     evidence_delta=delta_items,
                     end_sequence=end_sequence,
@@ -1119,6 +1165,13 @@ class ClaimMaintenance:
                     if relation in {"not_stated", "reading_differs"}
                 )
             )
+            pair["pending_questions"] = [
+                {"requirement_item": req, "question": question}
+                for check in snapshot.state.requirement_checks
+                if check.requirement_id == pair["requirement_id"]
+                and check.requirement_text == texts[pair["requirement_id"]]
+                for req, question in check.questions
+            ]
             pair["evidence"] = []
             for ref in records[pair["claim_id"]].evidence_refs[-4:]:
                 evidence = observations.get(ref)
@@ -1205,6 +1258,11 @@ class ClaimMaintenance:
                         "requirement_text": texts[rid],
                         "claim_statement": records[cid].statement,
                         "items": quoted_items,
+                        "questions": [
+                            (q.get("requirement_item"), q.get("question"))
+                            for q in (row.get("questions", ()) if isinstance(row.get("questions", ()), list) else ())
+                            if isinstance(q, dict)
+                        ],
                     }
                 )
                 if comparison is not None and row.get("verdict") in {"consistent", "inconsistent", "reading_differs"}:
@@ -1234,7 +1292,41 @@ class ClaimMaintenance:
                             and _source_quote(basis, texts[rid])
                         ):
                             resolutions.append((req, ref, quote, basis))
-                    comparison = replace(comparison, checked_sequence=end_sequence, resolutions=tuple(resolutions))
+                    pending_questions = {
+                        q["question"]
+                        for p in payload["pairs"]
+                        if p["requirement_id"] == rid and p["claim_id"] == cid
+                        for q in p["pending_questions"]
+                    }
+                    question_resolutions = []
+                    for resolution in (
+                        row.get("question_resolutions", ())
+                        if isinstance(row.get("question_resolutions", ()), list)
+                        else ()
+                    ):
+                        if not isinstance(resolution, dict):
+                            continue
+                        question, ref, quote, basis = (
+                            resolution.get(k) for k in ("question", "evidence_id", "evidence_quote", "contract_quote")
+                        )
+                        evidence = observations.get(ref) if isinstance(ref, str) else None
+                        if (
+                            isinstance(question, str)
+                            and question in pending_questions
+                            and ref in records[cid].evidence_refs
+                            and evidence is not None
+                            and evidence.outcome == "ok"
+                            and evidence.kind in {"test", "observation"}
+                            and _source_quote(quote, quoted_evidence.get(ref, ""))
+                            and _source_quote(basis, texts[rid])
+                        ):
+                            question_resolutions.append((question, ref, quote, basis))
+                    comparison = replace(
+                        comparison,
+                        checked_sequence=end_sequence,
+                        resolutions=tuple(resolutions),
+                        question_resolutions=tuple(question_resolutions),
+                    )
                     comparisons.setdefault((rid, cid), comparison)
             if row.get("verdict") != "inconsistent" or not isinstance(row.get("incompatibility"), str):
                 continue
@@ -1893,10 +1985,11 @@ def _requirement_check_pairs(
     claim_ids: list[str],
     first_change_step: int,
 ) -> tuple[tuple[str, str], ...]:
-    """Pair new decisions and post-edit observations with the behavior requirements they may implement.
+    """Pair new or evidence-augmented Claims with relevant behavior requirements.
 
-    Requirement-coverage links come first; shared words only fill the remaining slots.
-    Observations from before the first edit describe the baseline the task changes.
+    Existing comparisons and coverage links precede lexical matches. Historical
+    baseline observations remain excluded unless already bound to a comparison;
+    augmenting that Claim must give its pending checks a chance to be reassessed.
     """
     behavior = [
         (index, rid, _WHERE_NOTE_RE.sub("", text))
@@ -1904,6 +1997,11 @@ def _requirement_check_pairs(
         if rid.startswith("R")
     ]
     linked: dict[str, list[str]] = {}
+    texts = dict(requirements)
+    for check in snapshot.state.requirement_checks:
+        if check.requirement_text == texts.get(check.requirement_id):
+            linked.setdefault(check.claim_id, []).append(check.requirement_id)
+    previously_checked = set(linked)
     for rid, coverage in snapshot.state.requirement_coverage.items():
         for cid in coverage.claim_ids:
             linked.setdefault(cid, []).append(rid)
@@ -1917,13 +2015,17 @@ def _requirement_check_pairs(
         and records[cid].kind != "activity"
         and not records[cid].needs_refresh
         and not records[cid].superseded_by
-        and (records[cid].kind == "stated" or 0 < first_change_step <= records[cid].created_step)
+        and (
+            cid in previously_checked
+            or records[cid].kind == "stated"
+            or 0 < first_change_step <= records[cid].created_step
+        )
     ]
     claims.sort(key=lambda item: item.kind != "stated")
     pairs: list[tuple[str, str]] = []
     for claim in claims[:_MAX_CHECKED_CLAIMS]:
         tokens = _contradiction_tokens(claim.statement)
-        chosen = [rid for rid in linked.get(claim.id, ()) if rid.startswith("R")]
+        chosen = list(dict.fromkeys(rid for rid in linked.get(claim.id, ()) if rid.startswith("R")))
         symbols = set(re.findall(r"\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+", claim.statement))
         scored = sorted(
             (

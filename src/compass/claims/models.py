@@ -136,6 +136,8 @@ class RequirementCheck:
     items: tuple[tuple[str, str, str], ...]
     checked_sequence: int = 0
     resolutions: tuple[tuple[str, str, str, str], ...] = ()
+    questions: tuple[tuple[str, str], ...] = ()
+    question_resolutions: tuple[tuple[str, str, str, str], ...] = ()
 
 
 def parse_requirement_check(raw: object) -> RequirementCheck | None:
@@ -185,7 +187,32 @@ def parse_requirement_check(raw: object) -> RequirementCheck | None:
             and " ".join(row[3].split()) in " ".join(requirement.split())
         )
     ]
-    return RequirementCheck(rid, cid, requirement, claim, tuple(checked), sequence, tuple(resolutions))
+    questions = (
+        tuple(
+            tuple(row)
+            for row in raw.get("questions", ())
+            if isinstance(row, (list, tuple))
+            and len(row) == 2
+            and all(isinstance(x, str) and x.strip() for x in row)
+            and any(row[0] == req and relation in {"not_stated", "reading_differs"} for req, _, relation in checked)
+            and len(row[1]) <= 500
+        )
+        if isinstance(raw.get("questions", ()), (list, tuple))
+        else ()
+    )
+    rows = raw.get("question_resolutions", ())
+    question_resolutions = tuple(
+        tuple(row)
+        for row in (rows if isinstance(rows, (list, tuple)) else ())
+        if isinstance(row, (list, tuple))
+        and len(row) == 4
+        and all(isinstance(x, str) and x.strip() for x in row)
+        and re.fullmatch(r"E-\d{3,}", row[1])
+        and " ".join(row[3].split()) in " ".join(requirement.split())
+    )
+    return RequirementCheck(
+        rid, cid, requirement, claim, tuple(checked), sequence, tuple(resolutions), questions, question_resolutions
+    )
 
 
 @dataclass(frozen=True, slots=True)

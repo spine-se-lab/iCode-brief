@@ -1,4 +1,4 @@
-"""Deliver committed Briefs in the request copy, without chat-history injections."""
+"""Deliver new Briefs through the host-owned durable injection queue."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.kernel import Message
 from chrys.kernel.middleware import ChatContext, ChatMiddleware
+from chrys.service.agent_middleware.injection import InjectionMiddleware
 from compass.gate.controller import CompassGate
 
 logger = logging.getLogger(__name__)
@@ -16,55 +17,54 @@ logger = logging.getLogger(__name__)
 class CompassBriefDeliveryMiddleware(ChatMiddleware):
     """One delivery path for native interactive and headless main sessions.
 
-    Only an unacknowledged snapshot is attached to the next eligible request.
-    Maintenance or an explicit update must publish a new version to send again.
-    ChatContext is a request-local list; rebinding
-    it does not add user messages to the host's durable history or Messages UI.
+    Each published version is queued once. The host retains consumed messages
+    in the live loop, durable history and retry checkpoints; Compass only owns
+    the outbox and observes the actual provider request before acknowledging it.
     """
 
     def __init__(
         self,
         gate: CompassGate,
         origin: Callable[[], InvocationOrigin],
+        injection: InjectionMiddleware | None = None,
     ) -> None:
         self.gate = gate
         self.origin = origin
-        self._retry_brief = None
-        self._retry_invocation = None
+        self.injection = injection
+        self._queued_sequence = None
+        self._queued_invocation = None
 
     async def process(self, context: ChatContext, call_next: Callable[[], Awaitable[None]]) -> None:
         origin = self.origin()
         if self.gate.closed or origin.kind != "turn" or origin.session_id != self.gate.session_id:
             await call_next()
             return
+        if (context.options or {}).get("continuation_token") is not None:
+            await call_next()
+            return
         invocation = getattr(origin, "invocation_id", None)
-        brief = (
-            await self.gate.prepare_brief_for_request()
-            if self.gate.pending_brief()
-            else (self._retry_brief if invocation == self._retry_invocation else None)
-        )
-        # Continuation polls do not send new messages to the provider.
-        if brief and (context.options or {}).get("continuation_token") is None:
-            # Re-entry on the same request (or an old persisted exact envelope)
-            # must not add a duplicate. Never modify shared Message objects.
-            if not any(
-                content.type == "text" and content.text == brief["text"]
-                for message in context.messages
-                for content in message.contents
-            ):
-                context.messages = [*context.messages, Message("user", [brief["text"]])]
-
-            # A failed provider attempt may re-enter the middleware with a new
-            # ChatContext. Retain only this in-flight version until completion.
-            self._retry_brief, self._retry_invocation = brief, invocation
-
-            def complete(response):
-                if self._retry_brief is brief:
-                    self._retry_brief = None
-                return response
-
-            if context.stream:
-                context.stream_result_hooks.append(complete)
+        if invocation != self._queued_invocation:
+            # A new turn must not inherit an unsent attempt's in-memory guard.
+            self._queued_sequence = None
+            self._queued_invocation = invocation
+        brief = await self.gate.prepare_brief_for_request() if self.gate.pending_brief() else None
+        if brief:
+            if self.injection is None:
+                raise RuntimeError("Compass delivery requires the host-owned InjectionMiddleware")
+            injection_id = f"compass:{self.gate.session_id}:{brief['sequence']}"
+            # On failed attempts the host replays its original consumed batch.
+            # Do not enqueue that same version again while acknowledgement waits.
+            if self._queued_sequence != brief["sequence"]:
+                if (
+                    not any(
+                        content.type == "text" and content.text == brief["text"]
+                        for message in context.messages
+                        for content in message.contents
+                    )
+                    and self.injection.pending_by_id(injection_id) is None
+                ):
+                    self.injection.queue(brief["text"], injection_id=injection_id)
+                self._queued_sequence = brief["sequence"]
 
             acknowledged = False
 
@@ -85,6 +85,10 @@ class CompassBriefDeliveryMiddleware(ChatMiddleware):
                     )
 
             context.request_message_observers.append(acknowledge)
-        await call_next()
-        if brief and not context.stream and (context.options or {}).get("continuation_token") is None:
-            complete(context.result)
+        if brief:
+            # Provider middleware runs after the host's normal queue drain.
+            # Drain only newly queued Briefs through the SAME host instance, so
+            # its existing loop probe and persistence callbacks see them too.
+            await self.injection.process(context, call_next)
+        else:
+            await call_next()

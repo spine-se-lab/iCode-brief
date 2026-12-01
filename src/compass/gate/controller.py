@@ -157,7 +157,7 @@ class CompassGate:
         """Reproject restored outboxes after budget or Claim format changes; no model call."""
         latest = self.latest_brief()
         if latest and (
-            latest.get("claim_projection_version") != 13
+            latest.get("claim_projection_version") != 14
             or latest.get("brief_budget_chars") != self.brief_budget_chars
             or latest.get("requirement_excerpt_chars", 80) != self.requirement_excerpt_chars
             or latest.get("claim_excerpt_chars", 160) != self.claim_excerpt_chars
@@ -201,7 +201,7 @@ class CompassGate:
         previous = delivery.get("latest", {})
         if (
             previous.get("body") == body
-            and previous.get("claim_projection_version") == 13
+            and previous.get("claim_projection_version") == 14
             and previous.get("brief_budget_chars") == self.brief_budget_chars
             and previous.get("requirement_excerpt_chars", 80) == self.requirement_excerpt_chars
             and previous.get("claim_excerpt_chars", 160) == self.claim_excerpt_chars
@@ -212,7 +212,7 @@ class CompassGate:
             "sequence": sequence,
             "revision": session.claims.snapshot().state.revision,
             "body": body,
-            "claim_projection_version": 13,
+            "claim_projection_version": 14,
             "brief_budget_chars": self.brief_budget_chars,
             "requirement_excerpt_chars": self.requirement_excerpt_chars,
             "claim_excerpt_chars": self.claim_excerpt_chars,

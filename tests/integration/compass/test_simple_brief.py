@@ -8,7 +8,12 @@ import pytest
 from compass.briefing.budget import delivery_body
 from compass.briefing.failures import failed_check_reviews
 from compass.briefing.render import render_active_brief
-from compass.claims.models import ClaimRecord, ClaimSnapshot, ClaimState, RequirementCoverage
+from compass.claims.models import (
+    ClaimRecord,
+    ClaimSnapshot,
+    ClaimState,
+    RequirementCoverage,
+)
 from compass.task_contract.models import GoalConclusion, GoalState
 from tests.integration.compass.test_failure_review import case
 
@@ -16,14 +21,28 @@ from tests.integration.compass.test_failure_review import case
 @pytest.mark.parametrize("budget", [None, 15000, 5000, 1500])
 def test_at_most_ten_current_relevant_recent_claims_without_deleting_history(budget):
     claims = tuple(
-        ClaimRecord(f"C-{i:03}", f"Behavior finding {i}", "observation", "icode", i, evidence_refs=(f"E-{i:03}",))
+        ClaimRecord(
+            f"C-{i:03}",
+            f"Behavior finding {i}",
+            "observation",
+            "icode",
+            i,
+            evidence_refs=(f"E-{i:03}",),
+        )
         for i in range(1, 31)
     )
     # A newer tool event and an obsolete observation must not displace current findings.
-    claims += (replace(claims[-1], id="C-031", kind="activity"), replace(claims[-1], id="C-032", needs_refresh=True))
+    claims += (
+        replace(claims[-1], id="C-031", kind="activity"),
+        replace(claims[-1], id="C-032", needs_refresh=True),
+    )
     coverage = RequirementCoverage(tuple(c.id for c in claims[:20]), level="repo")
     snapshot = ClaimSnapshot(
-        ClaimState(active_ids=tuple(c.id for c in claims), requirement_coverage={"R1": coverage}), claims
+        ClaimState(
+            active_ids=tuple(c.id for c in claims),
+            requirement_coverage={"R1": coverage},
+        ),
+        claims,
     )
     goal = GoalState("Task", (GoalConclusion("Required behavior", tag="criteria"),))
     body = render_active_brief(snapshot, goal, (), brief_budget_chars=budget)
@@ -63,14 +82,18 @@ def test_delivery_keeps_full_requirements_and_history_without_failure_section():
 
 
 @pytest.mark.parametrize(
-    "level,refs,label",
+    "level,refs,marker",
     [
-        ("none", (), "no linked claims"),
-        ("none", ("C-021",), "support unconfirmed"),
-        ("repo", ("C-021",), "code-read"),
+        ("none", (), "! "),
+        ("none", ("C-021",), "! "),
+        ("repo", ("C-021",), "? "),
+        ("stated", ("C-021",), "! "),
+        ("self_check", ("C-021",), "! "),
+        ("new_test", ("C-021",), "? "),
+        ("repo_test", ("C-021",), ""),
     ],
 )
-def test_requirement_labels_distinguish_links_from_support_in_full_and_compact_briefs(level, refs, label):
+def test_requirement_symbols_replace_labels_in_full_and_compact_briefs(level, refs, marker):
     from compass.briefing.render import _render_minimal_brief
 
     claim = ClaimRecord("C-021", "SSE implementation described", "observation", "test", 1)
@@ -105,9 +128,9 @@ def test_requirement_labels_distinguish_links_from_support_in_full_and_compact_b
         include_contract_content=True,
     )
     for identity in ("R1", "K1"):
-        assert f"{identity} {label}:" in full
-        assert f"{identity}/{label}" in compact
+        assert f"{marker}{identity}:" in full
+        assert f"{marker}{identity}:" in compact
     assert "no-evidence" not in full + compact
     if refs:
-        assert "[C-021]" in full and "[C-021]" in compact
+        assert "(C-021)" in full and "(C-021)" in compact
     assert snapshot == before

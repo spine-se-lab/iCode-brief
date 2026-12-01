@@ -1010,6 +1010,10 @@ class ClaimStore:
                         items=tuple(dict.fromkeys((*previous.items, *check.items))),
                         checked_sequence=previous.checked_sequence,
                         resolutions=tuple(dict.fromkeys((*previous.resolutions, *check.resolutions))),
+                        questions=tuple(dict.fromkeys((*previous.questions, *check.questions))),
+                        question_resolutions=tuple(
+                            dict.fromkeys((*previous.question_resolutions, *check.question_resolutions))
+                        ),
                     )
                 elif not check.checked_sequence:
                     check = replace(check, checked_sequence=processed_evidence_seq)

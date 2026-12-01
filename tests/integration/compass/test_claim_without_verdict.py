@@ -8,7 +8,10 @@ import pytest
 from compass.adapters.icode.tui.presentation import brief_entries
 from compass.briefing.render import render_active_brief
 from compass.claims.coverage import is_weak_coverage
-from compass.claims.maintenance import _MAINTENANCE_RESPONSE_SCHEMA, parse_maintenance_response
+from compass.claims.maintenance import (
+    _MAINTENANCE_RESPONSE_SCHEMA,
+    parse_maintenance_response,
+)
 from compass.claims.models import (
     ClaimRecord,
     ClaimSnapshot,
@@ -17,7 +20,13 @@ from compass.claims.models import (
     parse_claims,
     serialize_claims,
 )
-from compass.claims.store import ClaimAugment, ClaimDelta, ClaimStore, NewClaim, RequirementContradiction
+from compass.claims.store import (
+    ClaimAugment,
+    ClaimDelta,
+    ClaimStore,
+    NewClaim,
+    RequirementContradiction,
+)
 from compass.evidence.models import EvidenceRecord, serialize_evidence
 from compass.task_contract.models import GoalState
 from tests.integration.compass.test_partial_maintenance import commit
@@ -37,7 +46,10 @@ def test_claim_schema_and_operations_no_longer_have_truth_labels():
     ] == ["conflict", "compatible"]
 
 
-@pytest.mark.parametrize("legacy", ["supported", "unverified", "contradicted", "stale", "unknown", ["malformed"]])
+@pytest.mark.parametrize(
+    "legacy",
+    ["supported", "unverified", "contradicted", "stale", "unknown", ["malformed"]],
+)
 def test_legacy_claim_load_preserves_content_refs_and_conservative_review(legacy):
     old = ClaimRecord(
         "C-001",
@@ -106,7 +118,13 @@ def test_brief_and_ui_no_longer_display_claim_verdict():
 @pytest.mark.parametrize("mutation", ["refresh", "conflict", "assumption", "superseded", "missing_refs"])
 def test_test_provenance_alone_does_not_hide_other_review_signals(mutation):
     claim = ClaimRecord(
-        "C-001", "One check passed", "observation", "test", 1, grounding="repo_test", evidence_refs=("E-001",)
+        "C-001",
+        "One check passed",
+        "observation",
+        "test",
+        1,
+        grounding="repo_test",
+        evidence_refs=("E-001",),
     )
     coverage = RequirementCoverage((claim.id,), "repo_test")
     assert not is_weak_coverage(coverage, {claim.id: claim})
@@ -130,7 +148,9 @@ async def test_edit_invalidates_claim_and_metadata_or_same_evidence_cannot_refre
     }
     store = ClaimStore(evidence_lookup=evidence.get)
     result = await commit(
-        store, ClaimDelta(new_claims=(NewClaim("One test passed", "observation", ("E-001",)),)), sequence=1
+        store,
+        ClaimDelta(new_claims=(NewClaim("One test passed", "observation", ("E-001",)),)),
+        sequence=1,
     )
     cid = result.new_ids[0]
     assert not store.get(cid).needs_refresh
@@ -138,7 +158,11 @@ async def test_edit_invalidates_claim_and_metadata_or_same_evidence_cannot_refre
     assert preview.claims[0].needs_refresh and not store.get(cid).needs_refresh
     await commit(store, ClaimDelta(), sequence=2)
     assert store.get(cid).needs_refresh
-    await commit(store, ClaimDelta(augment=(ClaimAugment(cid, ("E-001",), "Reworded digest"),)), sequence=2)
+    await commit(
+        store,
+        ClaimDelta(augment=(ClaimAugment(cid, ("E-001",), "Reworded digest"),)),
+        sequence=2,
+    )
     assert store.get(cid).needs_refresh
     await commit(store, ClaimDelta(augment=(ClaimAugment(cid, ("E-003",)),)), sequence=3)
     assert store.get(cid).needs_refresh  # reading a file does not rerun its tests
@@ -166,7 +190,9 @@ async def test_new_claim_cannot_recycle_pre_edit_result_in_same_window():
 
 
 @pytest.mark.asyncio
-async def test_legacy_outbox_reprojects_once_without_model_or_rewriting_history(tmp_path):
+async def test_legacy_outbox_reprojects_once_without_model_or_rewriting_history(
+    tmp_path,
+):
     from copy import deepcopy
 
     from compass.gate.controller import STATE
@@ -203,7 +229,7 @@ async def test_legacy_outbox_reprojects_once_without_model_or_rewriting_history(
     restored = new_gate(tmp_path, probe)
     try:
         latest = await restored.prepare_brief_for_request()
-        assert latest["claim_projection_version"] == 13
+        assert latest["claim_projection_version"] == 14
         assert latest["sequence"] == original["sequence"] + 1
         assert "verdict=" not in latest["text"] and "An observation" in latest["text"]
         assert not probe.prompts
@@ -219,7 +245,9 @@ async def test_change_claim_is_not_invalidated_by_its_own_edit_but_is_by_later_e
     evidence = {f"E-{i:03d}": EvidenceRecord(i, "change", "ok", "edit_file", files=("a.py",)) for i in (1, 2)}
     store = ClaimStore(evidence_lookup=evidence.get)
     result = await commit(
-        store, ClaimDelta(new_claims=(NewClaim("Changed default to 3", "observation", ("E-001",)),)), sequence=1
+        store,
+        ClaimDelta(new_claims=(NewClaim("Changed default to 3", "observation", ("E-001",)),)),
+        sequence=1,
     )
     cid = result.new_ids[0]
     assert not store.get(cid).needs_refresh

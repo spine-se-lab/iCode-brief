@@ -53,9 +53,9 @@ async def test_native_surfaces_deliver_full_automatic_brief_before_next_request(
         delivery = gate.state()[STATE]["delivery"]
         assert delivery["requested_sequence"] == 1
         assert gate.pending_brief()["sequence"] == 2  # turn-end snapshot saved, never falsely delivered
-        assert not briefs(client.call_history[5][0])  # no update: do not repeat the delivered snapshot
+        assert briefs(client.call_history[5][0]) == payloads  # retained once in live history
         history = host.engine.current.require_loaded().bindings.backend.history_state
-        assert not briefs(history["messages"])
+        assert briefs(history["messages"]) == payloads
         assert any(ROOT_TASK in m.text for m in history["messages"])
         assert len(gate.session.evidence.snapshot()) == 5
         assert all("[Compass Brief" not in e.excerpt for e in gate.session.evidence.snapshot())
@@ -149,6 +149,7 @@ async def test_continuation_and_missing_payload_never_acknowledge(tmp_path):
     delivery = CompassBriefDeliveryMiddleware(
         gate,
         lambda: SimpleNamespace(kind="turn", session_id=gate.session_id, invocation_id="turn1"),
+        InjectionMiddleware(),
     )
 
     async def noop():
@@ -242,31 +243,35 @@ def test_cli_invokes_native_command_with_original_task_and_propagates_exit(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_provider_registers_own_delivery_without_injection_at_initialization(tmp_path):
+async def test_provider_binds_existing_host_injection_without_replacing_callbacks(tmp_path):
     from compass.adapters.icode.information import CompassLLMResponseCaptureMiddleware
 
     gate = new_gate(tmp_path, MaintenanceProbe())
     origin = SimpleNamespace(kind="turn", session_id=gate.session_id, invocation_id="first")
     provider = CompassLLMResponseCaptureMiddleware(SimpleNamespace(gate=gate), lambda: origin)
     delivery = provider.delivery
+    injection = InjectionMiddleware()
     registered = {}
     context = SimpleNamespace(extend_middleware=lambda key, value: registered.update({key: value}))
     for turn in ("first", "first", "second"):
         origin.invocation_id = turn
-        await provider.before_run(agent=SimpleNamespace(middleware=[]), session=None, context=context, state=None)
+        await provider.before_run(
+            agent=SimpleNamespace(middleware=[injection]), session=None, context=context, state=None
+        )
         assert registered["compass-brief-delivery"] is delivery
         assert registered[provider.source_id] is provider
+        assert delivery.injection is injection
     await gate.aclose()
 
 
 @pytest.mark.asyncio
-async def test_latest_snapshot_replaces_request_context_without_touching_user_queue(tmp_path):
+async def test_latest_snapshot_uses_host_queue_and_retains_user_steering(tmp_path):
     gate = new_gate(tmp_path, MaintenanceProbe())
     gate.capture_user_input("1", ROOT_TASK)
     await gate.update_requirements()
-    injection = InjectionMiddleware()  # host-owned user queue is independent
+    injection = InjectionMiddleware()  # shared host-owned queue
     origin = SimpleNamespace(kind="turn", session_id=gate.session_id, invocation_id="first")
-    delivery = CompassBriefDeliveryMiddleware(gate, lambda: origin)
+    delivery = CompassBriefDeliveryMiddleware(gate, lambda: origin, injection)
     injection.queue("user steering", injection_id="user-message")
     first = gate.latest_brief()
     gate.capture_user_input("2", FOLLOWUP)
@@ -284,7 +289,9 @@ async def test_latest_snapshot_replaces_request_context_without_touching_user_qu
     assert first["text"] not in briefs(context.messages)
     assert not briefs(history) and history[0].text == "user steering"
     pending = injection.drain_pending()
-    assert [(p.injection_id, p.text) for p in pending] == [("user-message", "user steering")]
+    assert pending == []
+    consumed = injection.drain_consumed_injection_messages()
+    assert [m.text for m in consumed] == ["user steering", gate.latest_brief()["text"]]
     await gate.aclose()
 
 
@@ -300,7 +307,7 @@ async def test_acknowledged_snapshot_survives_restart_without_redelivery(tmp_pat
     assert restored.pending_brief() is None
     assert restored.session is None
     delivery = CompassBriefDeliveryMiddleware(
-        restored, lambda: SimpleNamespace(kind="turn", session_id=restored.session_id)
+        restored, lambda: SimpleNamespace(kind="turn", session_id=restored.session_id), InjectionMiddleware()
     )
     history = [Message("user", ["continue"])]
     for _ in range(2):
@@ -336,7 +343,7 @@ async def test_delivery_does_not_leak_to_other_invocations(tmp_path, skip):
     async def noop():
         pass
 
-    await CompassBriefDeliveryMiddleware(gate, lambda: origin).process(context, noop)
+    await CompassBriefDeliveryMiddleware(gate, lambda: origin, InjectionMiddleware()).process(context, noop)
     assert not briefs(context.messages)
     assert not context.request_message_observers
     if skip != "closed":
@@ -396,7 +403,11 @@ async def test_only_a_new_update_rearms_delivery_and_unsent_request_stays_pendin
     gate = new_gate(tmp_path, MaintenanceProbe())
     gate.capture_user_input("1", ROOT_TASK)
     await gate.update_requirements()
-    delivery = CompassBriefDeliveryMiddleware(gate, lambda: SimpleNamespace(kind="turn", session_id=gate.session_id))
+    injection = InjectionMiddleware()
+    injection.begin_retry()
+    delivery = CompassBriefDeliveryMiddleware(
+        gate, lambda: SimpleNamespace(kind="turn", session_id=gate.session_id), injection
+    )
     history = [Message("user", ["continue"])]
 
     async def request(confirm=True):
@@ -412,7 +423,9 @@ async def test_only_a_new_update_rearms_delivery_and_unsent_request_stays_pendin
 
     first = await request(confirm=False)
     assert len(first) == 1 and gate.pending_brief() is not None
+    injection.restore_for_retry()
     assert await request() == first
+    injection.commit_logical_call()
     assert await request() == []
     await gate.inspect(["goal"])
     assert await request() == []  # reading state is not an update
@@ -424,4 +437,58 @@ async def test_only_a_new_update_rearms_delivery_and_unsent_request_stays_pendin
     assert len(second) == 1 and FOLLOWUP in second[0] and second != first
     assert await request() == []
     assert not briefs(history)
+    await gate.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("surface", [SessionSurface.TUI, SessionSurface.CLI])
+async def test_host_restart_retains_exact_brief_once_in_next_request(tmp_path, monkeypatch, surface):
+    host, client, _, _, _ = await host_for(
+        tmp_path, monkeypatch, [update(), MockResponse(text="done")], surface=surface
+    )
+    try:
+        result = await host.run_until_final(ROOT_TASK, timeout=10)
+        original = briefs(client.call_history[-1][0])
+        assert len(original) == 1
+    finally:
+        await host.shutdown()
+    restored, client, _, _, _ = await host_for(
+        tmp_path, monkeypatch, [MockResponse(text="continued")], surface=surface, session_id=result.session_id
+    )
+    try:
+        await restored.run_until_final("Continue checking.", timeout=10)
+        assert briefs(client.call_history[0][0]).count(original[0]) == 1
+        history = restored.engine.current.require_loaded().bindings.backend.history_state
+        assert briefs(history["messages"]).count(original[0]) == 1
+    finally:
+        await restored.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_new_turn_requeues_unsent_snapshot_after_aborted_attempt(tmp_path):
+    gate = new_gate(tmp_path, MaintenanceProbe())
+    gate.capture_user_input("1", ROOT_TASK)
+    await gate.update_requirements()
+    origin = SimpleNamespace(kind="turn", session_id=gate.session_id, invocation_id="first")
+    injection = InjectionMiddleware()
+    delivery = CompassBriefDeliveryMiddleware(gate, lambda: origin, injection)
+
+    async def abort():
+        raise ConnectionError("before request boundary")
+
+    injection.begin_retry()
+    with pytest.raises(ConnectionError):
+        await delivery.process(ChatContext(None, [], {}), abort)
+    injection.end_retry()
+    assert gate.pending_brief()
+    origin.invocation_id = "second"
+    context = ChatContext(None, [], {})
+
+    async def send():
+        for observer in context.request_message_observers:
+            observer(context.messages)
+
+    await delivery.process(context, send)
+    assert len(briefs(context.messages)) == 1
+    assert gate.pending_brief() is None
     await gate.aclose()

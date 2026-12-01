@@ -16,21 +16,39 @@ from compass.ports import ModelReply
 from compass.task_contract.models import GoalState
 from tests.integration.compass.support import ROOT_TASK, MaintenanceProbe
 from tests.integration.compass.test_flat_gate import new_gate
-from tests.integration.compass.test_partial_maintenance import claim, commit, pending, snapshot
+from tests.integration.compass.test_partial_maintenance import (
+    claim,
+    commit,
+    pending,
+    snapshot,
+)
 
 NODE = "node --input-type=module <<'EOF'\nimport assert from 'node:assert/strict';\nassert.equal(1, 2);\nEOF"
 BUILD = "npx tsc --noEmit && npm run build >/tmp/build-final.log 2>&1; status=$?; tail -40 /tmp/build-final.log; echo build_status=$status"
 
 
 @pytest.mark.parametrize(
-    "command", ["npx tsc --noEmit", "npm run build", BUILD, NODE, "node -e 'throw Error()'", "npm run build && " + NODE]
+    "command",
+    [
+        "npx tsc --noEmit",
+        "npm run build",
+        BUILD,
+        NODE,
+        "node -e 'throw Error()'",
+        "npm run build && " + NODE,
+    ],
 )
 def test_check_commands_are_observations_not_original_tests(command):
     assert classify_shell(command) == "reproduce"
 
 
 @pytest.mark.parametrize(
-    "command", ["npx tsc --noEmit >src/result.ts", "npm run build >package.json", "npm run build && rm src/index.ts"]
+    "command",
+    [
+        "npx tsc --noEmit >src/result.ts",
+        "npm run build >package.json",
+        "npm run build && rm src/index.ts",
+    ],
 )
 def test_real_source_writes_still_win(command):
     assert classify_shell(command) == "change"
@@ -71,7 +89,12 @@ async def test_new_check_can_replace_earlier_non_test_observation(command):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "identity,refs", [("C-013", ("E-002", "E-003")), ("C-014", ("E-002", "E-003")), ("C-015", ("E-002",))]
+    "identity,refs",
+    [
+        ("C-013", ("E-002", "E-003")),
+        ("C-014", ("E-002", "E-003")),
+        ("C-015", ("E-002",)),
+    ],
 )
 async def test_three_disjoint_reference_shapes_stay_rejected(identity, refs):
     records = {
@@ -107,7 +130,14 @@ def test_old_e102_classification_is_reviewable_without_rewriting_history():
         excerpt="AssertionError: expected 2, actual 1",
     )
     later = EvidenceRecord(
-        104, "observation", "ok", "node", tool_kind="shell", action_class="reproduce", action_input=NODE, exit_code=0
+        104,
+        "observation",
+        "ok",
+        "node",
+        tool_kind="shell",
+        action_class="reproduce",
+        action_input=NODE,
+        exit_code=0,
     )
     review = failed_check_reviews(ClaimSnapshot(), (failure, later))
     assert [r["evidence_id"] for r in review] == ["E-102"]
@@ -201,7 +231,9 @@ async def seeded_gate(tmp_path, probe):
 
 
 @pytest.mark.asyncio
-async def test_final_review_repairs_without_new_evidence_and_keeps_diagnostics(tmp_path):
+async def test_final_review_repairs_without_new_evidence_and_keeps_diagnostics(
+    tmp_path,
+):
     probe = RepairProbe(correct=True)
     gate = await seeded_gate(tmp_path, probe)
     try:
@@ -218,7 +250,9 @@ async def test_final_review_repairs_without_new_evidence_and_keeps_diagnostics(t
 
 
 @pytest.mark.asyncio
-async def test_noop_recovery_is_bounded_across_restart_and_does_not_hide_rejections(tmp_path):
+async def test_noop_recovery_is_bounded_across_restart_and_does_not_hide_rejections(
+    tmp_path,
+):
     probe = RepairProbe(correct=False)
     gate = await seeded_gate(tmp_path, probe)
     await gate.review_brief()
@@ -250,7 +284,7 @@ async def test_old_delivery_cache_is_reprojected_without_erasing_rejection(tmp_p
             text="Maintenance incomplete: old raw payload",
         )
         result = await gate.prepare_brief_for_request()
-        assert result["claim_projection_version"] == 13
+        assert result["claim_projection_version"] == 14
         assert "Maintenance incomplete" not in result["body"]
         assert "Maintenance incomplete" not in result["text"]
         assert pending(gate.session.claims)

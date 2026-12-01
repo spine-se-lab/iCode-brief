@@ -54,7 +54,10 @@ async def test_restored_old_projection_refreshes_once_without_model_call(tmp_pat
     gate.save()
     state = gate.state()[STATE]
     latest = state["delivery"]["latest"]
-    latest.update(claim_projection_version=9, body="Failure review (13 historical checks):\nOld failure summary")
+    latest.update(
+        claim_projection_version=9,
+        body="Failure review (13 historical checks):\nOld failure summary",
+    )
     latest["text"] = latest["body"]
     sequence = latest["sequence"]
     gate.store.save(state)
@@ -63,7 +66,7 @@ async def test_restored_old_projection_refreshes_once_without_model_call(tmp_pat
     try:
         result = await restored.prepare_brief_for_request()
         assert result["sequence"] == sequence + 1
-        assert result["claim_projection_version"] == 13
+        assert result["claim_projection_version"] == 14
         assert "Failure review" not in result["text"] and "Requirement" in result["text"]
         assert await restored.prepare_brief_for_request() == result
         assert not probe.prompts

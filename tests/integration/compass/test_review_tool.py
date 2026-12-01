@@ -229,7 +229,10 @@ async def test_review_result_and_latest_brief_reach_next_native_request(tmp_path
         result = next(json.loads(text) for text in results(client) if '"review_ready"' in text)
         gate = runtime_for(host).gate
         assert result["advisory_only"] and result["processed_evidence_seq"] == 1
-        assert briefs(client.call_history[-1][0]) == [gate.latest_brief()["text"]]
+        delivered = briefs(client.call_history[-1][0])
+        assert delivered[-1] == gate.latest_brief()["text"]
+        assert len(delivered) == len(set(delivered)) == 2  # initial and revised Brief, each once
+        assert delivered[0] == briefs(client.call_history[1][0])[0]
         assert len(gate.session.evidence.snapshot()) == 1  # Tool review is not repository evidence.
         first = "\n".join(message.text for message in client.call_history[0][0])
         assert "review_compass_brief()" in first and "no separate update call" in first

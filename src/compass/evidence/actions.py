@@ -519,6 +519,12 @@ def opaque_command_reports_test_failure(command: str, output: str) -> bool:
             re.search(r"(?m)^Test Suites:\s*[1-9]\d* failed\b", output)
             and re.search(r"(?m)^Tests:\s*.*\b\d+ total\s*$", output)
         )
+        # Vitest reports in compound edit-and-run commands remain historical
+        # failures even when the shell parser cannot establish execution scope.
+        or (
+            re.search(r"(?m)^\s*Test Files\s+[1-9]\d* failed\b", output)
+            and re.search(r"(?m)^\s*Tests\s+.*\b[1-9]\d* failed\b", output)
+        )
         # A pytest infrastructure abort may end with "2 passed" and no failed
         # summary. Keep the runner report, without claiming any test coverage.
         or (

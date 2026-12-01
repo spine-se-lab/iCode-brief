@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
@@ -12,6 +13,7 @@ from functools import wraps
 from pathlib import Path
 
 from compass.briefing.evidence import render_previously_read
+from compass.briefing.failures import failed_check_reviews
 from compass.briefing.freshness import evidence_status
 from compass.briefing.notifications import BriefNotifications
 from compass.briefing.policy import DeliveryFacts, should_deliver, weak_requirements
@@ -315,6 +317,8 @@ class CompassSession:
                     "items": c.items,
                     "checked_sequence": c.checked_sequence,
                     "resolutions": c.resolutions,
+                    "questions": c.questions,
+                    "question_resolutions": c.question_resolutions,
                 }
                 for c in snapshot.state.requirement_checks
                 if dict(requirement_entries(self.goals.snapshot())).get(c.requirement_id) == c.requirement_text
@@ -356,6 +360,7 @@ class CompassSession:
         # Resolutions are source-quoted by the existing maintenance call. Keep
         # the original open items so later candidate invalidation reopens them.
         resolved = {}
+        answered = {}
         for check in checks:
             current = active.get(check.claim_id)
             if current is None or current.statement != check.claim_statement:
@@ -364,13 +369,63 @@ class CompassSession:
                 if ref in current.evidence_refs:
                     key = check.requirement_id, " ".join(clause.split())
                     resolved[key] = max(resolved.get(key, 0), int(ref[2:]))
-        lines = [
+            for question, ref, _observation, _basis in check.question_resolutions:
+                if ref in current.evidence_refs:
+                    key = check.requirement_id, question
+                    answered[key] = max(answered.get(key, 0), int(ref[2:]))
+        tensions = [
             line + "\nCheck: inspect both original observations and test the same condition; "
             "a recorded tension is not a confirmed current defect."
             for line in tension_lines(
                 active, snapshot.conflict_notes, unresolved_only=True, requirements=tuple(requirements.items())
             )
         ]
+        # A recorded failed test is a historical observation, not a finding that
+        # the current candidate still violates the contract. Keep its original
+        # text and citation; do not retire Claims or relax successor validation.
+        tracker = getattr(self, "evidence", None)
+        failed_ids = (
+            {row["evidence_id"] for row in failed_check_reviews(snapshot, tracker.snapshot())} if tracker else set()
+        )
+        historical_tensions, current_tensions = [], []
+        for line in tensions:
+            failed_refs = sorted(
+                {
+                    ref
+                    for cid in re.findall(r"C-\d{3,}", line.split("\n", 1)[0])
+                    if cid in active
+                    for ref in active[cid].evidence_refs
+                    if ref in failed_ids
+                }
+            )
+            if failed_refs:
+                historical_tensions.append(
+                    "Historical failed observation (current conflict unverified): "
+                    + ", ".join(failed_refs)
+                    + "\n"
+                    + line
+                )
+            else:
+                current_tensions.append(line)
+        specific = []
+        seen_questions = set()
+        for check in reversed(checks):
+            for clause, question in check.questions:
+                key = check.requirement_id, question
+                if key in seen_questions or answered.get(key, 0) > check.checked_sequence:
+                    continue
+                seen_questions.add(key)
+                claim = records.get(check.claim_id)
+                refs = claim.evidence_refs if claim and claim.statement == check.claim_statement else ()
+                specific.append(
+                    f'{check.requirement_id}: Requirement: "{clause}". '
+                    f'Recorded observation ({check.claim_id}): "{check.claim_statement}". '
+                    f"Check (unverified): {question} "
+                    "Use the same public entry point, input/configuration and expected/actual result; "
+                    "a broad passing suite or Claim replacement does not close this question."
+                    + (f" [{', '.join(refs)}]" if refs else "")
+                )
+        lines = []
         groups = {}
         # Concrete differing readings precede absent descriptions; newest within
         # a class. Group by requirement instead of five fragments of one clause.
@@ -384,6 +439,9 @@ class CompassSession:
         seen = set()
         for check, req, quote, relation in pending:
             key = check.requirement_id, " ".join(req.split())
+            # A broad clause resolution must not close a more specific question.
+            if any(q_req == req for q_req, _ in check.questions):
+                continue
             if key in seen or resolved.get(key, 0) > check.checked_sequence:
                 continue
             seen.add(key)
@@ -414,7 +472,7 @@ class CompassSession:
                 f"Claim replacement or another passing suite does not resolve it.{more}"
                 + (f" [{', '.join(dict.fromkeys(refs))}]" if refs else "")
             )
-        return tuple(lines[:5])
+        return tuple((specific + current_tensions + lines + historical_tensions)[:5])
 
     async def exploration_context(self, budget: int = 60_000, per_item: int = 8_000) -> str:
         """Recorded tool output so far, newest first within ``budget`` characters, for grounding a task contract."""

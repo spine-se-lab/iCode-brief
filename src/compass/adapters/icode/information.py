@@ -231,6 +231,13 @@ class CompassLLMResponseCaptureMiddleware(ContextProvider, ChatMiddleware):
         self.delivery = CompassBriefDeliveryMiddleware(information.gate, origin)
 
     async def before_run(self, *, agent, session, context, state) -> None:
+        from chrys.kernel.middleware import split_middleware
+        from chrys.service.agent_middleware.injection import InjectionMiddleware
+
+        injections = [item for item in split_middleware(agent.middleware).chat if isinstance(item, InjectionMiddleware)]
+        if len(injections) != 1:
+            raise RuntimeError("Compass requires exactly one host-owned InjectionMiddleware")
+        self.delivery.injection = injections[0]
         context.extend_middleware("compass-brief-delivery", self.delivery)
         context.extend_middleware(self.source_id, self)
 

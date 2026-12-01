@@ -8,7 +8,12 @@ import pytest
 from compass.adapters.icode.tui.brief_text import brief_text
 from compass.briefing.render import render_active_brief
 from compass.claims.inspection import ClaimInspector
-from compass.claims.models import ClaimRecord, ClaimSnapshot, ClaimState, serialize_claims
+from compass.claims.models import (
+    ClaimRecord,
+    ClaimSnapshot,
+    ClaimState,
+    serialize_claims,
+)
 from compass.evidence.models import EvidenceRecord, serialize_evidence
 from compass.task_contract.models import GoalState
 from tests.integration.compass.support import MaintenanceProbe
@@ -18,14 +23,26 @@ from tests.integration.compass.test_flat_gate import new_gate
 def fixture():
     claims = tuple(
         ClaimRecord(
-            f"C-{i:03}", f"Statement {i} " + "complete text " * 20, "observation", "test", i, evidence_refs=("E-001",)
+            f"C-{i:03}",
+            f"Statement {i} " + "complete text " * 20,
+            "observation",
+            "test",
+            i,
+            evidence_refs=("E-001",),
         )
         for i in range(1, 61)
     )
     claims = (replace(claims[0], superseded_by="C-002"), *claims[1:])
     snapshot = ClaimSnapshot(ClaimState(active_ids=tuple(c.id for c in claims[1:41])), claims)
     evidence = (
-        EvidenceRecord(1, "test", "error", "shell", target="pytest", excerpt="Original output\nexpected 7, got 0"),
+        EvidenceRecord(
+            1,
+            "test",
+            "error",
+            "shell",
+            target="pytest",
+            excerpt="Original output\nexpected 7, got 0",
+        ),
     )
     goal = GoalState("Goal", ())
     inspector = ClaimInspector(
@@ -74,7 +91,8 @@ def test_brief_advertises_all_claims_before_any_shown_claims_within_budget(budge
     assert "60 total" in body
     if "- C-" in body:
         assert body.index('inspect_compass_brief(["claims"])') < body.index("- C-")
-        assert "C-ID for full Claim details" in body and "E-ID for evidence details" in body
+        assert 'inspect_compass_brief(["C-001"]) for a full Claim' in body
+        assert 'inspect_compass_brief(["E-001"]) for evidence details' in body
         assert "E-001" in body
     assert brief_text(body).plain.count("Key:") == (body.count("Key:") or 1)
 

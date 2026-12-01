@@ -8,6 +8,7 @@ import pytest
 
 from chrys.foundation.models.session_surface import SessionSurface
 from chrys.kernel.middleware import ChatContext
+from chrys.service.agent_middleware.injection import InjectionMiddleware
 from chrys.service.llm.mock import MockResponse
 from compass.adapters.icode.config import load_brief_budget
 from compass.adapters.icode.delivery import CompassBriefDeliveryMiddleware
@@ -111,7 +112,9 @@ async def test_restored_budget_reprojects_before_request_without_model_call(tmp_
     restored = new_gate(tmp_path, probe)
     restored.brief_budget_chars = 15000
     try:
-        middleware = CompassBriefDeliveryMiddleware(restored, lambda: SimpleNamespace(kind="turn", session_id="test"))
+        middleware = CompassBriefDeliveryMiddleware(
+            restored, lambda: SimpleNamespace(kind="turn", session_id="test"), InjectionMiddleware()
+        )
         context = ChatContext(None, [], {})
 
         async def send():

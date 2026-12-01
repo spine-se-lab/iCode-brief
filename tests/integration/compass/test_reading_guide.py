@@ -7,7 +7,11 @@ import pytest
 
 from compass.adapters.icode.tui.brief_text import brief_text
 from compass.briefing.budget import delivery_body
-from compass.briefing.render import BRIEF_READING_GUIDE, open_loop_reminder, render_active_brief_with_actions
+from compass.briefing.render import (
+    BRIEF_READING_GUIDE,
+    open_loop_reminder,
+    render_active_brief_with_actions,
+)
 from compass.task_contract.extraction import requirement_entries
 from tests.integration.compass.test_compact_open_loops import case
 
@@ -15,12 +19,18 @@ from tests.integration.compass.test_compact_open_loops import case
 @pytest.mark.parametrize("budget", [None, 15000, 5000, 3000])
 def test_guide_precedes_report_and_explains_bindings_and_inspection(budget):
     snapshot, goal = case()
-    goal = replace(goal, conclusions=(replace(goal.conclusions[0], reference_derived=True), *goal.conclusions[1:]))
+    goal = replace(
+        goal,
+        conclusions=(
+            replace(goal.conclusions[0], reference_derived=True),
+            *goal.conclusions[1:],
+        ),
+    )
     body, _ = render_active_brief_with_actions(snapshot, goal, (), brief_budget_chars=budget)
     assert body.startswith(BRIEF_READING_GUIDE)
     assert body.count("How to read this Brief:") == 1
     assert "C = recorded finding" in body
-    assert "links and evidence labels do not certify completion" in body
+    assert "these markers do not certify completion" in body
     assert 'inspect_compass_brief(["claims"])' in body
     assert body.index("How to read") < body.index("Goal:")
     assert body.endswith(open_loop_reminder(snapshot, requirement_entries(goal)))
@@ -44,7 +54,8 @@ def test_pending_maintenance_diagnostics_do_not_displace_guide():
     snapshot = replace(
         snapshot,
         state=replace(
-            snapshot.state, maintenance_rejections=({"operation": "augment", "payload": {}, "reason": "unknown Claim"},)
+            snapshot.state,
+            maintenance_rejections=({"operation": "augment", "payload": {}, "reason": "unknown Claim"},),
         ),
     )
     body, _ = render_active_brief_with_actions(snapshot, goal, (), brief_budget_chars=15000)

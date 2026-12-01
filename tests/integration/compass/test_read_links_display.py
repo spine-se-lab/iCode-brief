@@ -9,7 +9,10 @@ from compass.adapters.icode.tui.brief_text import brief_text
 from compass.adapters.icode.tui.presentation import brief_entries
 from compass.adapters.icode.tui.status import CompassStatusDialog
 from compass.briefing.evidence import render_previously_read
-from compass.briefing.render import _render_minimal_brief, render_active_brief_with_actions
+from compass.briefing.render import (
+    _render_minimal_brief,
+    render_active_brief_with_actions,
+)
 from compass.claims.models import RequirementCoverage
 from compass.evidence.models import EvidenceRecord
 from compass.task_contract.extraction import requirement_entries
@@ -48,7 +51,11 @@ def test_no_read_inventory_in_brief_but_internal_read_record_is_available(budget
     state, claims, evidence = fixture()
     before = evidence
     body, actions = render_active_brief_with_actions(
-        claims, state.goal_state, evidence, brief_budget_chars=budget, max_already_read=100
+        claims,
+        state.goal_state,
+        evidence,
+        brief_budget_chars=budget,
+        max_already_read=100,
     )
     assert "Already read:" not in body and "read_inventory_only.py" not in body
     assert all(not action.startswith("already_read_") for action in actions)
@@ -72,11 +79,14 @@ def test_requirement_and_constraint_refs_follow_content_in_full_and_compact_view
         include_contract_content=True,
     )
     for body in (full, compact):
-        for identity, content in (("R1", "First page starts at item 1"), ("K1", "Do not mutate input")):
+        for identity, content in (
+            ("R1", "First page starts at item 1"),
+            ("K1", "Do not mutate input"),
+        ):
             row = next(
-                line for line in body.splitlines() if identity in line and content in line and "[C-001, C-002]" in line
+                line for line in body.splitlines() if identity in line and content in line and "(C-001, C-002)" in line
             )
-            assert row.endswith("[C-001, C-002]")
+            assert row.endswith("(C-001, C-002)")
             assert row.index(content) < row.index("C-001")
 
 

@@ -31,16 +31,12 @@ _GROUNDING_ORDER: Final[dict[ClaimGrounding, int]] = {
     "self_check": 4,
     "issue": 5,
 }
-_COVERAGE_LABEL: Final[dict[str, str]] = {
-    "stated": "claimed",
-    "self_check": "self-check",
-    "repo": "code-read",
-    "new_test": "session-test",
-    "repo_test": "repo-tested",
-}
 # Shared by the Brief and Compass UI; explain provenance, never completion.
 _SOURCE_MEANINGS = {
-    "agent-only": "no recognized repository/test backing for this assertion",
+    "agent-only": (
+        "agent-originated statements or work without stronger grounding recorded; "
+        "this can include tool results and self-checks"
+    ),
     "code-read": "repository content was read, not behavior-tested",
     "issue": "task or issue document",
     "self-check": "execution check recorded, not necessarily passed",
@@ -54,23 +50,16 @@ _SOURCE_MEANINGS = {
 
 def claim_legend(labels) -> str:
     labels = tuple(dict.fromkeys(labels))
-    meanings = "; ".join(f"{label} = {_SOURCE_MEANINGS[label]}" for label in labels if label in _SOURCE_MEANINGS)
-    return "Key: grounding = evidence source." + ("\n  " + meanings if meanings else "")
+    meanings = "\n".join(f"  - {label} = {_SOURCE_MEANINGS[label]}" for label in labels if label in _SOURCE_MEANINGS)
+    return "Key: grounding describes a Claim's recorded basis, not certainty." + (
+        " Options shown here:\n" + meanings if meanings else ""
+    )
 
 
 BRIEF_READING_GUIDE = (
     "How to read this Brief:\n"
     "Goal = objective; R = requirement; K = constraint; C = recorded finding; E = evidence. "
-    "Trailing [C-IDs] link requirements to related findings; E-IDs link findings to evidence. "
-    "R/K source labels describe the strongest linked current evidence, not coverage of every clause. "
-    "These links and evidence labels do not certify completion.\n"
-    "Key: grounding = evidence source. code-read = repository content read; "
-    "session-test = test added this session; repo-test/repo-tested = repository-original test; "
-    "self-check = execution check (not necessarily passed); agent-only/claimed = agent statement; "
-    "issue = task document; stated = decision or assertion.\n"
-    "No linked claims = no related findings recorded; support unconfirmed = related findings exist, "
-    "but usable current support has not been established.\n"
-    "Use inspect_compass_brief with an R/K/C/E ID for full details."
+    "Section legends explain the symbols and links used below."
 )
 
 
@@ -78,25 +67,20 @@ def _claims_intro(snapshot: ClaimSnapshot, shown: int, labels=(), *, compact=Fal
     active = sum(item.id in snapshot.state.active_ids for item in snapshot.claims)
     heading = f"Claims ({len(snapshot.claims)} total, {active} active, {shown} shown):\n"
     return (
-        heading + 'All Claims (including history): inspect_compass_brief(["claims"]); '
-        "use a C-ID for full Claim details or E-ID for evidence details."
+        heading + 'Use inspect_compass_brief(["claims"]) for all recorded Claims, including inactive history.\n'
+        "Claims index recorded observations and assessments.\n"
+        + claim_legend(labels)
+        + '\nParenthesized E-IDs link evidence. Use inspect_compass_brief(["C-001"]) for a full Claim '
+        'or inspect_compass_brief(["E-001"]) for evidence details.'
     )
 
 
 def requirement_legend(levels=(), *, compact=False) -> str:
-    key = (
-        "Key: ! = no evidence, agent statement or one-off check; ? = code read, session-added test or recheck needed; "
-        "+ (or blank) = current repository-original test backing. These markers do not certify completion."
-    )
-    if compact:
-        return key
-    meanings = "; ".join(
-        f"{label} = {_SOURCE_MEANINGS[label]}" for label in dict.fromkeys(levels) if label in _SOURCE_MEANINGS
-    )
     return (
-        key
-        + ("\n  " + meanings if meanings else "")
-        + ("\n  R = requirement; K = constraint; C = Claim; E = Evidence. Labels describe evidence, not satisfaction.")
+        "Legend (also used below): ! = no strong evidence recorded; ? = limited support. "
+        "Parenthesized C-IDs link related claims, not necessarily proof of completion. "
+        'Use inspect_compass_brief(["R1"]) to inspect a requirement and its linked claims.\n'
+        "Unmarked = current repository-original test backing; these markers do not certify completion."
     )
 
 
@@ -300,7 +284,12 @@ def _render_canonical_brief(
         for identity, _ in requirement_entries(goal)
         for ref in snapshot.state.requirement_coverage.get(identity, RequirementCoverage()).claim_ids
     }
-    shown.sort(key=lambda item: (item.id not in related, *_claim_sort_key(item, failed_refs, failed_claim_ids)))
+    shown.sort(
+        key=lambda item: (
+            item.id not in related,
+            *_claim_sort_key(item, failed_refs, failed_claim_ids),
+        )
+    )
     actions: list[str] = []
     all_tensions = tension_lines(active, snapshot.conflict_notes, requirements=requirement_entries(goal))
     tension_count = len(all_tensions)
@@ -349,7 +338,10 @@ def _render_canonical_brief(
         priority_labels: list[str] = []
         priority_budget = budget // 2 if budget >= 700 else 0
         for item in priority_claims:
-            candidate = [*priority_lines, _claim_line(item, statement_chars=claim_excerpt_chars)]
+            candidate = [
+                *priority_lines,
+                _claim_line(item, statement_chars=claim_excerpt_chars),
+            ]
             labels = [*priority_labels, claim_source_label(item)]
             if (
                 len("\n".join(candidate)) + len(_claims_intro(snapshot, len(candidate), labels, compact=True)) + 4
@@ -448,9 +440,17 @@ def _render_brief(
         title="Constraints:",
         items=constraints,
         content_chars=requirement_chars,
+        show_legend=not behavior_requirements,
     )
     lines.extend(
-        ("", _claims_intro(snapshot, len(visible_claims), (claim_source_label(item) for item in visible_claims)))
+        (
+            "",
+            _claims_intro(
+                snapshot,
+                len(visible_claims),
+                (claim_source_label(item) for item in visible_claims),
+            ),
+        )
     )
     if visible_claims:
         lines.extend(_claim_line(item, statement_chars=claim_chars) for item in visible_claims)
@@ -495,10 +495,10 @@ def evidence_freshness(snapshot: ClaimSnapshot, evidence: tuple[EvidenceRecord, 
     return f"Evidence recorded: {recorded}; Steps since last reminder: {since}."
 
 
-def _coverage_label(coverage: RequirementCoverage) -> str:
-    if coverage.level == "none":
-        return "support unconfirmed" if coverage.claim_ids else "no linked claims"
-    return _COVERAGE_LABEL.get(coverage.level, coverage.level)
+def _coverage_marker(coverage: RequirementCoverage) -> str:
+    if coverage.level == "repo_test":
+        return ""
+    return "? " if coverage.level in {"repo", "new_test"} else "! "
 
 
 def _append_requirement_section(
@@ -508,15 +508,19 @@ def _append_requirement_section(
     title: str,
     items: tuple[tuple[str, str], ...],
     content_chars: int | None,
+    show_legend: bool = True,
 ) -> None:
     if not items:
         return
     lines.extend(("", title))
+    if show_legend:
+        lines.append(requirement_legend())
     for requirement_id, content in items:
         coverage = snapshot.state.requirement_coverage.get(requirement_id, RequirementCoverage())
-        level = _coverage_label(coverage)
-        identifiers = f" [{', '.join(coverage.claim_ids)}]" if coverage.claim_ids else ""
-        lines.append(f"  {requirement_id} {level}: {_requirement_digest(content, content_chars)}{identifiers}")
+        identifiers = f" ({', '.join(coverage.claim_ids)})" if coverage.claim_ids else ""
+        lines.append(
+            f"  {_coverage_marker(coverage)}{requirement_id}: {_requirement_digest(content, content_chars)}{identifiers}"
+        )
 
 
 def open_loop_reminder(snapshot, requirements, *, current_step=None) -> str:
@@ -533,7 +537,10 @@ def open_loop_reminder(snapshot, requirements, *, current_step=None) -> str:
             for ref in coverage.claim_ids
             if ref in active and active[ref].kind != "activity" and not active[ref].superseded_by
         ]
-        related.sort(key=lambda item: (item.created_step, parse_claim_id(item.id) or 0), reverse=True)
+        related.sort(
+            key=lambda item: (item.created_step, parse_claim_id(item.id) or 0),
+            reverse=True,
+        )
         if related and related[0].id not in refs:
             refs.append(related[0].id)
         if len(refs) >= 5:
@@ -585,7 +592,9 @@ def _priority_claim(item: ClaimRecord) -> bool:
 
 
 def _claim_sort_key(
-    item: ClaimRecord, failed_refs: set[str], failed_claim_ids: frozenset[str] = frozenset()
+    item: ClaimRecord,
+    failed_refs: set[str],
+    failed_claim_ids: frozenset[str] = frozenset(),
 ) -> tuple[int, ...]:
     # Only failed checks raise visibility, not every failed shell operation.
     latest_ref = max(item.evidence_refs, key=lambda ref: parse_evidence_id(ref) or 0, default="")
@@ -835,7 +844,14 @@ def _minimal_brief(
     )
     if len(result) <= budget:
         return result
-    return _traceable_contract_index(snapshot, goal, requirements=requirements, step=step, active=active, budget=budget)
+    return _traceable_contract_index(
+        snapshot,
+        goal,
+        requirements=requirements,
+        step=step,
+        active=active,
+        budget=budget,
+    )
 
 
 def _render_minimal_brief(
@@ -868,7 +884,7 @@ def _render_minimal_brief(
         rows = []
         for requirement_id, content in items:
             coverage = snapshot.state.requirement_coverage.get(requirement_id, RequirementCoverage())
-            row = f"{requirement_id}/{_coverage_label(coverage)}"
+            row = f"{_coverage_marker(coverage)}{requirement_id}:"
             # Behavioral requirement wording often carries exact output keys
             # that must remain visible.  On the ID-only fallback, retain that
             # bounded R prose while K rows remain traceable by their complete
@@ -876,9 +892,12 @@ def _render_minimal_brief(
             if include_contract_content or prefix == "R":
                 row = f"{row} {_requirement_digest(content, requirement_chars)}"
             if coverage.claim_ids:
-                row += f" [{', '.join(coverage.claim_ids)}]"
+                row += f" ({', '.join(coverage.claim_ids)})"
             rows.append(row)
-        lines.extend((f"{title}:", *rows))
+        lines.append(f"{title}:")
+        if prefix == "R" or not any(identity.startswith("R") for identity, _ in requirements):
+            lines.append(requirement_legend(compact=True))
+        lines.extend(rows)
     footer = (
         f"Evidence step: {step}; Steps since last reminder: {max(0, step - snapshot.state.last_brief_step)}. "
         "inspect_compass_brief([...]) returns every full item."
@@ -916,7 +935,12 @@ def _traceable_contract_index(
             f"[maintenance degraded: last maintained through step {snapshot.state.processed_step}; "
             "later evidence is pending. Earlier claims are not current guarantees; unverified decisions remain assumptions.]"
         )
-    lines.extend(("[Goal & Claims — compact index]", f"Goal: {_requirement_digest(goal.description, 48)}"))
+    lines.extend(
+        (
+            "[Goal & Claims — compact index]",
+            f"Goal: {_requirement_digest(goal.description, 48)}",
+        )
+    )
     lines.extend(_contract_warning(goal))
     lines.extend(_symptom_context(goal, compact=True))
     for prefix, title in (("R", "Requirements"), ("K", "Constraints")):

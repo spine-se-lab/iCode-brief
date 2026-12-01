@@ -43,7 +43,8 @@ def brief_text(body: str, *, heading_style="bold") -> Text:
             continue
         label, separator, content = clean.partition(":")
         section = next(
-            (name for name in _SECTIONS if label == name or label.startswith((name + " (", name + " —"))), None
+            (name for name in _SECTIONS if label == name or label.startswith((name + " (", name + " —"))),
+            None,
         )
         if separator and section == "Verification focus":
             skip_focus_section = True
@@ -65,6 +66,8 @@ def brief_text(body: str, *, heading_style="bold") -> Text:
             result.append(label + ":", style=heading_style).append("\n")
             if (
                 "How to read this Brief:" not in body
+                and "Legend (also used below):" not in body
+                and "Claims index recorded observations and assessments." not in body
                 and section in {"Requirements", "Constraints", "Claims"}
                 and not (index + 1 < len(lines) and lines[index + 1].strip().startswith("Key:"))
             ):
@@ -92,9 +95,10 @@ def brief_text(body: str, *, heading_style="bold") -> Text:
 
 
 def _append_row(result: Text, row: str, heading_style) -> None:
-    if row.startswith("Key:"):
-        result.append("  Key:", style=heading_style).append(row[4:] + "\n")
-        return
+    for label in ("Key:", "Legend (also used below):"):
+        if row.startswith(label):
+            result.append("  " + label, style=heading_style).append(row[len(label) :] + "\n")
+            return
     match = _ID.match(row)
     if match and result.plain and not result.plain.endswith("\n\n"):
         result.append("\n")

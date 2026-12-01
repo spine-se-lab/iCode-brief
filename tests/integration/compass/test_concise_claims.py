@@ -14,11 +14,11 @@ def test_explanations_are_not_repeated_and_claim_evidence_stays_available(budget
     assert "until a test exercises it" not in body
     assert "Re-check each before finishing" not in body
     assert body.count('inspect_compass_brief(["claims"])') == 1
-    assert body.count("grounding = evidence source") == 1
+    assert body.count("grounding describes a Claim's recorded basis") == 1
     assert "Claims are recorded assertions, not guarantees" not in body
-    assert "C-ID for full Claim details" in body
-    assert "E-ID for evidence details" in body
-    assert body.index("grounding = evidence source") < body.index("- C-")
+    assert 'inspect_compass_brief(["C-001"])' in body
+    assert 'inspect_compass_brief(["E-001"])' in body
+    assert body.index("grounding describes a Claim's recorded basis") < body.index("- C-")
     assert len(snapshot.claims) == 6
     if budget:
         assert len(body) <= budget

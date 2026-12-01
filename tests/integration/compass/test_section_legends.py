@@ -18,7 +18,11 @@ def fixture():
     )
     snapshot = ClaimSnapshot(ClaimState(active_ids=tuple(c.id for c in records)), records)
     goal = GoalState(
-        "Goal", (GoalConclusion("Do the task", tag="criteria"), GoalConclusion("Preserve inputs", tag="constraint"))
+        "Goal",
+        (
+            GoalConclusion("Do the task", tag="criteria"),
+            GoalConclusion("Preserve inputs", tag="constraint"),
+        ),
     )
     return snapshot, goal
 
@@ -27,16 +31,18 @@ def test_full_brief_explains_each_section_before_its_rows_once():
     snapshot, goal = fixture()
     body = render_active_brief(snapshot, goal, ())
     assert body.count("Key:") == 1
-    assert body.index("Key:") < body.index("Requirements:") < body.index("  R1 no linked claims:")
-    assert "  K1 no linked claims:" in body
-    assert "! R1" not in body and "? R1" not in body
+    assert body.index("Requirements:") < body.index("Legend (also used below):") < body.index("  ! R1:")
+    assert body.count("Legend (also used below):") == 1
+    assert "  ! K1:" in body
+    assert body.index("Claims (") < body.index("Key:") < body.index("- C-")
+    assert "claimed:" not in body and "no-evidence:" not in body and "code-read:" not in body
     assert "[Goal & Claims" not in body
     formatted = brief_text(body)
     assert formatted.plain.count("Key:") == 1
     assert any(formatted.plain[span.start : span.end].strip() == "Key:" for span in formatted.spans)
 
 
-def test_compact_sections_use_labels_without_symbols_or_repeated_keys():
+def test_compact_sections_share_one_local_symbol_legend():
     snapshot, goal = fixture()
     body = _render_minimal_brief(
         snapshot,
@@ -48,9 +54,10 @@ def test_compact_sections_use_labels_without_symbols_or_repeated_keys():
         budget=5000,
         include_contract_content=True,
     )
-    assert "R1/no linked claims" in body and "K1/no linked claims" in body
-    assert "R1!" not in body and "K1?" not in body
-    assert "Key:" not in body  # The enclosing renderer owns the single global guide.
+    assert "! R1:" in body and "! K1:" in body
+    assert body.count("Legend (also used below):") == 1
+    assert body.index("Requirements:") < body.index("Legend (also used below):") < body.index("! R1:")
+    assert brief_text(body).plain.count("Legend (also used below):") == 1
 
 
 @pytest.mark.parametrize("budget", [1, 150, 500, 900, 1500, 5000, 15000])
@@ -59,9 +66,25 @@ def test_section_keys_do_not_bypass_brief_budget(budget):
     body = render_active_brief(snapshot, goal, (), brief_budget_chars=budget)
     assert len(body) <= budget
     if "grounding=" in body and budget >= 3000:
-        assert body.index("grounding = evidence source") < body.index("grounding=")
-    if "R1!" in body:
-        assert body.index("Key:") < body.index("R1!")
+        assert body.index("grounding describes") < body.index("grounding=")
+    if "! R1:" in body:
+        assert body.index("Legend (also used below):") < body.index("! R1:")
+
+
+def test_constraint_only_brief_has_legend_and_claims_explain_only_displayed_sources():
+    snapshot, _ = fixture()
+    from dataclasses import replace
+
+    snapshot = replace(snapshot, claims=snapshot.claims[:2])
+    goal = GoalState("Goal", (GoalConclusion("Preserve inputs", tag="constraint"),))
+    body = render_active_brief(snapshot, goal, ())
+    assert body.index("Constraints:") < body.index("Legend (also used below):") < body.index("! K1:")
+    claims = body[body.index("Claims (") :]
+    assert "agent-only =" in claims and "code-read =" in claims
+    assert "repo-test =" not in claims and "session-test =" not in claims
+    assert "Claims index recorded observations and assessments." in claims
+    assert "Parenthesized E-IDs link evidence." in claims
+    assert "grounding" not in body[: body.index("Claims (")]
 
 
 @pytest.mark.asyncio

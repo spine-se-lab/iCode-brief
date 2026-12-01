@@ -111,6 +111,7 @@ async def host_for(
     extra_clients=(),
     stored=False,
     surface=SessionSurface.TUI,
+    session_id=None,
 ):
     reads, writes = [], []
 
@@ -146,6 +147,7 @@ async def host_for(
     profile.extensions.append("compass")
     host = ChrysSessionHost(
         profile_name=profile.name,
+        session_id=session_id,
         settings=settings,
         agent_registry=_make_agent_registry(profile),
         model_registry=models,
