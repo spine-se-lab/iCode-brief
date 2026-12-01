@@ -41,4 +41,4 @@ async def prepare(
         declaration=replace(context.declaration, func=compass.context_callback(context.declaration.func, origin)),
     )
     compass.bind()
-    return CompassLLMResponseCaptureMiddleware(compass.information, origin)
+    return CompassLLMResponseCaptureMiddleware(compass.information, origin, delivery=compass.delivery)

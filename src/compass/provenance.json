@@ -400,17 +400,17 @@
   "native_files_sha256": {
     "briefing/failures.py": "11a72e701b1b4ecdd4c783ba9672a608682db0119035e59aabcc7c7cb49911e5",
     "gate/controller.py": "7907c43498a8c5c858ac72499fe29b0163d11847921c4912bb17eaac58db2caf",
-    "adapters/icode/tools.py": "7bfa5b8fb2963f869bfb5711ece21c994a3af05e1c206168b015e9c44bfb0385",
-    "adapters/icode/information.py": "c13d08fc73d2114c4aecc7daf1e1679a13ddef04edd8c99c6d19f84031e2e3c3",
+    "adapters/icode/tools.py": "fa38ae91987509a46525752aa7821de854e9cfba80f546d926e833dd58b674ec",
+    "adapters/icode/information.py": "33093402a1a59ec50279ed9252836f09ecdf74ee2469869b2523562d6d1585aa",
     "adapters/icode/middleware.py": "565c7f31a818aaacf0ead3cd27059c8c1c050b2840dc21242245620358b731cd",
     "cli.py": "8b269057588442b9b37fd6af203edc6f0d8dc7d8f395c675f2bc2fa66199cf23",
-    "adapters/icode/delivery.py": "2c39b600904e16cb5a9be88612e57cf493c6f78fc6c498c0ab28b621fbd19491",
-    "adapters/icode/host.py": "76285d263a0d9504829ede96fff25bad9053ba0c314b50dc0e746d6b455528ab",
-    "adapters/icode/tool_session.py": "aff17d635719e11ed9abc09172a4fc3d4e98a83be6a0d9b9e755f43f0defde61",
+    "adapters/icode/delivery.py": "16855d43b9fcb9c0301460fc18da4b5b4171c50033778b7e9f7fbd8df7aad123",
+    "adapters/icode/host.py": "7c2b703f825a27a62627fa4adb7047f8245238c8d087c8d88999a7de8da316ed",
+    "adapters/icode/tool_session.py": "d3b97b4482b203c2563dbb2f8f76cab9e2e3f79ab37448ae1688d5950957e1fa",
     "model_calls/diagnostics.py": "f6f2957569e8c8e6271b3c1fc024326b74190d7a3fe66ed791d6bf664d368e41",
     "adapters/icode/diagnostics.py": "efb0f066c4f2c097fad786ce617cdd301250671f4d4463e8e4c9d75bce3e96be",
     "adapters/icode/interactive_model.py": "36027f8cd6b017461fbf0cc0ff23426226bf6e6d4abe6e690697197145b217be",
-    "adapters/icode/config.py": "2a51b9e563d4bce296102a6922169fb423bdce59520823b46a3558fb79b4b553",
+    "adapters/icode/config.py": "e106e5814eb31b7a5ebeb2ed2d9bccc52ebe7e5861d9b76483eeb4d38c16bd0e",
     "briefing/budget.py": "0df679b09352bae9a56c1c24884e7d9d42aaf60b0b2670749e8a906d55df9cf5",
     "adapters/icode/tui/command.py": "841a9c23f766d1f7f3ab7b3dcb67cc7e3f5e7d69b61ed564277073d6cfaa9a34",
     "adapters/icode/text_commands.py": "615b859e4e7dae5256892e891ae3f1a4f3597d7d4872044b9fd260befece4f86",
@@ -521,6 +521,7 @@
     "0039_specific_review_questions": "Reuse the existing requirement comparison model call to persist bounded concrete verification questions with exact contract quotes. Resolve a question only via its exact identity and newer linked successful source-quoted evidence; generic clause resolutions cannot close it. Prioritize specific questions over generic gaps; label failed-test tensions as historical observations without retiring claims or deleting failures. Capture explicitly untested task-grounded reasoning conditions. No iCode changes; semantic sufficiency still depends on maintenance model judgments. Reuse historical failure classification for legacy kind=error and retain paired Vitest failed-report summaries in opaque compound commands; never grant success/coverage from this fallback.",
     "0040_augmented_requirement_review": "Compare new Claims and active existing Claims whose committed evidence references increased. Preserve prior current-contract comparison bindings when selecting pairs, including pre-edit Claims with subsequent evidence. Keep limits, quotation validation, histories and delivery unchanged; repeated refs/digest-only/rejected augments do not schedule comparisons. This restores previously skipped comparison calls, so calls can increase in affected windows.",
     "0041_durable_injection_delivery": "Use the existing host-owned InjectionMiddleware discovered through Agent.middleware. Queue each new Brief once; reuse host loop retention, durable history and retry checkpoints. Acknowledge only actual request payloads. No changes to iCode code; standard injection UI visibility applies.",
-    "0042_question_timing_and_delivery_status": "Persist a host-owned first-seen sequence for each review question, preserve it across merges and restores, and require later evidence to close it. Legacy missing timestamps conservatively use the saved evidence cursor. Tool delivery status follows the actual outbox independently of partial maintenance errors. No iCode code changes."
+    "0042_question_timing_and_delivery_status": "Persist a host-owned first-seen sequence for each review question, preserve it across merges and restores, and require later evidence to close it. Legacy missing timestamps conservatively use the saved evidence cursor. Tool delivery status follows the actual outbox independently of partial maintenance errors. No iCode code changes.",
+    "0043_switchable_brief_delivery": "Session-start delivery_mode injection(default) or tool. One Compass transport module owns outbox consumption, deduplication and actual request acknowledgement. Tool mode appends after evidence capture and maintenance, requires no injection dependency, retains pending data if no suitable tool or truncated result. No host changes."
   }
 }

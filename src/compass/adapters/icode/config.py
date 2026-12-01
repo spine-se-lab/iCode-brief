@@ -12,9 +12,10 @@ def load_brief_budget(config_directory: Path | None = None) -> int | None:
     return load_brief_options(config_directory)["brief_budget_chars"]
 
 
-def load_brief_options(config_directory: Path | None = None) -> dict[str, int | None]:
+def load_brief_options(config_directory: Path | None = None) -> dict[str, int | str | None]:
     defaults = {
         "brief_budget_chars": DEFAULT_BRIEF_BUDGET_CHARS,
+        "delivery_mode": "injection",
         "requirement_excerpt_chars": 80,
         "claim_excerpt_chars": 160,
     }
@@ -33,4 +34,6 @@ def load_brief_options(config_directory: Path | None = None) -> dict[str, int | 
     for key in ("requirement_excerpt_chars", "claim_excerpt_chars"):
         if key in raw and (type(raw[key]) is not int or raw[key] < 16):
             raise ValueError(f"{path}: {key} must be an integer >= 16")
+    if raw.get("delivery_mode", "injection") not in ("injection", "tool"):
+        raise ValueError(f"{path}: delivery_mode must be injection or tool")
     return defaults | raw

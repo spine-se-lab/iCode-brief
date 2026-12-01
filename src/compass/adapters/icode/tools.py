@@ -179,6 +179,17 @@ def make_tool_extension() -> Extension:
                 "Evidence remains pending; call update_compass_brief() to retry.]"
             )
 
+    @tools.after_tool
+    async def deliver_after_execution(call: ToolCall, result: ToolResult) -> str | None:
+        if is_non_main_invocation() or result.rejected:
+            return None
+        try:
+            return await tool_session(call.context).delivery.tool_result(result.text)
+        except Exception as exc:
+            # A failed delivery never hides the original result or acknowledges the Brief.
+            logger.warning("Compass tool delivery failed (%s); Brief remains pending", type(exc).__name__)
+            return None
+
     return tools
 
 

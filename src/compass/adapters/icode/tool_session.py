@@ -17,6 +17,7 @@ from compass.gate.controller import CompassGate, GateError
 from compass.provenance import dump
 
 from .config import load_brief_options
+from .delivery import CompassBriefDeliveryMiddleware
 from .diagnostics import MaintenanceDiagnostics
 from .information import InformationInput
 from .interactive_model import SelectedModel
@@ -69,6 +70,8 @@ class ToolCompass:
         self.diagnostics = MaintenanceDiagnostics(directory, self._diagnostic_state, secrets)
         self.model = SelectedModel(profile, report_usage, self.diagnostics)
         self.artifacts = Artifacts()
+        options = load_brief_options()
+        delivery_mode = options.pop("delivery_mode")
         self.gate = CompassGate(
             model=self.model,
             artifacts=self.artifacts,
@@ -77,8 +80,9 @@ class ToolCompass:
             session_id=self.session_id,
             phase="icode",
             events=self.diagnostics,
-            **load_brief_options(),
+            **options,
         )
+        self.delivery = CompassBriefDeliveryMiddleware(self.gate, current_invocation_origin.get, mode=delivery_mode)
         self.information = InformationInput(self.gate, self.artifacts, self.model.profile)
         self.closed = False
         self._previous: ToolCompass | None = None

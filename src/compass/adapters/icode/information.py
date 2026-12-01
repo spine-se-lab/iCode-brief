@@ -222,22 +222,17 @@ class InformationInput:
 class CompassLLMResponseCaptureMiddleware(ContextProvider, ChatMiddleware):
     """Capture replies and readable reasoning without changing the main response."""
 
-    def __init__(self, information: InformationInput, origin: Callable[[], InvocationOrigin]) -> None:
+    def __init__(self, information: InformationInput, origin: Callable[[], InvocationOrigin], *, delivery=None) -> None:
         ContextProvider.__init__(self, "compass-llm-response-capture")
         self.information = information
         self.origin = origin
         from .delivery import CompassBriefDeliveryMiddleware
 
-        self.delivery = CompassBriefDeliveryMiddleware(information.gate, origin)
+        self.delivery = delivery or CompassBriefDeliveryMiddleware(information.gate, origin)
+        self.delivery.origin = origin
 
     async def before_run(self, *, agent, session, context, state) -> None:
-        from chrys.kernel.middleware import split_middleware
-        from chrys.service.agent_middleware.injection import InjectionMiddleware
-
-        injections = [item for item in split_middleware(agent.middleware).chat if isinstance(item, InjectionMiddleware)]
-        if len(injections) != 1:
-            raise RuntimeError("Compass requires exactly one host-owned InjectionMiddleware")
-        self.delivery.injection = injections[0]
+        self.delivery.bind(agent)
         context.extend_middleware("compass-brief-delivery", self.delivery)
         context.extend_middleware(self.source_id, self)
 

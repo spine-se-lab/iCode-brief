@@ -72,12 +72,14 @@ def excerpts(body):
 
 def test_item_config_defaults_and_partial_override(tmp_path):
     assert load_brief_options(tmp_path) == {
+        "delivery_mode": "injection",
         "brief_budget_chars": 15000,
         "requirement_excerpt_chars": 80,
         "claim_excerpt_chars": 160,
     }
     (tmp_path / "compass.json").write_text('{"requirement_excerpt_chars": 200}')
     assert load_brief_options(tmp_path) == {
+        "delivery_mode": "injection",
         "brief_budget_chars": 15000,
         "requirement_excerpt_chars": 200,
         "claim_excerpt_chars": 160,
