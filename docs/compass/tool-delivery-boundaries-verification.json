@@ -1,0 +1,46 @@
+{
+  "date": "2026-12-02",
+  "increment": "0045",
+  "python": "3.14.0",
+  "native_tests": {
+    "passed": 800,
+    "new_tests": 14,
+    "seconds": 23.61
+  },
+  "packaging_tests": {
+    "passed": 114,
+    "skipped": 1,
+    "seconds": 14.24
+  },
+  "legacy_shared_package": {
+    "collection_errors": 10,
+    "reason": "Existing unavailable legacy0.22 host APIs",
+    "available_subset": {
+      "passed": 510,
+      "skipped": 4,
+      "failed": 1,
+      "failure": "Existing test_core_runs_without_chrys: unchanged r5_native imports chrys"
+    }
+  },
+  "attachment": {
+    "script_modified": false,
+    "exit_code": 1,
+    "exit_code_meaning": "Original script returns zero when defects reproduce, one when behavior changes",
+    "cases": 4,
+    "acceptance_assertions_passed": true,
+    "defects_reproduced_after_patch": 0,
+    "paid_model_calls": 0
+  },
+  "ruff": "passed",
+  "patch_apply": "3 files byte matched source; only src/compass and Compass tests targeted",
+  "build": "passed; two deliveries",
+  "validate": "passed",
+  "host_sources_compared": 1244,
+  "host_sources_unchanged": true,
+  "host_code_changes": false,
+  "installed": false,
+  "committed": false,
+  "pushed": false,
+  "servers_accessed": false,
+  "running_experiments_changed": false
+}

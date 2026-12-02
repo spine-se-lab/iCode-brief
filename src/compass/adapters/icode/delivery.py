@@ -5,6 +5,7 @@ Both share the Gate outbox and acknowledge only a complete actual request payloa
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 
@@ -66,19 +67,30 @@ class CompassBriefDeliveryMiddleware(ChatMiddleware):
         """Append after evidence capture/maintenance; do not consume or acknowledge here."""
         if self.mode != "tool" or not self._active():
             return None
-        if self.gate.pending_brief():
-            await self.gate.prepare_brief_for_request()
-        async with self.gate.lock:
-            brief = self.gate.pending_brief()
-            if brief is None or self._queued_sequence == brief["sequence"]:
-                return None
-            self._queued_sequence = brief["sequence"]
-            return original + "\n\n" + brief["text"]
+        # Optional delivery must not wait for model maintenance and cause the
+        # host's 10-second after_tool deadline to withhold a successful result.
+        if not self.gate.pending_brief() or self.gate.lock.locked():
+            return None
+        try:
+            # Reprojection can yield and race with maintenance acquiring the lock.
+            # Finish well before the host deadline; external cancellation propagates.
+            async with asyncio.timeout(1):
+                await self.gate.prepare_brief_for_request()
+                async with self.gate.lock:
+                    brief = self.gate.pending_brief()
+                    if brief is None or self._queued_sequence == brief["sequence"]:
+                        return None
+                    self._queued_sequence = brief["sequence"]
+                    return original + "\n\n" + brief["text"]
+        except TimeoutError:
+            logger.info("Compass tool delivery deferred; original result retained and Brief remains pending")
+            return None
 
     def _contains(self, messages: Sequence[Message], text: str) -> bool:
         return any(
             (content.type == "text" and content.text == text)
-            or (content.type == "function_result" and str(content.result).endswith("\n\n" + text))
+            # Later host hooks may append extra_context after the complete Brief.
+            or (content.type == "function_result" and "\n\n" + text in str(content.result))
             for message in messages
             for content in message.contents
         )

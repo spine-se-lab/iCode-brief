@@ -1189,7 +1189,8 @@ class ClaimMaintenance:
                     }
                 )
         schema = deepcopy(_REQUIREMENT_CHECK_SCHEMA)
-        schema["properties"]["checks"]["maxItems"] = len(pairs)
+        # Keep the system/schema prefix stable; the allowed pairs are checked below.
+        payload["max_checks"] = len(pairs)
 
         def parse_reply(response):
             usage = response.usage_details
@@ -1483,35 +1484,13 @@ class ClaimMaintenance:
             fold_scope=fold_scope,
             stage_end=stage_end,
             first_change_step=self._first_change_step(),
+            required_assessment=required_assessment,
+            recover_pending=recover_pending,
         )
-        if recover_pending:
-            prompt = (
-                "Dedicated bounded recovery of rejected operations: " + ", ".join(recover_pending) + ". "
-                "Inspect each pending payload, exact rejection reason, new_claim_bindings and supplied Evidence. "
-                "Submit a corrected operation only when justified; use the committed C-ID instead of an old <new:i>. "
-                "Do not invent Evidence, repeat already saved additions, or weaken validation. "
-                "If supplied evidence cannot justify repair, leave the operation pending and return empty updates. "
-                "This is a maintenance repair, not a new task or a completion verdict.\n" + prompt
-            )
+        # Window-specific IDs/counts belong in user input, not the system Schema.
+        # ClaimStore.commit still validates every reference against this window
+        # and checks required assessment rows before accepting their operations.
         response_schema = deepcopy(_MAINTENANCE_RESPONSE_SCHEMA)
-        if required_assessment:
-            prompt = (
-                "Assess each current R/K exactly once in requirement_coverage. Use an empty covered_by list "
-                "when no supplied Claim is relevant; missing rows mean not assessed, not no evidence. "
-                "Links express relevance, not success. Keep historical and current code observations distinct; "
-                "different versions alone are not a contradiction. Required IDs: "
-                + ", ".join(sorted(required_assessment))
-                + "\n"
-                + prompt
-            )
-            response_schema["properties"]["requirement_coverage"]["minItems"] = len(required_assessment)
-        allowed_evidence_refs = [evidence_id(item.sequence) for item in (*evidence_delta, *retrieved_evidence)]
-        if allowed_evidence_refs:
-            for field in ("new_claims", "augment", "deactivate"):
-                response_schema["properties"][field]["items"]["properties"]["evidence_refs"]["items"] = {
-                    "type": "string",
-                    "enum": allowed_evidence_refs,
-                }
 
         def parse_reply(response):
             usage = response.usage_details
@@ -1756,6 +1735,8 @@ def _build_prompt(
     stage_end: bool,
     first_change_step: int,
     user_messages: tuple[dict, ...] = (),
+    required_assessment: frozenset[str] = frozenset(),
+    recover_pending: tuple[str, ...] = (),
 ) -> str:
     active = {item.id for item in snapshot.claims if item.id in snapshot.state.active_ids}
     requirements = requirement_entries(goal)
@@ -1781,9 +1762,6 @@ def _build_prompt(
             ],
             "requirements": [{"id": requirement_id, "content": content} for requirement_id, content in requirements],
         },
-        "pending_maintenance_operations": [
-            row for row in snapshot.state.maintenance_rejections if not row.get("resolved_revision")
-        ],
         "current_claims": [
             {
                 "id": item.id,
@@ -1832,6 +1810,11 @@ def _build_prompt(
         "phase_output": _phase_output_excerpt(phase_output),
         "fold_only": fold_only,
         "stage_end": stage_end,
+        "pending_maintenance_operations": [
+            row for row in snapshot.state.maintenance_rejections if not row.get("resolved_revision")
+        ],
+        "required_assessment": sorted(required_assessment),
+        "recover_pending": list(recover_pending),
     }
     if fold_only and fold_scope:
         fold_rule = (
@@ -1872,7 +1855,26 @@ def _build_prompt(
         fold_rule += (
             " Review all goal requirements; retain existing links and propose only additions or justified retractions."
         )
-    return f"{fold_rule}\n\nINPUT:\n{json.dumps(payload, ensure_ascii=True)}"
+    if required_assessment:
+        fold_rule += (
+            " Assess each current R/K exactly once in requirement_coverage. Use an empty covered_by list "
+            "when no supplied Claim is relevant; missing rows mean not assessed, not no evidence. "
+            "Links express relevance, not success. Keep historical and current code observations distinct; "
+            "different versions alone are not a contradiction. Required IDs: " + ", ".join(sorted(required_assessment))
+        )
+    if recover_pending:
+        fold_rule += (
+            " Dedicated bounded recovery of rejected operations: " + ", ".join(recover_pending) + ". "
+            "Inspect each pending payload, exact rejection reason, new_claim_bindings and supplied Evidence. "
+            "Submit a corrected operation only when justified; use the committed C-ID instead of an old <new:i>. "
+            "Do not invent Evidence, repeat already saved additions, or weaken validation. "
+            "If supplied evidence cannot justify repair, leave the operation pending and return empty updates. "
+            "This is a maintenance repair, not a new task or a completion verdict."
+        )
+    # Stable contract first, then current state, then this window and its instructions.
+    # Do not prepend per-call phase/recovery instructions: that invalidates the prefix.
+    payload["maintenance_instructions"] = fold_rule
+    return "INPUT:\n" + json.dumps(payload, ensure_ascii=True)
 
 
 def _source_quote(quote: object, source: str) -> bool:

@@ -1,0 +1,49 @@
+{
+  "date": "2026-12-02",
+  "increment": "0044",
+  "python": "3.14.0",
+  "native_tests": {
+    "passed": 786,
+    "new_regression_cases": 9,
+    "seconds": 19.46,
+    "scope": "tests/integration/compass in isolated native0.37 host"
+  },
+  "old_implementation_regression": {
+    "failed": 1,
+    "passed": 7,
+    "reason": "system changes across windows; comparison regression added afterwards"
+  },
+  "packaging_tests": {
+    "passed": 114,
+    "skipped": 1,
+    "seconds": 13.43
+  },
+  "initial_test_environment_issue": "Sandbox worker exited with SIGTRAP at four-turn native-host integration. Same single test passed outside sandbox; entire native suite rerun passed.",
+  "legacy_shared_package": {
+    "collection_errors": 10,
+    "reason": "Available host lacks legacy0.22 APIs; unchanged by0044",
+    "available_subset": {
+      "passed": 510,
+      "skipped": 4,
+      "failed": 1,
+      "failure": "Existing test_core_runs_without_chrys: legacy r5_native imports chrys; historical failure documented before0044"
+    }
+  },
+  "ruff": "passed on changed native Python files",
+  "patch_apply": "four files byte-matched isolated overlay; no src/chrys targets",
+  "build": "passed; two deliveries",
+  "validate": "passed",
+  "offline_replay": {
+    "requests": 89,
+    "claim_maintenance": 53,
+    "requirement_comparison": 36,
+    "original_fields_preserved": true,
+    "online_model_calls": 0,
+    "actual_new_cache_hit_rate_measured": false,
+    "report": "review/native0044-cache-prefix-20261202/prefix-replay.json"
+  },
+  "host_code_changes": false,
+  "installed": false,
+  "pushed": false,
+  "running_experiments_changed": false
+}

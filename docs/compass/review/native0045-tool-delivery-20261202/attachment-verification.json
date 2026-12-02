@@ -1,0 +1,78 @@
+{
+  "date": "2026-12-02",
+  "original_script_sha256": "e4d9d9fcd95d5d4c7f9985b0a7c39868e094370ded6d11eb89dd95a349ba6ae2",
+  "original_script_modified": false,
+  "script_exit_code": 1,
+  "exit_code_meaning": "Original script returns 0 only if both defects reproduce. All four acceptance assertions above passed after patch.",
+  "before_source": "isolated native0044",
+  "after_source": "isolated native0045",
+  "cases": {
+    "suffix_tool": {
+      "before": {
+        "complete_brief_copies_per_request": [
+          0,
+          1,
+          2
+        ],
+        "requested_sequence_after_run": 0,
+        "complete_brief_copies_in_history": 2
+      },
+      "after": {
+        "complete_brief_copies_per_request": [
+          0,
+          1,
+          1
+        ],
+        "requested_sequence_after_run": 1,
+        "complete_brief_copies_in_history": 1
+      }
+    },
+    "suffix_control_no_extra_context": {
+      "before": {
+        "complete_brief_copies_per_request": [
+          0,
+          1,
+          1
+        ],
+        "requested_sequence_after_run": 1,
+        "complete_brief_copies_in_history": 1
+      },
+      "after": {
+        "complete_brief_copies_per_request": [
+          0,
+          1,
+          1
+        ],
+        "requested_sequence_after_run": 1,
+        "complete_brief_copies_in_history": 1
+      }
+    },
+    "lock_tool": {
+      "before": {
+        "web_result_in_request": "[Extension compass's after_tool hook make_tool_extension.<locals>.deliver_after_execution failed (it took longer than 10 seconds), so iCode withheld this result.]",
+        "original_result_preserved": false,
+        "delivery_hook_timed_out": true
+      },
+      "after": {
+        "web_result_in_request": "Important original web result",
+        "original_result_preserved": true,
+        "delivery_hook_timed_out": false
+      }
+    },
+    "lock_control_injection": {
+      "before": {
+        "web_result_in_request": "Important original web result",
+        "original_result_preserved": true,
+        "delivery_hook_timed_out": false
+      },
+      "after": {
+        "web_result_in_request": "Important original web result",
+        "original_result_preserved": true,
+        "delivery_hook_timed_out": false
+      }
+    }
+  },
+  "paid_model_calls": 0,
+  "network_calls": 0,
+  "running_batches_changed": false
+}

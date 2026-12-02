@@ -1,0 +1,87 @@
+{
+  "input_sha256": "a50aa2496b360a0597a52de12afbe6ccc6cdfa667a7b0cc2f2550e83f35cd904",
+  "requests": 89,
+  "unchanged_original_input_fields": true,
+  "online_calls": 0,
+  "metric": "character common prefix of system + user; same task and call kind; excludes role framing",
+  "scope": "Original diagnostics from completed frozen0042 runs; production0044 prompt builder for claim maintenance; fixed-schema serialization for comparison.",
+  "provider_cache_effect_measured": false,
+  "groups": [
+    {
+      "task": "bandit-interprocedural-taint-checks",
+      "call_kind": "ClaimMaintenanceDelta",
+      "requests": 21,
+      "old": {
+        "distinct_systems": 21,
+        "consecutive_prefix_chars_mean": 21810.8,
+        "consecutive_prefix_chars_median": 21810.5,
+        "best_prior_prefix_chars_mean": 21810.8
+      },
+      "new": {
+        "distinct_systems": 1,
+        "consecutive_prefix_chars_mean": 39004.3,
+        "consecutive_prefix_chars_median": 37082.0,
+        "best_prior_prefix_chars_mean": 39004.3
+      },
+      "historical_input_tokens": 484185,
+      "historical_cache_read_tokens": 90240
+    },
+    {
+      "task": "bandit-interprocedural-taint-checks",
+      "call_kind": "RequirementCheck",
+      "requests": 15,
+      "old": {
+        "distinct_systems": 9,
+        "consecutive_prefix_chars_mean": 7617.8,
+        "consecutive_prefix_chars_median": 7494.0,
+        "best_prior_prefix_chars_mean": 8257.3
+      },
+      "new": {
+        "distinct_systems": 1,
+        "consecutive_prefix_chars_mean": 9259.9,
+        "consecutive_prefix_chars_median": 9212.0,
+        "best_prior_prefix_chars_mean": 9321.6
+      },
+      "historical_input_tokens": 119951,
+      "historical_cache_read_tokens": 26112
+    },
+    {
+      "task": "prometheus-typed-label-sorting",
+      "call_kind": "ClaimMaintenanceDelta",
+      "requests": 32,
+      "old": {
+        "distinct_systems": 30,
+        "consecutive_prefix_chars_mean": 23401.1,
+        "consecutive_prefix_chars_median": 21810,
+        "best_prior_prefix_chars_mean": 24156.6
+      },
+      "new": {
+        "distinct_systems": 1,
+        "consecutive_prefix_chars_mean": 41901.2,
+        "consecutive_prefix_chars_median": 42857,
+        "best_prior_prefix_chars_mean": 41901.2
+      },
+      "historical_input_tokens": 678954,
+      "historical_cache_read_tokens": 156928
+    },
+    {
+      "task": "prometheus-typed-label-sorting",
+      "call_kind": "RequirementCheck",
+      "requests": 21,
+      "old": {
+        "distinct_systems": 6,
+        "consecutive_prefix_chars_mean": 8382.9,
+        "consecutive_prefix_chars_median": 7494.0,
+        "best_prior_prefix_chars_mean": 9617.1
+      },
+      "new": {
+        "distinct_systems": 1,
+        "consecutive_prefix_chars_mean": 10453.9,
+        "consecutive_prefix_chars_median": 9722.0,
+        "best_prior_prefix_chars_mean": 10849.3
+      },
+      "historical_input_tokens": 153005,
+      "historical_cache_read_tokens": 41344
+    }
+  ]
+}

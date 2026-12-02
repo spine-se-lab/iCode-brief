@@ -175,7 +175,7 @@ class RepairProbe(MaintenanceProbe):
         self.repairs = []
 
     async def complete(self, **kwargs):
-        if kwargs["user_prompt"].startswith("Dedicated bounded recovery"):
+        if "Dedicated bounded recovery" in kwargs["user_prompt"]:
             self.repairs.append(kwargs["user_prompt"])
             payload = {key: [] for key in kwargs["response_schema"]["required"]}
             if self.correct:
@@ -297,7 +297,7 @@ async def test_old_delivery_cache_is_reprojected_without_erasing_rejection(tmp_p
 async def test_failed_recovery_keeps_valid_updates_and_spends_bounded_attempt(tmp_path):
     class FailingRepair(RepairProbe):
         async def complete(self, **kwargs):
-            if kwargs["user_prompt"].startswith("Dedicated bounded recovery"):
+            if "Dedicated bounded recovery" in kwargs["user_prompt"]:
                 self.repairs.append(kwargs["user_prompt"])
                 raise RuntimeError("synthetic recovery outage")
             return await super().complete(**kwargs)
