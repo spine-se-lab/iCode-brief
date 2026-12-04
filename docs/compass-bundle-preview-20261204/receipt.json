@@ -1,0 +1,30 @@
+{
+  "task": "abs-stepped-slices",
+  "server": 96,
+  "bundle_version": "0.2.15-preview.1",
+  "bundle_sha256": "7c908be42156d5c29178b1005a31aca2c3cff62957bc5b4e7248b736d2bb6938",
+  "solver_network": "none",
+  "solver_exit": 0,
+  "candidate": {
+    "head": "dab38051077742b8a46269734ff445a76be8e399",
+    "base": "cb1b3b671d0ee9fa9da9f7b02f86967953ffd10a",
+    "patch_sha256": "1833f083ba9d209e58ba27c2a64ae27c2f65ec32554c4d502f5d54e1b48db08c",
+    "dirty": "",
+    "session": "838cecca8ef3",
+    "frozen_at": "2026-12-04T16:48:36.610460+00:00"
+  },
+  "official": {
+    "reward": 1,
+    "f2p_total": 6,
+    "f2p_passed": 6,
+    "p2p_total": 6,
+    "p2p_passed": 6,
+    "f2p": 1.0,
+    "p2p": 1.0,
+    "partial": 1.0
+  },
+  "verifier_exit": 0,
+  "main_calls": 74,
+  "saved_briefs": 31,
+  "loading": "Unmodified iCode 0.37 via isolated legacy bindings to author bundle exports; no official installer or TUI test."
+}

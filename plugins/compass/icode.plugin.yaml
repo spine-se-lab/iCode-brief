@@ -1,0 +1,27 @@
+plugin_api: 1
+id: spine-se-lab/compass
+version: 0.2.15-preview.1
+name: Compass Brief
+description: Requirements, evidence, claims and progressive inspection for coding sessions.
+components:
+  extension/compass:
+    path: extensions/compass
+    runtime: host
+    requires_features: [extension.host_source.v1]
+    exports:
+      tools:
+        - inspect_compass_brief
+        - update_compass_requirements
+        - update_compass_brief
+        - review_compass_brief
+  shortcut/compass:
+    path: shortcuts/compass.md
+    alias: compass
+    requires: [extension/compass]
+x-compass-integration:
+  status: author-preview
+  initialization: extensions/compass/__init__.py:prepare
+  requires_host_wiring:
+    - Call prepare with the resolved extension ID during main-agent assembly.
+    - Register its returned ContextProvider and retain PreparedAgent cleanup ownership.
+  ui_registration: Existing Compass status handler requires a host UI registration seam.
