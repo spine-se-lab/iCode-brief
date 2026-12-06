@@ -1,10 +1,10 @@
 # Compass 插件包预览版
 
-版本：0.2.15-preview.1。按《iCode Plugin / Bundle 设计方案》v6.4 第四节整理的作者包。
+版本：0.2.15-preview.2。按《iCode Plugin / Bundle 设计方案》v6.4 第四节整理的作者包。
 
 ## 这版提供什么
 
-- `icode.plugin.yaml`：声明 Python extension 和 `/compass` 文本 shortcut。
+- `icode.plugin.yaml`：声明扩展、文本命令、可选评测 agent 和日常绑定。
 - `extensions/compass/__init__.py`：导出既有四个工具，以及明确的初始化函数 `prepare`。
 - `extensions/compass/implementation/`：完整 Compass 实现；内部采用相对 import，不注册全局 `compass` 别名，不改 `sys.path`。
 - `shortcuts/compass.md`：现有文本命令原文。
@@ -15,6 +15,33 @@
 运行包不包含 `provenance.json`，启动不再依赖源码校验清单。源码一致性在开发构建和测试阶段检查；业务历史仍按原有格式保存和恢复。
 
 原闲置 OpenRouter 专用配置及直连客户端已删除。插件维护调用使用宿主传入的模型配置，经 `interactive_model.SelectedModel` 适配；本次不改变该调用逻辑，仍可使用宿主配置的 OpenRouter 模型。
+
+## YAML 可以管理哪些能力
+
+| 用途 | 清单如何配置 | 生效条件 |
+| --- | --- | --- |
+| 日常使用 | 选择 `group/daily`，为 `daily_agent` 指定已有的 agent。该组提供文本命令，并把 Compass 扩展绑定给这个 agent。 | 由支持组装配的宿主在用户确认后应用。不会修改全局默认 agent。 |
+| 无头评测 | 选择可选项 `agent/compass-eval`，在 `eval_model` 选择已有的宿主模型。评测 profile 保留 iCode 0.37 Code 的指令、工具、子 agent、压缩和审批设置。 | 宿主须支持绑定，并提供 Code 原有的内置工具和子 agent。仅此项需要选择评测模型。 |
+| 模型与凭据 | 清单使用宿主模型引用。提供方、模型 ID、凭据和调用参数继续来自所选 profile。 | 包不发布另一份模型或密钥，不切换用户的默认模型。 |
+
+当前 iCode 0.37 的原生评测入口仍可用已有的 `--prepare-only` 流程准备 profile，并在 `icode run` 时用 `-m` 选择模型；它不会读取上述拟议的包绑定。作者包里的 agent 文件保留这版 Code 的设置，裸文件本身没有绑定扩展。两条路径的配置一致性由回归测试核对。
+
+**为什么没有新增 `hooks/compass.yaml`？** 原生声明式 `after_tool_call` 可以把工具参数、结果文本、会话和调用 ID 发给独立进程。该进程拿不到当前进程内的 Compass 会话对象和维护锁，也不能观察下一次主模型请求里到底有没有完整 Brief。重复注册会造成两条采集路径。采集、维护以及交付确认继续复用同一个扩展会话。通过 YAML 选择扩展不会替代下面说明的宿主初始化步骤。
+
+## iCode 适配代码按职责查找
+
+在 `extensions/compass/implementation/adapters/icode/` 下：
+
+| 子目录 | 负责的工作 |
+| --- | --- |
+| `host/` | 主会话初始化、输入和回复采集、Brief 交付 |
+| `tools/` | 声明四个工具、注册工具回调、识别调用范围 |
+| `session/` | 将工具调用关联到会话，读取配置、选择维护模型、保存记录和诊断 |
+| `shortcuts/` | 文本命令模板及输入解析 |
+| `tui/` | 状态查询、弹窗和界面命令 |
+| `headless/` | 独立评测后端及其专用中间件 |
+
+`credentials.py` 和 `migrate.py` 是可单独运行的命令模块，保留原有启动路径。成员目录按 Compass 实现职责组织。指导文档 §4.1 定义包级组件目录，§4.2 定义 manifest 的声明方式。
 
 ## 可以加载文件，不等于宿主已自动接通
 

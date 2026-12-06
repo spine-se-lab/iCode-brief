@@ -91,6 +91,7 @@ icode = "chrys.app.cli.app:main"
 cache-keys = [
     { file = "pyproject.toml" },
     { file = "hatch_build.py" },
+    { file = "plugins/compass/**/*" },
     { file = "scripts/i18n_mo.py" },
     { file = "locales/zh-Hans/LC_MESSAGES/chrys.po" },
     { dir = "src/chrys/foundation/i18n/_catalogs" },
@@ -101,7 +102,7 @@ cache-keys = [
 #textual = { path = "../textual", editable = true }
 
 [project.entry-points."chrys.extensions"]
-compass = "compass.adapters.icode.tools:extension"
+compass = "icode_compass_bundle.extensions.compass:extension"
 
 [build-system]
 # Babel compiles the zh-Hans MO in hatch_build.py; bump it with the dev group's pin.
@@ -125,9 +126,10 @@ dev = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/chrys", "src/compass"]
+packages = ["src/chrys"]
 
 [tool.hatch.build.targets.wheel.force-include]
+"plugins/compass" = "icode_compass_bundle"
 # The /help user guide and agent runtime read docs/; installed builds carry it here
 # (src/chrys/foundation/documentation.py::resolve_docs_root).
 "docs" = "chrys/app/tui/screens/guides/_docs"

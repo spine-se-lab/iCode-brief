@@ -853,7 +853,7 @@ async def build_agent(
         # Capture tool/skill names
         await _progress(AGENT_LOAD_PHASE_AGENT, "Finalizing agent", status=AGENT_LOAD_STATUS_RUNNING)
         if "compass" in profile.extensions:
-            from compass.adapters.icode.host import prepare as prepare_compass
+            from icode_compass_bundle.extensions.compass import prepare as prepare_compass
 
             context_providers.append(
                 await prepare_compass(

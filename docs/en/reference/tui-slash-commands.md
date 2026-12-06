@@ -95,7 +95,7 @@ The **Update Brief** button requests maintenance and may call the selected model
 The optional `compass.md` prompt shortcut supports `/compass check`,
 `/compass check goal`, `/compass check claims`, `/compass check R1 C-001`,
 `/compass update goal <change>` and `/compass update brief`. Install the template
-from `src/compass/adapters/icode/shortcuts/compass.md` in the global or workspace
+from `plugins/compass/shortcuts/compass.md` in the global or workspace
 shortcut directory. These commands expand into a prompt; submit it for the agent
 to query or update Compass and report in chat. Queries do not rerun project tests.
 

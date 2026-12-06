@@ -1,6 +1,6 @@
 plugin_api: 1
 id: spine-se-lab/compass
-version: 0.2.15-preview.1
+version: 0.2.15-preview.2
 name: Compass Brief
 description: Requirements, evidence, claims and progressive inspection for coding sessions.
 components:
@@ -18,6 +18,27 @@ components:
     path: shortcuts/compass.md
     alias: compass
     requires: [extension/compass]
+  agent/compass-eval:
+    path: agents/compass-eval.yaml
+    default_enabled: false
+bindings:
+  agent/compass-eval:
+    extensions: [extension/compass]
+    model: {input: eval_model}
+inputs:
+  eval_model:
+    type: model
+    from: [user.native, workdir.native]
+    description: Existing host model profile to use for the evaluation.
+  daily_agent:
+    type: agent
+    description: Agent selected by the user for the optional daily setup.
+groups:
+  group/daily:
+    members: [shortcut/compass]
+    attach:
+      - target: {input: daily_agent}
+        extensions: [extension/compass]
 x-compass-integration:
   status: author-preview
   initialization: extensions/compass/__init__.py:prepare

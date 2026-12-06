@@ -93,7 +93,7 @@ Skill 的安装和使用方法见[安装和使用 Skills](../guides/extensions/s
 
 可选的 `compass.md` 提示词快捷命令支持 `/compass check`、`/compass check goal`、
 `/compass check claims`、`/compass check R1 C-001`、`/compass update goal <变更>`
-和 `/compass update brief`。将 `src/compass/adapters/icode/shortcuts/compass.md`
+和 `/compass update brief`。将 `plugins/compass/shortcuts/compass.md`
 安装到全局或工作区快捷命令目录后使用。这些命令先展开为提示词；提交后由 Agent 查询或更新
 Compass，并在会话中输出结果。查询已有记录不会重新运行项目测试。
 

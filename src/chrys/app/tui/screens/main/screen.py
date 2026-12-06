@@ -928,7 +928,7 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
         )
 
     def action_compass(self, arg: str) -> None:
-        from compass.adapters.icode.tui.command import dispatch
+        from icode_compass_bundle.extensions.compass.implementation.adapters.icode.tui.command import dispatch
 
         provider = self._services.engine_provider
         dispatch(
