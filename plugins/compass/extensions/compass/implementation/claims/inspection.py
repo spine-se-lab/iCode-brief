@@ -24,7 +24,7 @@ from ..model_calls.policy import CallSettings, ModelCallError, structured_call
 from ..task_contract.extraction import requirement_entries
 
 INSPECT_RESULT_CHARS: Final = 12000
-_SEARCH_MATCHES: Final = 8
+_SEARCH_MATCHES: Final = 5
 _SEARCH_EVIDENCE: Final = 40
 _SEARCH_TIMEOUT_SECONDS: Final = 60
 _SEARCH_RULES: Final = (

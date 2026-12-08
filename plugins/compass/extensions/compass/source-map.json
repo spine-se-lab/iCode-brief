@@ -206,8 +206,8 @@
   },
   "claims/inspection.py": {
     "bundle_path": "implementation/claims/inspection.py",
-    "source_sha256": "72875beb160925656e79a69cb52e35a1f0ccaf80b2cd91f5ef21778191b076ae",
-    "bundle_sha256": "61e450010aabf615b7355b20ea335434cc599202a4939f364f6838a166869470"
+    "source_sha256": "bc5f95bf11c4ae6284a408f7d71d15a4c916cacd2b248a72553b75ad2e691f73",
+    "bundle_sha256": "fb07181b0d16c32981e82354fac619b2807a1ebb1d45344374b3a57e65643f61"
   },
   "claims/maintenance.py": {
     "bundle_path": "implementation/claims/maintenance.py",
