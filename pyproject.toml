@@ -240,7 +240,7 @@ ignore = [
 # Golden workflow example: user-facing Chinese prose keeps its full-width punctuation
 "tests/service/workflows/fixtures/*" = ["RUF001"]
 [tool.ruff.lint.isort]
-known-first-party = ["chrys", "compass"]
+known-first-party = ["chrys"]
 
 # OTLP HTTP exporters are optional observability dependencies and are imported
 # only after their matching feature gate is enabled.
