@@ -61,8 +61,8 @@
   },
   "adapters/icode/registry.py": {
     "bundle_path": "adapters/registry.py",
-    "source_sha256": "4acf4d95eeca21c569a775add48f64f344f30fc5008f7dec202240800b0e5d67",
-    "bundle_sha256": "4acf4d95eeca21c569a775add48f64f344f30fc5008f7dec202240800b0e5d67"
+    "source_sha256": "5da765ed1915e3d2a3fbb7e11c67bcbf9302f6cc08f308cd9cfafd5268046187",
+    "bundle_sha256": "5da765ed1915e3d2a3fbb7e11c67bcbf9302f6cc08f308cd9cfafd5268046187"
   },
   "adapters/icode/session/__init__.py": {
     "bundle_path": "adapters/session/__init__.py",

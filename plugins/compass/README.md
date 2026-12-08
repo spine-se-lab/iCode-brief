@@ -5,7 +5,7 @@
 ## 这版提供什么
 
 - `icode.plugin.yaml`：插件级配置。声明扩展、文本命令、可选评测 agent 和日常绑定；`x-compass-integration.extension_points` 引用下面每个扩展点文件，`requires_host_wiring` 列出需要宿主接线的点。
-- `tools/`、`hooks/`、`contexts/`、`session/`、`model/`、`middleware/`、`ui/`（第一层）：每个扩展点一个文件夹，里面一个 `compass.yaml`，写明该点调用哪个函数（`adapters.<模块>:<函数>`，相对于 `extensions/compass/`）及其选项，是唯一的注册来源。
+- `tools/`、`hooks/`、`contexts/`、`lifecycle/`、`model/`、`middleware/`、`ui/`（第一层）：每个扩展点一个文件夹，里面一个 `compass.yaml`，写明该点调用哪个函数（`adapters.<模块>:<函数>`，相对于 `extensions/compass/`）及其选项，是唯一的注册来源。
 - `extensions/compass/__init__.py`：读取上面的配置，经 `adapters/registry.py` 注册四个工具、每轮上下文和三个 after_tool Hook，并导出初始化函数 `prepare` 以及 `/compass status` 用的 `command_definitions`、`dispatch`。
 - `extensions/compass/adapters/`（第二层）：按扩展点分包，把 iCode 的对象转换成 Compass 的格式后调用核心实现。
 - `extensions/compass/implementation/`：Compass 核心实现，不依赖 iCode；内部采用相对 import，不注册全局 `compass` 别名，不改 `sys.path`。
@@ -39,7 +39,7 @@
 | `tools.py` | tools | `tools/compass.yaml` | 四个工具：参数 → Gate 的查询、需求更新、维护和审查 |
 | `hooks.py` | hooks | `hooks/compass.yaml` | 三个 after_tool：工具结果 → 证据，到期维护，tool 模式附加 Brief |
 | `context.py` | contexts | `contexts/compass.yaml` | 每轮工具说明；用户原文 → 任务输入（过滤 `/compass` 管理指令） |
-| `session/` | session | `session/compass.yaml` | `prepare`、会话实例的登记与查找、主会话判断、共享的输入审计、配置、存储和诊断 |
+| `session/` | lifecycle | `lifecycle/compass.yaml` | `prepare`：主 Agent 构建时创建运行实例，把关闭交给 iCode（重建、会话关闭或构建失败时调用）；同一目录还放实例的登记与查找、主会话判断、共享的输入审计、配置、存储和诊断 |
 | `model.py` | model | `model/compass.yaml` | 用宿主模型配置完成维护调用 |
 | `middleware/` | middleware | `middleware/compass.yaml` | 请求前投递 Brief 并核对送达（`delivery.py`）、采集模型回复（`capture.py`） |
 | `ui/` | ui | `ui/compass.yaml` | `/compass status` 状态弹窗和界面命令 |

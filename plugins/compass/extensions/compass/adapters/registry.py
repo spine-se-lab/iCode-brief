@@ -34,7 +34,7 @@ POINT_KEYS = {
     "tools": ({"tools"}, set()),
     "hooks": ({"after_tool"}, set()),
     "contexts": ({"contexts"}, set()),
-    "session": ({"call"}, {"host_wiring"}),
+    "lifecycle": ({"call"}, {"host_wiring"}),
     "model": ({"call"}, set()),
     "middleware": ({"delivery", "capture"}, {"host_wiring"}),
     "ui": ({"commands", "dispatch"}, {"host_wiring"}),
@@ -169,7 +169,7 @@ def load(root: Path) -> Entry:
 
     middleware = points["middleware"]
     prepare = partial(
-        resolve(points["session"]["call"]),
+        resolve(points["lifecycle"]["call"]),
         model_factory=resolve(points["model"]["call"]),
         delivery_factory=resolve(_spec(middleware["delivery"], "middleware.delivery")["call"]),
         capture_factory=resolve(_spec(middleware["capture"], "middleware.capture")["call"]),

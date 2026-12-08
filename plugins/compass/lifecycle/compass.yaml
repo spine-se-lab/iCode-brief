@@ -1,4 +1,5 @@
-# Session point: attach one Compass runtime to a main-agent build.
+# Lifecycle point: create one Compass runtime when the main agent is built;
+# iCode closes it when the agent is rebuilt, the session closes or the build fails.
 call: adapters.session:prepare
 host_wiring:
   proposed_feature: extension.prepare.v1

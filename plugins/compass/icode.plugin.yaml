@@ -50,9 +50,9 @@ x-compass-integration:
     tools: tools/compass.yaml
     hooks: hooks/compass.yaml
     contexts: contexts/compass.yaml
-    session: session/compass.yaml
+    lifecycle: lifecycle/compass.yaml
     model: model/compass.yaml
     middleware: middleware/compass.yaml
     ui: ui/compass.yaml
   # Points iCode has no public seam for yet; each file says what the host must wire.
-  requires_host_wiring: [session, middleware, ui]
+  requires_host_wiring: [lifecycle, middleware, ui]
