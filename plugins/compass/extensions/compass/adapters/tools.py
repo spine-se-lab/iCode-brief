@@ -1,9 +1,9 @@
 """Tool point: the four Compass tools the main-session model calls.
 
-They are plain functions; icode.plugin.yaml (x-compass-integration.entrypoints)
-names them and registry.load registers them. Briefs and ID lookups are
-lossless, so the manifest gives every tool max_result_tokens: 0, the host's
-opt-out from its default result ceiling.
+They are plain functions; the plugin's extension-points/tools.yaml names them
+and registry.load registers them. Briefs and ID lookups are lossless, so that
+file gives every tool max_result_tokens: 0, the host's opt-out from its default
+result ceiling.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ import json
 from typing import Annotated
 
 from chrys.extensions import ToolContext
-from ...provenance import dump
+from ..implementation.provenance import dump
 
 from .session.tool_session import tool_session
 

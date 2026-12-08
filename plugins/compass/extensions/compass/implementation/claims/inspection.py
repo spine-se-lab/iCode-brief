@@ -15,7 +15,7 @@ from ..briefing.render import (
     render_active_brief,
     requirement_legend,
 )
-from ..claims.models import RequirementCoverage, grounding_counts, parse_claim_id, parse_evidence_id
+from .models import RequirementCoverage, grounding_counts, parse_claim_id, parse_evidence_id
 from ..evidence.models import EvidenceRecord, evidence_id
 from ..task_contract.extraction import requirement_entries
 

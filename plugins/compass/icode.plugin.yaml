@@ -41,58 +41,16 @@ groups:
         extensions: [extension/compass]
 x-compass-integration:
   status: author-preview
-  # The only place Compass registers anything: the extension entry reads this
-  # table and registers each function, in this order. Each call is
-  # "module:attribute", relative to the package root extensions/compass/implementation/.
-  entrypoints:
-    tools:
-      inspect_compass_brief:
-        call: adapters.icode.tools:inspect_compass_brief
-        requires_approval: false
-        max_result_tokens: 0
-      update_compass_requirements:
-        call: adapters.icode.tools:update_compass_requirements
-        requires_approval: false
-        max_result_tokens: 0
-      update_compass_brief:
-        call: adapters.icode.tools:update_compass_brief
-        requires_approval: false
-        max_result_tokens: 0
-      review_compass_brief:
-        call: adapters.icode.tools:review_compass_brief
-        requires_approval: false
-        max_result_tokens: 0
-    contexts:
-      compass_tools:
-        call: adapters.icode.context:compass_tools
-    hooks:
-      after_tool:
-        - call: adapters.icode.hooks:observe_execution
-        - call: adapters.icode.hooks:maintain_after_execution
-          timeout: 250
-        - call: adapters.icode.hooks:deliver_after_execution
-    session:
-      call: adapters.icode.session:prepare
-    model:
-      call: adapters.icode.model:SelectedModel
-    middleware:
-      delivery:
-        call: adapters.icode.middleware.delivery:CompassBriefDeliveryMiddleware
-      capture:
-        call: adapters.icode.middleware.capture:CompassLLMResponseCaptureMiddleware
-    ui:
-      commands:
-        call: adapters.icode.ui.command:command_definitions
-      dispatch:
-        call: adapters.icode.ui.command:dispatch
-  # Points iCode has no public seam for yet; each needs the host wiring named here.
-  requires_host_wiring:
-    - point: session
-      proposed_feature: extension.prepare.v1
-      host: Call prepare during main-agent assembly, register its ContextProvider and keep PreparedAgent cleanup ownership.
-    - point: middleware
-      proposed_feature: extension.request_delivery.v1
-      host: Inject context before the next model request and report whether it arrived complete.
-    - point: ui
-      proposed_feature: extension.ui_command.v1
-      host: Register the /compass status dialog.
+  # First layer: one YAML file per extension point, relative to this plugin root.
+  # Each file names the adapter function that point calls; the extension entry
+  # reads them and registers everything, so nothing registers outside these files.
+  extension_points:
+    tools: extension-points/tools.yaml
+    hooks: extension-points/hooks.yaml
+    contexts: extension-points/contexts.yaml
+    session: extension-points/session.yaml
+    model: extension-points/model.yaml
+    middleware: extension-points/middleware.yaml
+    ui: extension-points/ui.yaml
+  # Points iCode has no public seam for yet; each file says what the host must wire.
+  requires_host_wiring: [session, middleware, ui]

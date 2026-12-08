@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.kernel import ChatResponse, ContextProvider, Message
 from chrys.kernel.middleware import ChatContext, ChatMiddleware
-from ....provenance import dump, sha
+from ...implementation.provenance import dump, sha
 
 if TYPE_CHECKING:
     from ..session.information import InformationInput

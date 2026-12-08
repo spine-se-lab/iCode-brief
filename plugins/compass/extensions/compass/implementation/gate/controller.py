@@ -11,7 +11,7 @@ from typing import Any
 
 from ..briefing.failures import COMPLETION_REVIEW, failed_check_reviews
 from ..evidence.observation import ToolObservation, record_observation
-from ..gate.maintenance import MaintenanceTriggerDecision
+from .maintenance import MaintenanceTriggerDecision
 from ..persistence.session_store import SessionStore
 from ..ports import EventSink, MaintenanceModel, SessionArtifactStore
 from ..provenance import dump

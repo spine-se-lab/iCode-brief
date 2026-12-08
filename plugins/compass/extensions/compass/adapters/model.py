@@ -12,8 +12,8 @@ from chrys.kernel import Message
 from chrys.service.llm.clients import create_client
 from chrys.service.llm.one_shot import get_final_response
 from chrys.service.profiles.models.options import effective_chat_options
-from ...ports import ModelReply
-from ...provenance import dump
+from ..implementation.ports import ModelReply
+from ..implementation.provenance import dump
 
 from .session.diagnostics import MaintenanceDiagnostics
 

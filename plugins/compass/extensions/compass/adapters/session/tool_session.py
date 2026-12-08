@@ -12,9 +12,9 @@ from weakref import WeakValueDictionary
 from chrys.extensions import ToolContext, ToolError, TurnContext
 from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.orchestration.invoker.origin import current_invocation_origin
-from ....gate.controller import STATE as STATE
-from ....gate.controller import CompassGate, GateError
-from ....provenance import dump
+from ...implementation.gate.controller import STATE as STATE
+from ...implementation.gate.controller import CompassGate, GateError
+from ...implementation.provenance import dump
 
 from ..context import capture_user_input
 from .config import load_brief_options

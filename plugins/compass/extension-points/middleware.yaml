@@ -1,0 +1,8 @@
+# Middleware point: two roles on every main-model request.
+delivery:
+  call: adapters.middleware.delivery:CompassBriefDeliveryMiddleware
+capture:
+  call: adapters.middleware.capture:CompassLLMResponseCaptureMiddleware
+host_wiring:
+  proposed_feature: extension.request_delivery.v1
+  host: Inject context before the next model request and report whether it arrived complete.

@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 from chrys.extensions import ToolContext, ToolError
 from chrys.foundation.models.invocations import InvocationOrigin
-from ....gate.controller import CompassGate
+from ...implementation.gate.controller import CompassGate
 
 from .storage import Artifacts
 

@@ -8,8 +8,8 @@ import json
 import re
 from typing import Final
 
-from ..briefing.failures import failed_check_reviews
-from ..briefing.policy import weak_requirements
+from .failures import failed_check_reviews
+from .policy import weak_requirements
 from ..claims.models import (
     ClaimGrounding,
     ClaimRecord,

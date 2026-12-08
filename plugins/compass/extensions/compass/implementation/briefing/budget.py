@@ -1,6 +1,6 @@
 """Limit the delivery projection only; retain complete records and failure history."""
 
-from ..briefing.render import (
+from .render import (
     append_before_open_loops,
     render_active_brief_with_actions,
 )

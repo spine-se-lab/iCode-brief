@@ -15,8 +15,8 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Final, Literal
 
-from ..claims.coverage import CoverageRetraction, is_weak_coverage, retract_links
-from ..claims.models import (
+from .coverage import CoverageRetraction, is_weak_coverage, retract_links
+from .models import (
     CLAIM_KINDS,
     MAX_CLAIM_DIGEST_LENGTH,
     MAX_CLAIM_STATEMENT_LENGTH,

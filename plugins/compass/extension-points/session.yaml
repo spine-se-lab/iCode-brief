@@ -1,0 +1,5 @@
+# Session point: attach one Compass runtime to a main-agent build.
+call: adapters.session:prepare
+host_wiring:
+  proposed_feature: extension.prepare.v1
+  host: Call prepare during main-agent assembly, register its ContextProvider and keep PreparedAgent cleanup ownership.

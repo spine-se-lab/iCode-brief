@@ -1,17 +1,18 @@
 """Compass bundle entry; package-local imports, no sys.path or global aliases.
 
-Everything is registered from the plugin manifest ``icode.plugin.yaml`` at the
-plugin root (``x-compass-integration.entrypoints``). ``extension`` uses the
-existing extension author API. ``prepare``, ``command_definitions`` and
-``dispatch`` are our explicit integration seams, not auto-discovered iCode
-plugin APIs.
+First layer: the plugin root holds icode.plugin.yaml and one file per extension
+point under extension-points/. adapters.registry reads them and registers every
+point from adapters/ (the second layer), which converts host objects and calls
+implementation/. ``extension`` uses the existing extension author API;
+``prepare``, ``command_definitions`` and ``dispatch`` are our explicit integration
+seams, not auto-discovered iCode plugin APIs.
 """
 
 from pathlib import Path
 
-from .implementation.adapters.icode.registry import MANIFEST, load
+from .adapters.registry import load
 
-_entry = load(Path(__file__).resolve().parents[2] / MANIFEST)
+_entry = load(Path(__file__).resolve().parents[2])
 extension = _entry.extension
 prepare = _entry.prepare
 command_definitions = _entry.command_definitions

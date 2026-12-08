@@ -4,9 +4,11 @@
 
 ## 这版提供什么
 
-- `icode.plugin.yaml`：声明扩展、文本命令、可选评测 agent 和日常绑定；`x-compass-integration.entrypoints` 写明每个扩展点调用哪个函数，是唯一的注册来源。
-- `extensions/compass/__init__.py`：读取上面的清单，按 `entrypoints` 注册四个工具、每轮上下文和三个 after_tool Hook，并导出初始化函数 `prepare` 以及 `/compass status` 用的 `command_definitions`、`dispatch`。
-- `extensions/compass/implementation/`：完整 Compass 实现；内部采用相对 import，不注册全局 `compass` 别名，不改 `sys.path`。
+- `icode.plugin.yaml`：插件级配置。声明扩展、文本命令、可选评测 agent 和日常绑定；`x-compass-integration.extension_points` 引用下面每个扩展点文件，`requires_host_wiring` 列出需要宿主接线的点。
+- `extension-points/`（第一层）：每个扩展点一个 YAML——`tools.yaml`、`hooks.yaml`、`contexts.yaml`、`session.yaml`、`model.yaml`、`middleware.yaml`、`ui.yaml`，写明该点调用哪个函数（`adapters.<模块>:<函数>`，相对于 `extensions/compass/`）及其选项，是唯一的注册来源。
+- `extensions/compass/__init__.py`：读取上面的配置，经 `adapters/registry.py` 注册四个工具、每轮上下文和三个 after_tool Hook，并导出初始化函数 `prepare` 以及 `/compass status` 用的 `command_definitions`、`dispatch`。
+- `extensions/compass/adapters/`（第二层）：按扩展点分包，把 iCode 的对象转换成 Compass 的格式后调用核心实现。
+- `extensions/compass/implementation/`：Compass 核心实现，不依赖 iCode；内部采用相对 import，不注册全局 `compass` 别名，不改 `sys.path`。
 - `shortcuts/compass.md`：现有文本命令原文。
 - `extensions/compass/source-map.json`：开发源码与打包文件的逐文件摘要，便于核对。
 
@@ -14,7 +16,7 @@
 
 运行包不包含 `provenance.json`，启动不再依赖源码校验清单。源码一致性在开发构建和测试阶段检查；业务历史仍按原有格式保存和恢复。
 
-原闲置 OpenRouter 专用配置及直连客户端已删除。插件维护调用使用宿主传入的模型配置，经 `adapters/icode/model.py` 的 `SelectedModel` 适配；本次不改变该调用逻辑，仍可使用宿主配置的 OpenRouter 模型。
+原闲置 OpenRouter 专用配置及直连客户端已删除。插件维护调用使用宿主传入的模型配置，经 `adapters/model.py` 的 `SelectedModel` 适配；本次不改变该调用逻辑，仍可使用宿主配置的 OpenRouter 模型。
 
 ## YAML 可以管理哪些能力
 
@@ -30,18 +32,18 @@
 
 ## iCode 适配代码按职责查找
 
-在 `extensions/compass/implementation/adapters/icode/` 下，按扩展点分包。每个包只负责接住 iCode 的调用、转换成 Compass 的格式，再调用核心实现；调用哪个函数由插件根目录 `icode.plugin.yaml` 的 `x-compass-integration.entrypoints` 决定，`registry.py` 是唯一注册的地方。
+在 `extensions/compass/adapters/` 下，按扩展点分包，与 `implementation/` 并列。每个包只负责接住 iCode 的调用、转换成 Compass 的格式，再调用 `implementation/` 里的核心实现；调用哪个函数由插件根目录 `extension-points/` 里对应的文件决定，`registry.py` 是唯一注册的地方。
 
-| 位置 | 扩展点 | 负责的工作 |
-| --- | --- | --- |
-| `tools.py` | tools | 四个工具：参数 → Gate 的查询、需求更新、维护和审查 |
-| `hooks.py` | hooks | 三个 after_tool：工具结果 → 证据，到期维护，tool 模式附加 Brief |
-| `context.py` | contexts | 每轮工具说明；用户原文 → 任务输入（过滤 `/compass` 管理指令） |
-| `session/` | session | `prepare`、会话实例的登记与查找、主会话判断、共享的输入审计、配置、存储和诊断 |
-| `model.py` | model | 用宿主模型配置完成维护调用 |
-| `middleware/` | middleware | 请求前投递 Brief 并核对送达（`delivery.py`）、采集模型回复（`capture.py`） |
-| `ui/` | ui | `/compass status` 状态弹窗和界面命令 |
-| `shortcuts/compass.md` | — | 文本命令模板，构建时复制到插件根目录 |
+| 位置 | 扩展点 | 第一层文件 | 负责的工作 |
+| --- | --- | --- | --- |
+| `tools.py` | tools | `tools.yaml` | 四个工具：参数 → Gate 的查询、需求更新、维护和审查 |
+| `hooks.py` | hooks | `hooks.yaml` | 三个 after_tool：工具结果 → 证据，到期维护，tool 模式附加 Brief |
+| `context.py` | contexts | `contexts.yaml` | 每轮工具说明；用户原文 → 任务输入（过滤 `/compass` 管理指令） |
+| `session/` | session | `session.yaml` | `prepare`、会话实例的登记与查找、主会话判断、共享的输入审计、配置、存储和诊断 |
+| `model.py` | model | `model.yaml` | 用宿主模型配置完成维护调用 |
+| `middleware/` | middleware | `middleware.yaml` | 请求前投递 Brief 并核对送达（`delivery.py`）、采集模型回复（`capture.py`） |
+| `ui/` | ui | `ui.yaml` | `/compass status` 状态弹窗和界面命令 |
+| `shortcuts/compass.md` | — | — | 文本命令模板，构建时复制到插件根目录 |
 
 `credentials.py` 和 `migrate.py` 是可单独运行的命令模块，保留原有启动路径。`credentials.key_file_template` 生成的密钥命令按文件路径启动助手（`python -I <credentials.py 的绝对路径> <密钥文件>`），因此在源码和插件包里都能运行，也不会为读取密钥而加载整个插件；以前写成 `python -I -m compass.adapters.icode.credentials` 的配置，在装有 `compass` 源码包的环境里仍可用。只给测试用的独立评测后端（原 `headless/`）已移到开发仓库的测试目录，不再随插件发布。成员目录按 Compass 实现职责组织。指导文档 §4.1 定义包级组件目录，§4.2 定义 manifest 的声明方式。
 

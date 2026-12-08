@@ -3,7 +3,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from ..claims.models import WEAK_COVERAGE_LEVELS, ClaimRecord, RequirementCoverage
+from .models import WEAK_COVERAGE_LEVELS, ClaimRecord, RequirementCoverage
 
 
 def is_weak_coverage(coverage: RequirementCoverage | None, claims: Mapping[str, ClaimRecord]) -> bool:

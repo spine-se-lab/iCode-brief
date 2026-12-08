@@ -4,11 +4,11 @@ import re
 
 from rich.text import Text
 
-from ....briefing.freshness import evidence_status
-from ....briefing.policy import weak_requirements
-from ....briefing.render import attention_lines, claim_legend, claim_source_label, requirement_legend, tension_lines
-from ....claims.models import ClaimSnapshot
-from ....task_contract.extraction import requirement_entries
+from ...implementation.briefing.freshness import evidence_status
+from ...implementation.briefing.policy import weak_requirements
+from ...implementation.briefing.render import attention_lines, claim_legend, claim_source_label, requirement_legend, tension_lines
+from ...implementation.claims.models import ClaimSnapshot
+from ...implementation.task_contract.extraction import requirement_entries
 
 from .details import DetailEntry
 

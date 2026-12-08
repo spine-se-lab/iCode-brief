@@ -25,7 +25,7 @@ from chrys.kernel.middleware import (
 )
 from chrys.service.agent_middleware.events.hook_dispatch import get_call_id
 from chrys.service.agent_middleware.injection import InjectionMiddleware
-from ....gate.controller import CompassGate
+from ...implementation.gate.controller import CompassGate
 
 logger = logging.getLogger(__name__)
 

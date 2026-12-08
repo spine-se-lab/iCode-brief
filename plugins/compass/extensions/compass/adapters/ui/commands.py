@@ -7,13 +7,13 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from ....briefing.render import render_active_brief
-from ....claims.models import ClaimSnapshot, parse_claims
-from ....evidence.models import EvidenceRecord, parse_evidence
-from ....gate.controller import STATE
-from ....state import STATE_KEY, decode_state
-from ....task_contract.extraction import requirement_entries
-from ....task_contract.models import GoalState, parse_goal_state
+from ...implementation.briefing.render import render_active_brief
+from ...implementation.claims.models import ClaimSnapshot, parse_claims
+from ...implementation.evidence.models import EvidenceRecord, parse_evidence
+from ...implementation.gate.controller import STATE
+from ...implementation.state import STATE_KEY, decode_state
+from ...implementation.task_contract.extraction import requirement_entries
+from ...implementation.task_contract.models import GoalState, parse_goal_state
 
 if TYPE_CHECKING:
     from ..session.tool_session import ToolCompass

@@ -16,8 +16,8 @@ from chrys.app.tui.widgets.chrome.commands import SlashCommandDef
 from chrys.foundation.i18n import msg
 from chrys.foundation.i18n.formatting import format_message
 from chrys.service.extensions import EXTENSION_DATA_DIR_NAME
-from ....adapters.icode.ui.commands import brief_history, maintain, status_snapshot
-from ....adapters.icode.session.tool_session import ToolCompass, command_session
+from .commands import brief_history, maintain, status_snapshot
+from ..session.tool_session import ToolCompass, command_session
 
 from .brief_text import brief_text
 from .status import CompassStatusDialog, literal, text

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 
-from ..evaluation.budget import MAX_CALLS
-from ..evaluation.records import InvalidCompassRun, RunBackend, TurnResult
+from .budget import MAX_CALLS
+from .records import InvalidCompassRun, RunBackend, TurnResult
 
 from .prompts import CHECK_FINAL, CHECK_HELD
 from .run_state import RunState

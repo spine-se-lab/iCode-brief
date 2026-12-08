@@ -1,0 +1,2 @@
+# Model point: how Compass makes its own maintenance calls with the session's model profile.
+call: adapters.model:SelectedModel

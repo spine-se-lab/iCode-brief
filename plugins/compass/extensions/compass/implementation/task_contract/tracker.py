@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import asyncio
 
-from ..task_contract.models import GoalState, parse_goal_state, serialize_goal_state
+from .models import GoalState, parse_goal_state, serialize_goal_state
 
 
 class GoalTracker:

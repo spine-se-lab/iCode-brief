@@ -17,8 +17,8 @@ from typing import TYPE_CHECKING, Any, Final
 from uuid import uuid4
 
 from ..briefing.render import render_active_brief_with_actions
-from ..claims.coverage import CoverageRetraction, is_weak_coverage
-from ..claims.models import (
+from .coverage import CoverageRetraction, is_weak_coverage
+from .models import (
     CLAIM_KINDS,
     MAX_CLAIM_STATEMENT_LENGTH,
     ClaimSnapshot,
@@ -28,7 +28,7 @@ from ..claims.models import (
     parse_evidence_id,
     parse_requirement_check,
 )
-from ..claims.store import (
+from .store import (
     ClaimAugment,
     ClaimCommitError,
     ClaimConflict,

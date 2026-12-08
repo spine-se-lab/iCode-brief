@@ -2,8 +2,8 @@
 
 from dataclasses import dataclass
 
-from ..evidence.actions import normalize_path, phase_name
-from ..evidence.models import EvidenceRecord
+from .actions import normalize_path, phase_name
+from .models import EvidenceRecord
 
 
 @dataclass(frozen=True, slots=True)

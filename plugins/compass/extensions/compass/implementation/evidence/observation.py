@@ -6,7 +6,7 @@ import asyncio
 import json
 from dataclasses import dataclass, field
 
-from ..evidence.actions import (
+from .actions import (
     classify_shell,
     contains_test_attempt,
     inspect_action,
@@ -14,7 +14,7 @@ from ..evidence.actions import (
     is_test_command,
     pipefail_test_stage,
 )
-from ..evidence.models import EvidenceKind, evidence_excerpt
+from .models import EvidenceKind, evidence_excerpt
 
 _MAX_RAW_CAPTURE_CHARS = 4000
 

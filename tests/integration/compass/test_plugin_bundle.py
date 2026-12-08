@@ -41,8 +41,9 @@ SOURCE = Path(__file__).resolve().parents[3] / "plugins/compass"
 TASK = "Return an empty list for empty input."
 
 
-def implementation(module: str):
-    return importlib.import_module(f"{ENTRY}.implementation.{module}")
+def part(module: str):
+    """A module of the plugin component: adapters.* (second layer) or implementation.* (core)."""
+    return importlib.import_module(f"{ENTRY}.{module}")
 
 
 def installed_root() -> Path:
@@ -62,25 +63,33 @@ def test_installed_package_is_the_plugin_source():
     assert files(installed_root()) == files(SOURCE)
 
 
-def test_registration_follows_the_manifest():
+def test_registration_follows_the_extension_point_files():
     entry = importlib.import_module(ENTRY)
-    manifest = yaml.safe_load((installed_root() / "icode.plugin.yaml").read_text(encoding="utf-8"))
-    points = manifest["x-compass-integration"]["entrypoints"]
+    root = installed_root()
+    manifest = yaml.safe_load((root / "icode.plugin.yaml").read_text(encoding="utf-8"))
+    table = manifest["x-compass-integration"]["extension_points"]
+    points = {name: yaml.safe_load((root / path).read_text(encoding="utf-8")) for name, path in table.items()}
     exports = manifest["components"]["extension/compass"]["exports"]["tools"]
-    assert [t.name for t in entry.extension.tools] == list(points["tools"]) == exports
+    tools = points["tools"]["tools"]
+    assert [t.name for t in entry.extension.tools] == list(tools) == exports
     assert [(t.requires_approval, t.max_result_tokens) for t in entry.extension.tools] == [
-        (spec["requires_approval"], spec["max_result_tokens"]) for spec in points["tools"].values()
+        (spec["requires_approval"], spec["max_result_tokens"]) for spec in tools.values()
     ]
-    assert [c.name for c in entry.extension.contexts] == list(points["contexts"])
-    assert [(h.name, h.timeout) for h in entry.extension.after_tool_hooks] == [
-        (spec["call"].rsplit(":", 1)[1], float(spec.get("timeout", 10))) for spec in points["hooks"]["after_tool"]
+    assert [c.name for c in entry.extension.contexts] == list(points["contexts"]["contexts"])
+    assert [(h.func.__module__, h.name, h.timeout) for h in entry.extension.after_tool_hooks] == [
+        (f"{ENTRY}.{spec['call'].split(':')[0]}", spec["call"].rsplit(":", 1)[1], float(spec.get("timeout", 10)))
+        for spec in points["hooks"]["after_tool"]
     ]
     assert set(entry.prepare.keywords) == {"model_factory", "delivery_factory", "capture_factory"}
+    # Second layer beside the core.
+    assert (root / "extensions/compass/adapters").is_dir() and not (
+        root / "extensions/compass/implementation/adapters"
+    ).exists()
 
 
 @pytest.mark.asyncio
 async def test_scripted_session_records_evidence_maintains_and_delivers_the_brief(tmp_path, monkeypatch):
-    ModelReply = implementation("ports").ModelReply
+    ModelReply = part("implementation.ports").ModelReply
     maintenance: list[str] = []
 
     async def maintain(self, *, system_prompt, user_prompt, response_schema, max_output_tokens, timeout_seconds):
@@ -134,7 +143,7 @@ async def test_scripted_session_records_evidence_maintains_and_delivers_the_brie
         ]
     )
     _patch_runtime(monkeypatch, [client], [read_file])
-    monkeypatch.setattr(implementation("adapters.icode.model").SelectedModel, "complete", maintain)
+    monkeypatch.setattr(part("adapters.model").SelectedModel, "complete", maintain)
     monkeypatch.setattr(TurnBindings, "_BACKOFF_SCHEDULE", (0,))
     settings, models = _make_settings_and_models()
     profile = _make_profile()
@@ -151,12 +160,10 @@ async def test_scripted_session_records_evidence_maintains_and_delivers_the_brie
     try:
         final = await host.run_until_final(TASK, timeout=ENGINE_TURN_TIMEOUT)
         directory = host.engine.session_dir / EXTENSION_DATA_DIR_NAME / "compass"
-        runtime = implementation("adapters.icode.session.tool_session").command_session(
-            directory, host.engine.session_id
-        )
+        runtime = part("adapters.session.tool_session").command_session(directory, host.engine.session_id)
         gate = runtime.gate
         evidence = [(e.sequence, e.tool_name) for e in gate.session.evidence.snapshot()]
-        delivery = gate.state()[implementation("gate.controller").STATE]["delivery"]
+        delivery = gate.state()[part("implementation.gate.controller").STATE]["delivery"]
         marker = f"compass:{host.engine.session_id}:"
     finally:
         await host.shutdown()
@@ -177,9 +184,9 @@ async def test_scripted_session_records_evidence_maintains_and_delivers_the_brie
 
 @pytest.mark.asyncio
 async def test_tui_registers_and_opens_compass_status_from_the_plugin_entry(tmp_path, monkeypatch):
-    command = implementation("adapters.icode.ui.command")
-    commands = implementation("adapters.icode.ui.commands")
-    status = implementation("adapters.icode.ui.status")
+    command = part("adapters.ui.command")
+    commands = part("adapters.ui.commands")
+    status = part("adapters.ui.status")
     snapshot = commands.CompassStatus(
         goal="Current goal",
         contracts=(),
@@ -218,7 +225,7 @@ async def test_tui_registers_and_opens_compass_status_from_the_plugin_entry(tmp_
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform == "win32", reason="the helper requires an owner-only (0600) POSIX key file")
 async def test_packaged_credential_command_reads_the_key(tmp_path):
-    credentials = implementation("adapters.icode.credentials")
+    credentials = part("adapters.credentials")
     key = tmp_path / "key"
     key.write_text("plugin-key-marker", encoding="utf-8")
     key.chmod(0o600)

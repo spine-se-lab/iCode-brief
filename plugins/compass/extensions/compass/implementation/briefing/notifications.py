@@ -3,7 +3,7 @@
 from copy import deepcopy
 from hashlib import sha256
 
-from ..briefing.policy import weak_requirements
+from .policy import weak_requirements
 
 
 class BriefNotifications:

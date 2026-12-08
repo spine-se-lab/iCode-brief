@@ -17,7 +17,7 @@ from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.foundation.platform.paths import resolve_workspace_path
 from chrys.foundation.tool_result_metadata import result_text_exit_code
 from chrys.orchestration.invoker.origin import current_invocation_origin
-from ...evidence.observation import ToolObservation
+from ..implementation.evidence.observation import ToolObservation
 
 from .session.scope import is_non_main_invocation
 from .session.tool_session import tool_session

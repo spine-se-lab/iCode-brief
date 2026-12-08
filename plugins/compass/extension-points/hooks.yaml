@@ -1,0 +1,7 @@
+# Hook point: what runs after every tool call. The list order is the run order:
+# record the result, then maintain when due, then (tool delivery mode) append the Brief.
+after_tool:
+  - call: adapters.hooks:observe_execution
+  - call: adapters.hooks:maintain_after_execution
+    timeout: 250
+  - call: adapters.hooks:deliver_after_execution

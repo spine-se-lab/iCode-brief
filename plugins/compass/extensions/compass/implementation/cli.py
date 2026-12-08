@@ -10,7 +10,7 @@ import sys
 from importlib.resources import files
 from pathlib import Path
 
-from .adapters.icode.session.storage import Artifacts
+from ..adapters.session.storage import Artifacts
 from .provenance import dump
 
 

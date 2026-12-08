@@ -8,7 +8,7 @@ import asyncio
 import logging
 from pathlib import Path
 
-from ..evidence.models import (
+from .models import (
     MAX_EVIDENCE_EXCERPT_LENGTH,
     MAX_EVIDENCE_FILE_LENGTH,
     MAX_EVIDENCE_FILES,

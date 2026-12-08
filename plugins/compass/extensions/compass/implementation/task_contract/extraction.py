@@ -13,7 +13,7 @@ from typing import Any, Final, Literal
 
 from ..model_calls.policy import CallSettings, ModelCallError, ResponseSchemaError, structured_call
 from ..ports import MaintenanceModel
-from ..task_contract.models import (
+from .models import (
     GoalConclusion,
     GoalState,
 )

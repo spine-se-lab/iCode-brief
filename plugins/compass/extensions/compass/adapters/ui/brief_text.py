@@ -7,7 +7,7 @@ import re
 from rich.text import Text
 
 from chrys.app.tui.util.source_text import sanitize_source_text
-from ....briefing.render import claim_legend, requirement_legend
+from ...implementation.briefing.render import claim_legend, requirement_legend
 
 _SECTIONS = (
     "How to read this Brief",
