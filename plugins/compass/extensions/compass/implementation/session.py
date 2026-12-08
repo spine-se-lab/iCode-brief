@@ -25,10 +25,11 @@ from .briefing.render import (
 )
 from .claims.inspection import ClaimInspector
 from .claims.maintenance import ClaimMaintenance
-from .claims.models import evidence_id
+from .claims.models import evidence_id, statement_excerpt
 from .claims.store import ClaimDelta, ClaimStore
 from .conversation.statements import StatementBuffer
 from .events import BriefUpdated, ClaimsUpdated, EvidenceUpdated, GoalUpdated, MaintenanceStatusUpdated
+from .evidence.actions import is_test_attempt, is_test_command
 from .evidence.observation import ToolObservation, record_observation
 from .evidence.tracker import EvidenceTracker
 from .gate.maintenance import MaintenanceStatus, MaintenanceTriggerConfig, MaintenanceTriggerState
@@ -41,6 +42,76 @@ logger = logging.getLogger(__name__)
 # Tests and errors coalesce over this many evidence steps. With 3, 0.2.20 iCode
 # trials ran one maintenance per 4-6 tool steps and produced 125-425 claims each.
 _URGENT_STEPS = 8
+
+
+def _review_unverified(snapshot, requirements, evidence):
+    """Explain the Brief's ! rows without altering evidence, coverage or completion."""
+    records = {evidence_id(e.sequence): e for e in evidence}
+    active = set(snapshot.state.active_ids)
+    observations = {}
+    for claim in snapshot.claims:
+        if claim.id not in active or claim.kind != "observation" or claim.superseded_by or claim.assumes_external_provision:
+            continue
+        for ref in claim.evidence_refs:
+            e = records.get(ref)
+            if not e:
+                continue
+            # A compound edit may end in a real test pipeline. Its bounded target
+            # can omit that last command (ABS E-099); the recorded input retains it.
+            cmd = (e.action_input or e.target).strip()
+            last = cmd.splitlines()[-1] if cmd else ""
+            attempt = e.kind == "test" or e.action_class in {"test", "new_test"} or (
+                e.tool_kind == "shell" and is_test_attempt(last)
+            )
+            if not attempt and e.action_class not in {"self_script", "reproduce"}:
+                continue
+            if claim.needs_refresh:
+                reason = "stale_check"
+            elif e.outcome == "error":
+                reason = "check_error"
+            elif attempt and (e.exit_code is None or (
+                e.tool_kind == "shell" and e.action_class not in {"test", "new_test"} and not is_test_command(e.target)
+            )):
+                reason = "runner_status_unknown"
+            else:
+                reason = "limited_check"
+            rank = (not claim.needs_refresh, e.sequence, claim.created_step, claim.id)
+            if claim.id not in observations or rank > observations[claim.id][0]:
+                observations[claim.id] = rank, reason, claim, ref, last
+
+    groups = {}
+    for identity, _ in requirements:
+        coverage = snapshot.state.requirement_coverage.get(identity)
+        if coverage and coverage.level not in {"none", "stated", "self_check"}:
+            continue
+        best = max((observations[c] for c in coverage.claim_ids if c in observations),
+                   key=lambda row: row[0], default=None) if coverage else None
+        reason, cid, ref = (best[1], best[2].id, best[3]) if best else ("no_linked_check", "", "")
+        key = reason, cid, ref
+        if key not in groups:
+            row = {"items": [], "reason": reason}
+            if best:
+                row.update(claim=cid, evidence=ref, recorded_observation=statement_excerpt(best[2].statement, 320))
+                if reason == "runner_status_unknown" and is_test_attempt(best[4]):
+                    row["attempted_command"] = statement_excerpt(best[4], 240)
+            groups[key] = row
+        groups[key]["items"].append(identity)
+    if not groups:
+        return {}
+    steps = {
+        "stale_check": "Inspect the cited check and subsequent edits. Reuse a later same-condition result or rerun only the affected case on the final code.",
+        "runner_status_unknown": "Inspect the original command and output. Run the focused test directly and capture the runner's own exit status if no later same-condition result does so.",
+        "limited_check": "Compare the cited input and observed output with each linked clause. Check only the missing condition, or cite existing same-condition evidence.",
+        "check_error": "Inspect the error and input. Check that same condition on the final code and record the result.",
+        "no_linked_check": "No scoped execution is identified in the linked observations. Inspect the requirement for existing evidence before choosing the smallest check of its condition.",
+    }
+    return {
+        "instructions": "Before submitting, inspect the listed requirement or constraint IDs with the cited Claim and Evidence IDs. "
+        "For any ! you leave unchecked, give its ID, why you are skipping it, what was checked and what remains unverified. "
+        "Group items only if the reason and remaining condition apply to each. A reason does not close an item.",
+        "next_step_by_reason": {reason: steps[reason] for reason in steps if any(k[0] == reason for k in groups)},
+        "groups": list(groups.values()),
+    }
 
 
 def _session_activity(method):
@@ -308,7 +379,10 @@ class CompassSession:
             refs = [ref for ref in coverage.claim_ids if ref in active] if coverage else []
             used.update(refs)
             requirements.append({"id": identity, "requirement": content, "claim_ids": refs})
+        tracker = getattr(self, "evidence", None)
+        unverified = _review_unverified(snapshot, requirement_entries(self.goals.snapshot()), tracker.snapshot() if tracker else ())
         return {
+            **({"remaining_bang_review": unverified} if unverified else {}),
             "requirements": requirements,
             "comparison_history": [
                 {

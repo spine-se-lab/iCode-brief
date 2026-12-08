@@ -9,18 +9,19 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from weakref import WeakValueDictionary
 
-from chrys.extensions import ToolCall, ToolContext, ToolError, ToolResult, TurnContext
+from chrys.extensions import ToolContext, ToolError, TurnContext
 from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.orchestration.invoker.origin import current_invocation_origin
 from ....gate.controller import STATE as STATE
 from ....gate.controller import CompassGate, GateError
 from ....provenance import dump
 
+from ..context import capture_user_input
 from .config import load_brief_options
-from ..host.delivery import CompassBriefDeliveryMiddleware
+from ..middleware.delivery import CompassBriefDeliveryMiddleware
 from .diagnostics import MaintenanceDiagnostics
-from ..host.information import InformationInput
-from .interactive_model import SelectedModel
+from .information import InformationInput
+from ..model import SelectedModel
 from .storage import Artifacts
 
 if TYPE_CHECKING:
@@ -57,7 +58,10 @@ class ToolCompass:
         *,
         session_id: str | None,
         extension_id: str = "compass",
+        model_factory: Callable[..., SelectedModel] = SelectedModel,
+        delivery_factory: Callable[..., CompassBriefDeliveryMiddleware] = CompassBriefDeliveryMiddleware,
     ) -> None:
+        """*model_factory* and *delivery_factory* are what the manifest names; the defaults serve direct tests."""
         if directory is None:
             raise ValueError("Compass requires a persistent session directory")
         self.directory = directory
@@ -69,7 +73,7 @@ class ToolCompass:
             headers = {}
         secrets = [profile.api_key, *(headers.values() if isinstance(headers, dict) else ())]
         self.diagnostics = MaintenanceDiagnostics(directory, self._diagnostic_state, secrets)
-        self.model = SelectedModel(profile, report_usage, self.diagnostics)
+        self.model = model_factory(profile, report_usage, self.diagnostics)
         self.artifacts = Artifacts()
         options = load_brief_options()
         delivery_mode = options.pop("delivery_mode")
@@ -83,7 +87,7 @@ class ToolCompass:
             events=self.diagnostics,
             **options,
         )
-        self.delivery = CompassBriefDeliveryMiddleware(self.gate, current_invocation_origin.get, mode=delivery_mode)
+        self.delivery = delivery_factory(self.gate, current_invocation_origin.get, mode=delivery_mode)
         self.information = InformationInput(self.gate, self.artifacts, self.model.profile, extension_id=extension_id)
         self.closed = False
         self._previous: ToolCompass | None = None
@@ -110,17 +114,14 @@ class ToolCompass:
         """Bind capture to this main build only; context runs before tool invocation scope."""
 
         async def capture(context: TurnContext) -> str | None:
-            self.information.user_input(context.prompt, origin(), context)
+            capture_user_input(self.information, context.prompt, origin(), context)
             return await callback(context)
 
         return capture
 
     def capture_user_input(self, text: str, origin: InvocationOrigin) -> None:
         """Keep host-supplied original text, once per native user turn (including retries)."""
-        self.information.user_input(text, origin)
-
-    async def observe(self, call: ToolCall, result: ToolResult) -> None:
-        self.information.tool_result(call, result, current_invocation_origin.get())
+        capture_user_input(self.information, text, origin)
 
     async def inspect(self, refs: list[str]) -> str:
         try:

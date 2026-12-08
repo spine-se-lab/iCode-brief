@@ -336,6 +336,15 @@ def classify_shell(
         mutation_command,
     ):
         return "change"
+    # An inline script that writes files and launches nothing is an edit, not a
+    # behavior check. ponytail: text heuristic; a script that exercises code
+    # in-process after writing a fixture is under-counted as a change.
+    if (
+        check_attempt
+        and re.search(r"\.write_(?:text|bytes)\(|\bopen\([^)\n]*,\s*['\"][wa]|\bwriteFileSync\(", command)
+        and not re.search(r"\bsubprocess\b|\bos\.(?:system|popen|exec)|\bchild_process\b|\b(?:exec|spawn)Sync\(", command)
+    ):
+        return "change"
     test_command = is_test_command(command)
     # Only test-looking edits count: changing production code must not turn
     # the repository tests that cover it into candidate-authored ones.

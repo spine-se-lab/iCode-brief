@@ -458,8 +458,10 @@ class CompassGate:
                     "Check affected paths after the latest edit; a passing self-written test covers only its exercised case. "
                     "For each priority check, cite the same-condition Evidence and contract basis or explicitly report it unverified. Receiving this review, committing, or replacing a Claim does not resolve it. Fix confirmed problems or state what remains unresolved. Weak coverage is not proof of a defect, "
                     "and an empty review list is not proof of completion. This advisory review does not block submission. "
-                    'Use inspect_compass_brief(["maintenance"]) for rejected updates and '
-                    'inspect_compass_brief(["failure_review"]) for complete historical failed checks.'
+                    "For an unclear priority check, pass its R-ID and linked C-ID together to inspect_compass_brief; "
+                    "open a linked E-ID if the input or output matters."
+                    + (' Use inspect_compass_brief(["maintenance"]) for unresolved rejected updates.' if error == "partial_delta" else "")
+                    + (' Use inspect_compass_brief(["failure_review"]) for the original failed checks.' if failures else "")
                 ),
                 "failure_review_guidance": COMPLETION_REVIEW if failures else "",
             }

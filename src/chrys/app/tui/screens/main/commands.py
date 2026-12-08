@@ -910,8 +910,8 @@ class MainSlashCommandRegistry:
         from chrys.app.tui.widgets.workflow.text import COMMAND
 
         try:
-            from icode_compass_bundle.extensions.compass.implementation.adapters.icode.tui.command import command_definitions
-        except ImportError:  # Compass is an optional package.
+            from icode_compass_bundle.extensions.compass import command_definitions
+        except ImportError, ValueError:  # Compass is optional; a manifest that cannot load leaves it unavailable.
             command_definitions = None
 
         self._slash_commands = [

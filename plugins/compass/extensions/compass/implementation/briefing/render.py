@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Final
 
@@ -145,6 +146,7 @@ def render_active_brief_with_actions(
     open_loops = open_loop_reminder(
         snapshot,
         requirement_entries(goal),
+        evidence=evidence,
         current_step=current_step if current_step is not None else (evidence[-1].sequence if evidence else None),
     )
     if brief_budget_chars is None:
@@ -507,8 +509,56 @@ def _append_requirement_section(
         )
 
 
-def open_loop_reminder(snapshot, requirements, *, current_step=None) -> str:
+def _scope_to_inspect(snapshot, requirements, evidence) -> str:
+    """Show one actual comparison before review; absence from one check is not a defect."""
+    if not evidence or not snapshot.state.requirement_checks:
+        return ""
+    requirements = dict(requirements)
+    claims = {c.id: c for c in snapshot.claims if c.id in snapshot.state.active_ids
+              and not c.needs_refresh and not c.superseded_by}
+    records = {evidence_id(e.sequence): e for e in evidence}
+    checks = [c for c in snapshot.state.requirement_checks
+              if c.requirement_id.startswith("R") and c.requirement_text == requirements.get(c.requirement_id)
+              and c.claim_id in claims and claims[c.claim_id].statement == c.claim_statement]
+    answered = {}
+    for check in checks:
+        for question, ref, _, _ in check.question_resolutions:
+            if ref in records and ref in claims[check.claim_id].evidence_refs:
+                key = check.requirement_id, question
+                answered[key] = max(answered.get(key, 0), records[ref].sequence)
+    for check in sorted(checks, key=lambda c: c.checked_sequence, reverse=True):
+        claim = claims[check.claim_id]
+        refs = [ref for ref in claim.evidence_refs if ref in records and
+                (records[ref].kind == "test" or records[ref].action_class in {"test", "new_test", "self_script", "reproduce"})]
+        if claim.kind != "observation" or not refs:
+            continue
+        for clause, question in check.questions:
+            if answered.get((check.requirement_id, question), 0) > dict(check.question_sequences).get(question, check.checked_sequence):
+                continue
+            # Require a quoted scope from this comparison. Merely linking two IDs
+            # (e.g. source-depth enforcement and bare-name resolution) is insufficient.
+            quote = next((q for req, q, rel in check.items if req == clause and q and rel == "reading_differs"), "")
+            if not quote:
+                quote = next((q for _, q, rel in check.items if rel == "same" and q), "")
+            if not quote:
+                continue
+            ref = max(refs, key=lambda r: records[r].sequence)
+            lookup = json.dumps([check.requirement_id, claim.id, ref])
+            return (
+                "OPEN LOOPS — weak support:\n"
+                f"Recorded check ({claim.id}): {statement_excerpt(' '.join(quote.split()), 240)}\n"
+                f"Still unverified ({check.requirement_id}): {' '.join(question.split())}\n"
+                f"Before running another check, inspect_compass_brief({lookup}). "
+                "Compare the recorded input and result; test only the condition still missing."
+            )
+    return ""
+
+
+def open_loop_reminder(snapshot, requirements, *, current_step=None, evidence=()) -> str:
     """A short index into overdue weak support; original rows remain inspectable."""
+    scoped = _scope_to_inspect(snapshot, requirements, evidence)
+    if scoped:
+        return scoped
     active = {item.id: item for item in snapshot.claims if item.id in snapshot.state.active_ids}
     refs: list[str] = []
     for _, identity, _, _ in weak_requirements(snapshot, requirements, current_step=current_step, minimum_age=11):
@@ -543,7 +593,9 @@ def open_loop_reminder(snapshot, requirements, *, current_step=None) -> str:
             verb = "has" if len(group) == 1 else "have"
             reason = f"{verb} weak evidence for more than 10 steps."
         lines.append(f"- [{', '.join(group)}] {reason}")
-    lines.append("You can consider to enhance their evidence.")
+    # The first Claim, when present immediately after R, was selected from that R's links.
+    first = refs[:2] if len(refs) > 1 and refs[1].startswith("C-") else refs[:1]
+    lines.append(f"If this affects your next check, inspect the recorded scope first: inspect_compass_brief({json.dumps(first)}).")
     return "\n".join(lines)
 
 
@@ -551,9 +603,16 @@ def append_before_open_loops(body: str, section: str) -> str:
     """Keep the generated ID-only footer below delivery-only failure details."""
     prefix, separator, footer = body.rpartition("\n\nOPEN LOOPS — weak support:\n")
     if separator and re.fullmatch(
+        r"Recorded check \(C-\d{3,}\): [^\n]+\nStill unverified \(R\d+\): [^\n]+\n"
+        r'Before running another check, inspect_compass_brief\(\["R\d+", "C-\d{3,}", "E-\d{3,}"\]\)\. '
+        r"Compare the recorded input and result; test only the condition still missing\.", footer
+    ):
+        return prefix + section + separator + footer
+    if separator and re.fullmatch(
         r"Suggest to deep look:\n"
         r"(?:- \[(?:[RK]\d+|C-\d{3,})(?:, (?:[RK]\d+|C-\d{3,})){0,4}\] [^\n]+\n){1,3}"
-        r"You can consider to enhance their evidence\.",
+        r"(?:You can consider to enhance their evidence\.|If this affects your next check, inspect the recorded scope first: "
+        r'inspect_compass_brief\(\["R\d+"(?:, "C-\d{3,}")?\]\)\.)',
         footer,
     ):
         return prefix + section + separator + footer

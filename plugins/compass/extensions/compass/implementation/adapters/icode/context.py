@@ -1,0 +1,88 @@
+"""Context point: the per-turn tool guide and the user's original text.
+
+iCode calls compass_tools at the start of each turn. prepare wraps it so the
+turn's original user text reaches capture_user_input first. Exact, installed
+prompt-shortcut operations stay out of task extraction (task_input).
+"""
+
+from __future__ import annotations
+
+import re
+from functools import cache
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from chrys.extensions import TurnContext
+from chrys.foundation.models.invocations import InvocationOrigin
+
+from .session.scope import is_non_main_invocation
+
+if TYPE_CHECKING:
+    from .session.information import InformationInput
+
+
+async def compass_tools(ctx: TurnContext) -> str | None:
+    if is_non_main_invocation():
+        return None
+    return (
+        "Use inspect_compass_brief(refs) to look up Goal, Requirement, Constraint, Claim or Evidence by ID; "
+        "when deciding what to test next, look up the relevant R-ID and linked C-ID together if the summary leaves coverage unclear. "
+        "For coding tasks, call update_compass_requirements() when Goal/Requirements/Constraints are missing, "
+        "when the user adds or changes requirements, or when new repository findings could change them; "
+        "do not repeat it without new relevant input or merely because editing has started or continued. "
+        "Call update_compass_brief() after new evidence; when a Compass Brief exists, call review_compass_brief() "
+        "after final tests and before committing/submitting a patch or reporting completion; review first refreshes "
+        "pending evidence itself, so no separate update call is needed just before it, and it skips if no Brief exists; "
+        "treat its reminders as advisory, inspect unresolved IDs and compare final code and tests with the original requirements, "
+        "accounting for each failure_review Evidence ID in the final answer with same-condition retest evidence or an explicit unverified result, and justifying changed assertions against the original contract; "
+        "it processes all pending evidence and refreshes outdated requirements from captured user text, "
+        "ordinary tool results also trigger maintenance when due, and the Brief is delivered before the next model request within the configured character budget; inspect IDs for full records."
+    )
+
+
+def capture_user_input(
+    information: InformationInput,
+    text: str,
+    origin: InvocationOrigin | None,
+    context: TurnContext | None = None,
+) -> None:
+    origin = information.check_origin(origin, context)
+    task_text = task_input(text)
+    if task_text is not None:
+        information.gate.capture_user_input(origin.invocation_id, task_text)
+    information.record(
+        "turn_context" if context is not None else "bound_user_input",
+        origin,
+        context=information.context_facts(context) if context is not None else None,
+        prompt=text,
+        model=information.model_identity,
+    )
+
+
+@cache
+def _template_prefix() -> str:
+    source = (Path(__file__).parent / "shortcuts" / "compass.md").read_text(encoding="utf-8")
+    body = source.split("---", 2)[2].strip()
+    return body.removesuffix("$ARGUMENTS")
+
+
+def task_input(text: str) -> str | None:
+    """Unknown or edited prompts stay intact; only the exact shipped template is recognized."""
+    prefix = _template_prefix()
+    if not text.startswith(prefix):
+        return text
+    argument = text[len(prefix) :].strip()
+    if re.fullmatch(r"update\s+goal(?:\s+(.*))?", argument, re.DOTALL):
+        parts = argument.split(None, 2)
+        return parts[2] if len(parts) == 3 else None
+    # This is only a task-input guard, not a command executor. The Markdown
+    # prompt and agent handle the operation; ambiguous user text is preserved.
+    if not argument or re.fullmatch(
+        r"status|goal|claim(?:\s+C-\d+)?|update(?:\s+brief)?|"
+        r"check(?:\s+(?:(?:requirement|constraint|claim)\s+)?"
+        r"(?:goal|brief|claims|claim|[RK]-?\d+|[CE]-\d+)"
+        r"(?:\s+(?:goal|[RK]-?\d+|[CE]-\d+))*)?",
+        argument,
+    ):
+        return None
+    return text

@@ -17,7 +17,7 @@ from chrys.app.tui.screens.dialogs.base import BaseDialog
 from chrys.app.tui.util.source_text import sanitize_source_text
 from chrys.foundation.i18n import MessageDef, msg
 from chrys.foundation.i18n.formatting import format_message
-from ....adapters.icode.tui.commands import CompassStatus
+from ....adapters.icode.ui.commands import CompassStatus
 
 from .details import DetailEntry, DetailLauncher, DetailScreen, EntryList
 from .presentation import brief_entries, section_legend

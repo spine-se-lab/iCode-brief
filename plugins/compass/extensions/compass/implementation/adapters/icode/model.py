@@ -12,10 +12,10 @@ from chrys.kernel import Message
 from chrys.service.llm.clients import create_client
 from chrys.service.llm.one_shot import get_final_response
 from chrys.service.profiles.models.options import effective_chat_options
-from ....ports import ModelReply
-from ....provenance import dump
+from ...ports import ModelReply
+from ...provenance import dump
 
-from .diagnostics import MaintenanceDiagnostics
+from .session.diagnostics import MaintenanceDiagnostics
 
 if TYPE_CHECKING:
     from chrys.service.profiles.models.schema import ModelProfile
