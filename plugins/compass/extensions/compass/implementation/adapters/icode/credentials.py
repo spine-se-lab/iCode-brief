@@ -23,9 +23,11 @@ def read_key(path: Path) -> str:
 
 
 def key_file_template(path: Path) -> str:
-    # Isolated Python ignores repository/PYTHONPATH shadowing. The installed
-    # package revalidates owner-only permissions on every credential refresh.
-    command = shlex.join([sys.executable, "-I", "-m", "compass.adapters.icode.credentials", str(path.absolute())])
+    # Isolated Python ignores repository/PYTHONPATH shadowing. The helper runs by
+    # its own file path, so the command holds wherever Compass is installed (the
+    # source tree or a plugin package under any name) and never imports the
+    # plugin package; it revalidates owner-only permissions on every refresh.
+    command = shlex.join([sys.executable, "-I", str(Path(__file__).resolve()), str(path.absolute())])
     command = command.replace("{{", "{{{{").replace("}}", "}}}}")
     return "{{!" + command + "}}"
 

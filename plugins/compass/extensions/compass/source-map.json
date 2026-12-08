@@ -20,8 +20,8 @@
     "bundle_sha256": "16a03a8b518f558b8c9b9a32e70e9622d067673112d1cc93b790b949a7bc6a0e"
   },
   "adapters/icode/credentials.py": {
-    "source_sha256": "1449b01f0fd5512dc873971fde44f25e69944adf17cef766af337eaa6f09085b",
-    "bundle_sha256": "1449b01f0fd5512dc873971fde44f25e69944adf17cef766af337eaa6f09085b"
+    "source_sha256": "90145e4249514545c62a5fd9778cffeb9721edfb63654081fb604adc1de8948e",
+    "bundle_sha256": "90145e4249514545c62a5fd9778cffeb9721edfb63654081fb604adc1de8948e"
   },
   "adapters/icode/hooks.py": {
     "source_sha256": "c1e0beb95efac0a2466a7770d34191c9af1420ffb09e5160463465e818d4eb20",

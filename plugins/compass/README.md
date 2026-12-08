@@ -43,7 +43,7 @@
 | `ui/` | ui | `/compass status` 状态弹窗和界面命令 |
 | `shortcuts/compass.md` | — | 文本命令模板，构建时复制到插件根目录 |
 
-`credentials.py` 和 `migrate.py` 是可单独运行的命令模块，保留原有启动路径：用户模型配置里的密钥命令写的是 `python -I -m compass.adapters.icode.credentials`。只给测试用的独立评测后端（原 `headless/`）已移到开发仓库的测试目录，不再随插件发布。成员目录按 Compass 实现职责组织。指导文档 §4.1 定义包级组件目录，§4.2 定义 manifest 的声明方式。
+`credentials.py` 和 `migrate.py` 是可单独运行的命令模块，保留原有启动路径。`credentials.key_file_template` 生成的密钥命令按文件路径启动助手（`python -I <credentials.py 的绝对路径> <密钥文件>`），因此在源码和插件包里都能运行，也不会为读取密钥而加载整个插件；以前写成 `python -I -m compass.adapters.icode.credentials` 的配置，在装有 `compass` 源码包的环境里仍可用。只给测试用的独立评测后端（原 `headless/`）已移到开发仓库的测试目录，不再随插件发布。成员目录按 Compass 实现职责组织。指导文档 §4.1 定义包级组件目录，§4.2 定义 manifest 的声明方式。
 
 ## 可以加载文件，不等于宿主已自动接通
 
