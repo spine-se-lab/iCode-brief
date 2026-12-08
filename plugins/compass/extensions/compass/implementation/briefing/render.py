@@ -71,7 +71,9 @@ def _claims_intro(snapshot: ClaimSnapshot, shown: int, labels=(), *, compact=Fal
 
 def requirement_legend(levels=(), *, compact=False) -> str:
     return (
-        "Legend (also used below): ! = no strong evidence recorded; ? = limited support. "
+        "Legend (also used below): ! = no strong evidence recorded; "
+        "~ = test support recorded, but the code changed after that test (rerun it on the final code); "
+        "? = limited support. "
         "Parenthesized C-IDs link related claims, not necessarily proof of completion. "
         'Use inspect_compass_brief(["R1"]) to inspect a requirement and its linked claims.\n'
         "Unmarked = current repository-original test backing; these markers do not certify completion."
@@ -481,10 +483,25 @@ def evidence_freshness(snapshot: ClaimSnapshot, evidence: tuple[EvidenceRecord, 
     return f"Evidence recorded: {recorded}; Steps since last reminder: {since}."
 
 
-def _coverage_marker(coverage: RequirementCoverage) -> str:
+def _coverage_marker(coverage: RequirementCoverage, claims: dict[str, ClaimRecord] | None = None) -> str:
+    """No marker, ``?`` or ``!``; ``~`` is a ``!`` whose only test support went stale after a later edit.
+
+    Coverage already ignores stale Claims. ``~`` tells the agent that rerunning a test it already ran on
+    the final code would lift the row, which ``!`` (nothing usable recorded) does not.
+    """
     if coverage.level == "repo_test":
         return ""
-    return "? " if coverage.level in {"repo", "new_test"} else "! "
+    if coverage.level in {"repo", "new_test"}:
+        return "? "
+    stale_test = any(
+        (record := (claims or {}).get(claim_id)) is not None
+        and record.needs_refresh
+        and record.grounding in {"repo_test", "new_test"}
+        and record.kind != "activity"
+        and not record.assumes_external_provision
+        for claim_id in coverage.claim_ids
+    )
+    return "~ " if stale_test else "! "
 
 
 def _append_requirement_section(
@@ -501,11 +518,12 @@ def _append_requirement_section(
     lines.extend(("", title))
     if show_legend:
         lines.append(requirement_legend())
+    claims = {item.id: item for item in snapshot.claims}
     for requirement_id, content in items:
         coverage = snapshot.state.requirement_coverage.get(requirement_id, RequirementCoverage())
         identifiers = f" ({', '.join(coverage.claim_ids)})" if coverage.claim_ids else ""
         lines.append(
-            f"  {_coverage_marker(coverage)}{requirement_id}: {_requirement_digest(content, content_chars)}{identifiers}"
+            f"  {_coverage_marker(coverage, claims)}{requirement_id}: {_requirement_digest(content, content_chars)}{identifiers}"
         )
 
 
@@ -514,12 +532,20 @@ def _scope_to_inspect(snapshot, requirements, evidence) -> str:
     if not evidence or not snapshot.state.requirement_checks:
         return ""
     requirements = dict(requirements)
-    claims = {c.id: c for c in snapshot.claims if c.id in snapshot.state.active_ids
-              and not c.needs_refresh and not c.superseded_by}
+    claims = {
+        c.id: c
+        for c in snapshot.claims
+        if c.id in snapshot.state.active_ids and not c.needs_refresh and not c.superseded_by
+    }
     records = {evidence_id(e.sequence): e for e in evidence}
-    checks = [c for c in snapshot.state.requirement_checks
-              if c.requirement_id.startswith("R") and c.requirement_text == requirements.get(c.requirement_id)
-              and c.claim_id in claims and claims[c.claim_id].statement == c.claim_statement]
+    checks = [
+        c
+        for c in snapshot.state.requirement_checks
+        if c.requirement_id.startswith("R")
+        and c.requirement_text == requirements.get(c.requirement_id)
+        and c.claim_id in claims
+        and claims[c.claim_id].statement == c.claim_statement
+    ]
     answered = {}
     for check in checks:
         for question, ref, _, _ in check.question_resolutions:
@@ -528,12 +554,21 @@ def _scope_to_inspect(snapshot, requirements, evidence) -> str:
                 answered[key] = max(answered.get(key, 0), records[ref].sequence)
     for check in sorted(checks, key=lambda c: c.checked_sequence, reverse=True):
         claim = claims[check.claim_id]
-        refs = [ref for ref in claim.evidence_refs if ref in records and
-                (records[ref].kind == "test" or records[ref].action_class in {"test", "new_test", "self_script", "reproduce"})]
+        refs = [
+            ref
+            for ref in claim.evidence_refs
+            if ref in records
+            and (
+                records[ref].kind == "test"
+                or records[ref].action_class in {"test", "new_test", "self_script", "reproduce"}
+            )
+        ]
         if claim.kind != "observation" or not refs:
             continue
         for clause, question in check.questions:
-            if answered.get((check.requirement_id, question), 0) > dict(check.question_sequences).get(question, check.checked_sequence):
+            if answered.get((check.requirement_id, question), 0) > dict(check.question_sequences).get(
+                question, check.checked_sequence
+            ):
                 continue
             # Require a quoted scope from this comparison. Merely linking two IDs
             # (e.g. source-depth enforcement and bare-name resolution) is insufficient.
@@ -595,7 +630,9 @@ def open_loop_reminder(snapshot, requirements, *, current_step=None, evidence=()
         lines.append(f"- [{', '.join(group)}] {reason}")
     # The first Claim, when present immediately after R, was selected from that R's links.
     first = refs[:2] if len(refs) > 1 and refs[1].startswith("C-") else refs[:1]
-    lines.append(f"If this affects your next check, inspect the recorded scope first: inspect_compass_brief({json.dumps(first)}).")
+    lines.append(
+        f"If this affects your next check, inspect the recorded scope first: inspect_compass_brief({json.dumps(first)})."
+    )
     return "\n".join(lines)
 
 
@@ -605,7 +642,8 @@ def append_before_open_loops(body: str, section: str) -> str:
     if separator and re.fullmatch(
         r"Recorded check \(C-\d{3,}\): [^\n]+\nStill unverified \(R\d+\): [^\n]+\n"
         r'Before running another check, inspect_compass_brief\(\["R\d+", "C-\d{3,}", "E-\d{3,}"\]\)\. '
-        r"Compare the recorded input and result; test only the condition still missing\.", footer
+        r"Compare the recorded input and result; test only the condition still missing\.",
+        footer,
     ):
         return prefix + section + separator + footer
     if separator and re.fullmatch(
@@ -927,7 +965,7 @@ def _render_minimal_brief(
         rows = []
         for requirement_id, content in items:
             coverage = snapshot.state.requirement_coverage.get(requirement_id, RequirementCoverage())
-            row = f"{_coverage_marker(coverage)}{requirement_id}:"
+            row = f"{_coverage_marker(coverage, {item.id: item for item in snapshot.claims})}{requirement_id}:"
             # Behavioral requirement wording often carries exact output keys
             # that must remain visible.  On the ID-only fallback, retain that
             # bounded R prose while K rows remain traceable by their complete

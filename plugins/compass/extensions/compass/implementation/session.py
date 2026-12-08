@@ -57,13 +57,13 @@ REVIEW_GUIDANCE = (
 _OPEN_REASONS = ("check_error", "stale_check", "runner_status_unknown", "limited_check", "no_linked_check")
 
 
-def _marker(coverage) -> str:
-    """The Brief's own ! or ? for a requirement; empty when it carries no marker."""
-    return _coverage_marker(coverage or RequirementCoverage()).strip()
+def _marker(coverage, claims) -> str:
+    """The Brief's own !, ~ or ? for a requirement; empty when it carries no marker."""
+    return _coverage_marker(coverage or RequirementCoverage(), claims).strip()
 
 
 def _review_unverified(snapshot, requirements, evidence, limit=8):
-    """Explain the Brief's ! and ? rows without altering evidence, coverage or completion."""
+    """Explain the Brief's !, ~ and ? rows without altering evidence, coverage or completion."""
     records = {evidence_id(e.sequence): e for e in evidence}
     active = set(snapshot.state.active_ids)
     observations = {}
@@ -112,7 +112,7 @@ def _review_unverified(snapshot, requirements, evidence, limit=8):
     groups = {}
     for identity, _ in requirements:
         coverage = snapshot.state.requirement_coverage.get(identity)
-        marker = _marker(coverage)
+        marker = _marker(coverage, {claim.id: claim for claim in snapshot.claims})
         if not marker:
             continue
         best = (
@@ -141,12 +141,13 @@ def _review_unverified(snapshot, requirements, evidence, limit=8):
         "check_error": "Inspect the error and input. Check that same condition on the final code and record the result.",
         "no_linked_check": "No scoped execution is identified in the linked observations. Inspect the requirement for existing evidence before choosing the smallest check of its condition.",
     }
-    # ! before ?, then the reason a single focused check is most likely to settle.
-    ordered = sorted(groups, key=lambda k: (k[0] != "!", _OPEN_REASONS.index(k[1])))
+    # ! and ~ before ?, then the reason a single focused check is most likely to settle.
+    ordered = sorted(groups, key=lambda k: (k[0] == "?", _OPEN_REASONS.index(k[1])))
     shown = ordered[:limit]
     return {
         "instructions": "A closing maintenance pass already re-read the stale Claims; these requirements or constraints "
-        "are still marked ! (no strong evidence) or ? (limited support). Resolve each within the remaining budget: "
+        "are still marked ! (no strong evidence), ~ (a test supported it before a later edit; rerun it) or "
+        "? (limited support). Resolve each within the remaining budget: "
         "inspect the ID with the cited Claim and Evidence, then run the missing check or cite existing same-condition "
         "evidence. For every item you leave open, state in the final answer its ID, why you are leaving it, what was "
         "checked and what remains unverified. "
@@ -453,10 +454,14 @@ class CompassSession:
         }
 
     def closing_focus(self) -> tuple[str, ...]:
-        """Requirements and constraints the Brief still marks ! or ?."""
-        coverage = self._current_claims().state.requirement_coverage
+        """Requirements and constraints the Brief still marks !, ~ or ?."""
+        snapshot = self._current_claims()
+        claims = {claim.id: claim for claim in snapshot.claims}
+        coverage = snapshot.state.requirement_coverage
         return tuple(
-            identity for identity, _ in requirement_entries(self.goals.snapshot()) if _marker(coverage.get(identity))
+            identity
+            for identity, _ in requirement_entries(self.goals.snapshot())
+            if _marker(coverage.get(identity), claims)
         )
 
     def closing_due(self, *, seen: int = 0) -> bool:
@@ -464,7 +469,7 @@ class CompassSession:
         return closing_has_work(self.claims.snapshot(), self.closing_focus(), self.evidence.snapshot(), seen=seen)
 
     def open_items(self) -> dict:
-        """Why each remaining ! or ? is there, bounded for the final review; adds no model call or evidence."""
+        """Why each remaining !, ~ or ? is there, bounded for the final review; adds no model call or evidence."""
         return _review_unverified(
             self._current_claims(), requirement_entries(self.goals.snapshot()), self.evidence.snapshot()
         )

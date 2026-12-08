@@ -493,7 +493,7 @@ class CompassGate:
                     + "Start with priority_checks: these are recorded comparison limits, not established defects. "
                     "Inspect other linked Claims and original Evidence; check each condition if still unverified, "
                     "or cite the supporting result. "
-                    "open_items lists what the Brief still marks ! or ? after a closing maintenance pass re-read the stale Claims; "
+                    "open_items lists what the Brief still marks !, ~ or ? after a closing maintenance pass re-read the stale Claims; "
                     "resolve each item, or name its ID and your reason for leaving it in the final answer. "
                     'Use inspect_compass_brief(["contract_review"]) only if you need the full requirement/claim comparison records. '
                     "Before committing/submitting the patch or reporting completion, inspect the listed IDs "
