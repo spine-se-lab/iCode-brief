@@ -41,16 +41,18 @@ groups:
         extensions: [extension/compass]
 x-compass-integration:
   status: author-preview
-  # First layer: one YAML file per extension point, relative to this plugin root.
-  # Each file names the adapter function that point calls; the extension entry
-  # reads them and registers everything, so nothing registers outside these files.
+  # First layer: one folder and one YAML file per extension point, relative to
+  # this plugin root. Each file names the adapter function that point calls; the
+  # extension entry reads them and registers everything, so nothing registers
+  # outside these files. They are Compass extension-point definitions, not iCode
+  # native hook or model files: none is declared as a hook/ or model/ component.
   extension_points:
-    tools: extension-points/tools.yaml
-    hooks: extension-points/hooks.yaml
-    contexts: extension-points/contexts.yaml
-    session: extension-points/session.yaml
-    model: extension-points/model.yaml
-    middleware: extension-points/middleware.yaml
-    ui: extension-points/ui.yaml
+    tools: tools/compass.yaml
+    hooks: hooks/compass.yaml
+    contexts: contexts/compass.yaml
+    session: session/compass.yaml
+    model: model/compass.yaml
+    middleware: middleware/compass.yaml
+    ui: ui/compass.yaml
   # Points iCode has no public seam for yet; each file says what the host must wire.
   requires_host_wiring: [session, middleware, ui]

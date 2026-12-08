@@ -1,6 +1,6 @@
 """Tool point: the four Compass tools the main-session model calls.
 
-They are plain functions; the plugin's extension-points/tools.yaml names them
+They are plain functions; the plugin's tools/compass.yaml names them
 and registry.load registers them. Briefs and ID lookups are lossless, so that
 file gives every tool max_result_tokens: 0, the host's opt-out from its default
 result ceiling.

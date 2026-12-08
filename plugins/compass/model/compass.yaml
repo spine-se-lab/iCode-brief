@@ -1,2 +1,3 @@
+# Compass extension-point definition, not an iCode model profile.
 # Model point: how Compass makes its own maintenance calls with the session's model profile.
 call: adapters.model:SelectedModel

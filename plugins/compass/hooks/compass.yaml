@@ -1,3 +1,4 @@
+# Compass extension-point definition (in-process Python hooks), not an iCode native hook file.
 # Hook point: what runs after every tool call. The list order is the run order:
 # record the result, then maintain when due, then (tool delivery mode) append the Brief.
 after_tool:

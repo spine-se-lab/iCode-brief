@@ -2,7 +2,7 @@
 
 Nothing else in Compass registers with iCode. ``load`` reads the plugin manifest
 (``icode.plugin.yaml``), follows ``x-compass-integration.extension_points`` to one
-YAML file per point, imports each named function and registers it in file order.
+folder and one YAML file per point (``tools/compass.yaml``, ``hooks/compass.yaml``, …), imports each named function and registers it in file order.
 A manifest or point file that is incomplete, names an unknown key or a function
 that does not exist, or disagrees with ``components.extension/compass.exports``
 fails the whole load: iCode then reports the extension unavailable instead of
@@ -152,7 +152,7 @@ def load(root: Path) -> Entry:
     extension = Extension()
     tools = _mapping(points["tools"]["tools"], "tools")
     if list(tools) != exports:
-        raise ManifestError("tools.yaml must list the exported tools, in the same order")
+        raise ManifestError("The tools point file must list the exported tools, in the same order")
     for name, value in tools.items():
         spec = _spec(value, f"tools.{name}", frozenset({"requires_approval", "max_result_tokens"}))
         options = {key: spec[key] for key in ("requires_approval", "max_result_tokens") if key in spec}
@@ -162,7 +162,7 @@ def load(root: Path) -> Entry:
         extension.context(name=name, **{k: spec[k] for k in ("timeout",) if k in spec})(resolve(spec["call"]))
     hooks = points["hooks"]["after_tool"]
     if not isinstance(hooks, list):
-        raise ManifestError("hooks.yaml after_tool must be a list")
+        raise ManifestError("The hooks point file's after_tool must be a list")
     for index, value in enumerate(hooks):
         spec = _spec(value, f"after_tool[{index}]", frozenset({"timeout"}))
         extension.after_tool(**{k: spec[k] for k in ("timeout",) if k in spec})(resolve(spec["call"]))
