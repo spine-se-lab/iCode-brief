@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from .actions import (
     classify_shell,
@@ -13,6 +13,7 @@ from .actions import (
     is_test_attempt,
     is_test_command,
     pipefail_test_stage,
+    split_trailing_check,
 )
 from .models import EvidenceKind, evidence_excerpt
 
@@ -37,6 +38,25 @@ class ToolObservation:
 
 
 async def record_observation(tracker, observation: ToolObservation):
+    """Record one completed tool call; an edit-then-check script is the edit, then the check."""
+    args = observation.arguments
+    key = next((name for name in ("cmd", "command", "script") if isinstance(args.get(name), str)), "")
+    if observation.tool_kind == "shell" and key:
+        errored = observation.failed or observation.exit_code not in (None, 0)
+        edit, check = split_trailing_check(args[key], succeeded=not errored)
+        if edit:
+            # The script's status and output belong to its last line, the check.
+            await _record(
+                tracker,
+                replace(
+                    observation, arguments={**args, key: edit}, result="", failed=False, exit_code=None, action_input=""
+                ),
+            )
+            observation = replace(observation, arguments={**args, key: check}, action_input="")
+    return await _record(tracker, observation)
+
+
+async def _record(tracker, observation: ToolObservation):
     args = observation.arguments
     tool_name, tool_kind = observation.tool_name, observation.tool_kind
     result, exit_code = observation.result, observation.exit_code
@@ -51,13 +71,10 @@ async def record_observation(tracker, observation: ToolObservation):
         # reaches the tracker; git still sees it as untracked or modified.
         modified_paths |= await _git_dirty_paths(observation.working_dir)
     proven_stage = pipefail_test_stage(command) if observation.shell_pipefail and exit_code == 0 and not errored else ""
-    shell_class = (
-        classify_shell(command, created_paths=created_paths, modified_paths=modified_paths)
-        if tool_kind == "shell"
-        else ""
-    )
+    paths = {"created_paths": created_paths, "modified_paths": modified_paths, "working_dir": observation.working_dir}
+    shell_class = classify_shell(command, **paths) if tool_kind == "shell" else ""
     if proven_stage and shell_class == "other":
-        shell_class = classify_shell(proven_stage, created_paths=created_paths, modified_paths=modified_paths)
+        shell_class = classify_shell(proven_stage, **paths)
     kind = _classify(tool_kind, shell_class, errored=errored)
     unverified_test_attempt = bool(
         command and not proven_stage and not is_test_command(command) and contains_test_attempt(command)
@@ -73,8 +90,7 @@ async def record_observation(tracker, observation: ToolObservation):
         args,
         result,
         succeeded=not errored,
-        created_paths=created_paths,
-        modified_paths=modified_paths,
+        **paths,
     )
     summary = _summary(tool_name, kind, target, facts.files, shell_class=shell_class)
     if unverified_test_attempt:

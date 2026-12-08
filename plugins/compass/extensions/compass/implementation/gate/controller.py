@@ -15,7 +15,7 @@ from .maintenance import MaintenanceTriggerDecision
 from ..persistence.session_store import SessionStore
 from ..ports import EventSink, MaintenanceModel, SessionArtifactStore
 from ..provenance import dump
-from ..session import CompassSession
+from ..session import REVIEW_GUIDANCE, CompassSession
 from ..task_contract.extraction import requirement_entries
 
 STATE = "compass_tools"
@@ -238,19 +238,41 @@ class CompassGate:
         async with self.lock:
             session = await self.ready()
             await self.flush_observations(session)
-            if refs == ["maintenance"]:
-                return dump(
-                    {
-                        "maintenance_rejections": session.claims.snapshot().state.maintenance_rejections,
-                        "recovery_attempts": self.state()[STATE].get("maintenance_recovery_attempts", {}),
-                        "recovery_limit_per_operation": 2,
-                    }
-                )
-            if refs == ["failure_review"]:
-                return dump(
-                    {"failure_review": failed_check_reviews(session.claims.snapshot(), session.evidence.snapshot())}
-                )
-            return await session.inspect(refs)
+            keyed = {
+                "maintenance": lambda: {
+                    "maintenance_rejections": session.claims.snapshot().state.maintenance_rejections,
+                    "recovery_attempts": self.state()[STATE].get("maintenance_recovery_attempts", {}),
+                    "recovery_limit_per_operation": 2,
+                },
+                "failure_review": lambda: {
+                    "failure_review": failed_check_reviews(session.claims.snapshot(), session.evidence.snapshot())
+                },
+                # The full comparison records; a review returns only what is still open.
+                "contract_review": lambda: {"contract_review": session.review_requirements()},
+            }
+            # Keywords and IDs combine in one call, each answered once.
+            refs = list(dict.fromkeys(refs))
+            sections = [dump(keyed[ref]()) for ref in refs if ref in keyed]
+            rest = [ref for ref in refs if ref not in keyed]
+            searches: tuple[str, ...] = ()
+            if rest or not sections:
+                sections.append(await session.inspect(rest))
+                searches = session.last_searches
+            result = "\n\n".join(sections)
+            # One row per lookup: when it came and what kind it was.
+            evidence = session.evidence.snapshot()
+            self.state()[STATE]["inspections"] = [
+                *self.state()[STATE].get("inspections", [])[-49:],
+                {
+                    "evidence_seq": evidence[-1].sequence if evidence else 0,
+                    "refs": len(refs),
+                    "keywords": [ref for ref in refs if ref in keyed],
+                    "searches": list(searches),
+                    "chars": len(result),
+                },
+            ]
+            self.save()
+            return result
 
     @staticmethod
     def requirements_missing(session: CompassSession) -> bool:
@@ -406,11 +428,29 @@ class CompassGate:
                     "reminder": "Compass maintenance did not commit a fresh Brief; the saved Brief may be outdated. "
                     "Retry maintenance or report that final review remains unverified.",
                 }
+            closing, ran = await self._closing_review(session)
+            if ran and "error" not in closing:
+                error = session.maintenance_status().error
             state = session.claims.snapshot().state
             latest = self.latest_brief()
             failures = outcome["failure_review"]
             pending_steps = sum(item.sequence > state.processed_evidence_seq for item in session.evidence.snapshot())
             priority = list(session.review_checks())
+            open_items = session.open_items()
+            # One row per review call: when it came, and what the closing pass left for the agent.
+            self.state()[STATE]["reviews"] = [
+                *self.state()[STATE].get("reviews", [])[-19:],
+                {
+                    "evidence_seq": outcome["latest_evidence_seq"],
+                    "revision": state.revision,
+                    "closing_ran": ran,
+                    "open_before": closing["open_before"],
+                    "open_after": closing["open_after"],
+                    "groups_returned": len(open_items.get("groups", ())),
+                    "items_omitted": open_items.get("omitted_items", 0),
+                },
+            ]
+            self.save()
             if failures and len(priority) < 5:
                 refs = ", ".join(item["evidence_id"] for item in failures[:3])
                 priority.append(
@@ -432,7 +472,9 @@ class CompassGate:
                 "pending_evidence_steps": pending_steps,
                 "priority_checks": priority,
                 "review_items": review_items,
-                "contract_review": session.review_requirements(),
+                "closing_maintenance": {key: value for key, value in closing.items() if key != "key"},
+                "open_items": open_items,
+                "review_guidance": REVIEW_GUIDANCE,
                 "failure_evidence_ids": [item["evidence_id"] for item in failures],
                 "pending_maintenance_items": sum(
                     not item.get("resolved_revision") for item in state.maintenance_rejections
@@ -451,7 +493,9 @@ class CompassGate:
                     + "Start with priority_checks: these are recorded comparison limits, not established defects. "
                     "Inspect other linked Claims and original Evidence; check each condition if still unverified, "
                     "or cite the supporting result. "
-                    "Use contract_review to compare full clauses with the related observations; it is not a completion verdict. "
+                    "open_items lists what the Brief still marks ! or ? after a closing maintenance pass re-read the stale Claims; "
+                    "resolve each item, or name its ID and your reason for leaving it in the final answer. "
+                    'Use inspect_compass_brief(["contract_review"]) only if you need the full requirement/claim comparison records. '
                     "Before committing/submitting the patch or reporting completion, inspect the listed IDs "
                     "against the latest Brief; check concrete failures and unverified public behavior within the remaining budget. "
                     "Derive expected results from the original requirements and repository contract, not the implementation. "
@@ -460,14 +504,63 @@ class CompassGate:
                     "and an empty review list is not proof of completion. This advisory review does not block submission. "
                     "For an unclear priority check, pass its R-ID and linked C-ID together to inspect_compass_brief; "
                     "open a linked E-ID if the input or output matters."
-                    + (' Use inspect_compass_brief(["maintenance"]) for unresolved rejected updates.' if error == "partial_delta" else "")
-                    + (' Use inspect_compass_brief(["failure_review"]) for the original failed checks.' if failures else "")
+                    + (
+                        ' Use inspect_compass_brief(["maintenance"]) for unresolved rejected updates.'
+                        if error == "partial_delta"
+                        else ""
+                    )
+                    + (
+                        ' Use inspect_compass_brief(["failure_review"]) for the original failed checks.'
+                        if failures
+                        else ""
+                    )
                 ),
                 "failure_review_guidance": COMPLETION_REVIEW if failures else "",
             }
 
+    async def _closing_review(self, session: CompassSession) -> tuple[dict[str, Any], bool]:
+        """One more maintenance window for what the Brief still marks weak, before the agent sees it.
+
+        The ordinary window only folds in new evidence. This one re-reads the stale Claims of
+        the weak requirements against checks recorded after the latest change, so the agent is
+        handed what is really open instead of our own unfinished bookkeeping. The result is
+        reused while the ledger and the evidence are unchanged; returns it and whether it ran now.
+        """
+
+        def key() -> list[int]:
+            return [
+                session.claims.snapshot().state.revision,
+                max((item.sequence for item in session.evidence.snapshot()), default=0),
+            ]
+
+        saved = self.state()[STATE].get("closing_review")
+        if saved and saved["key"] == key():
+            return saved, False
+        focus = session.closing_focus()
+        row: dict[str, Any] = {"open_before": len(focus)}
+        if focus:
+            before = key()[0]
+            try:
+                await session.maintain(phase=self.phase, reassess_requirements=True, closing_focus=focus)
+            except Exception as exc:
+                # Cancellation still propagates. The ordinary refresh above stands on its own.
+                row["error"] = type(exc).__name__
+            else:
+                status = session.maintenance_status().error
+                if status not in {"", "partial_delta"}:
+                    row["error"] = status
+            if key()[0] > before:
+                self.queue_brief(session)
+        row.update(open_after=len(session.closing_focus()), key=key())
+        self.state()[STATE]["closing_review"] = row
+        return row, bool(focus)
+
     async def finish_turn(self) -> dict[str, Any] | None:
-        """Persist a tail snapshot; this is not delivery or a further agent run."""
+        """Persist a tail snapshot and finish our own bookkeeping; this is not delivery or a further agent run.
+
+        The agent may edit and re-check after its last review, or never review. The closing pass
+        then runs here, so the saved Brief does not keep markers a recorded later check answers.
+        """
         async with self.lock:
             session = await self.ready()
             await self.flush_observations(session)
@@ -475,12 +568,23 @@ class CompassGate:
                 return None
             state = session.claims.snapshot().state
             latest = max((item.sequence for item in session.evidence.snapshot()), default=0)
-            if latest <= state.processed_evidence_seq:
-                return None
-            # Do not retry an already failed window merely because the turn ended.
-            if not state.last_maintenance_ok and latest <= state.last_maintenance_attempt_step:
-                return None
-            return await self._update_brief(session, flush_pending=True, stage_end=True)
+            outcome = None
+            if latest > state.processed_evidence_seq:
+                # Do not retry an already failed window merely because the turn ended.
+                if not state.last_maintenance_ok and latest <= state.last_maintenance_attempt_step:
+                    return None
+                outcome = await self._update_brief(session, flush_pending=True, stage_end=True)
+                if outcome["maintenance_error"] not in {"", "partial_delta"}:
+                    return outcome
+            saved = self.state()[STATE]
+            if session.closing_due(seen=(saved.get("closing_review") or {"key": [0, 0]})["key"][1]):
+                closing, _ = await self._closing_review(session)
+                saved["turn_closings"] = [
+                    *saved.get("turn_closings", [])[-19:],
+                    {"evidence_seq": latest, **{key: value for key, value in closing.items() if key != "key"}},
+                ]
+                self.save()
+            return outcome
 
     async def _recover_rejections(self, session: CompassSession) -> None:
         """One repair batch per refresh, at most two attempts per operation key.

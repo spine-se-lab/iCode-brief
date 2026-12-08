@@ -1460,7 +1460,14 @@ def _is_repository_test(evidence: EvidenceRecord) -> bool:
     # necessarily a repository test runner.
     if evidence.tool_kind == KIND_SHELL:
         if evidence.action_class == "test":
-            return not evidence.target or is_test_command(evidence.target) or _recorded_test_pipeline(evidence)
+            # The target is whitespace-compacted; a multi-line ``set -e`` script parses only as
+            # recorded, and only when its excerpt kept every line.
+            return (
+                not evidence.target
+                or is_test_command(evidence.target)
+                or ("[... output omitted ...]" not in evidence.action_input and is_test_command(evidence.action_input))
+                or _recorded_test_pipeline(evidence)
+            )
         return not evidence.action_class and is_test_command(evidence.target)
     # Sessions written before tool-kind and action-class provenance existed
     # can retain repo-test grounding, but only when their target parses as an

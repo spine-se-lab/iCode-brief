@@ -55,6 +55,34 @@ _GIT_RESTORE_RE: Final[re.Pattern[str]] = re.compile(
 )
 _DELETE_RE: Final[re.Pattern[str]] = re.compile(r"(?:^|[\s;&|])rm\s+([^|;&>\n]*)")
 _SHELL_ASSIGNMENT_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
+_HEREDOC_RE: Final[re.Pattern[str]] = re.compile(r"(?<!<)<<(?!<)-?\s*['\"]?(\w+)")
+_ERREXIT_RE: Final[re.Pattern[str]] = re.compile(r"set\s+-[a-z]*e[a-z]*(?:\s+(?:-o\s+)?pipefail)?")
+# A line that can skip later lines, opens a block or continues onto the next line.
+_SCRIPT_CONTROL_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:^|[;&|])\s*(?:(?:if|then|else|elif|fi|for|while|until|do|done|case|esac|function|exit|exec|return|trap|eval|source)\b"
+    r"|[{}(]|\.\s)|\bset\s+\+|\w\(\)|[|&({\\]\s*$"
+)
+_SHELL_WORD: Final[str] = r"\"[^\"\n]*\"|'[^'\n]*'|[^\s;&|<>()\"']+"
+_WRITE_TARGET_RE: Final[re.Pattern[str]] = re.compile(rf"(?<![0-9>])(?:1)?>>?\s*({_SHELL_WORD})")
+# A redirection, or a file utility with its arguments, in the order they run.
+_FILE_OP_RE: Final[re.Pattern[str]] = re.compile(
+    rf"(?<![0-9>])(?:1)?>>?\s*({_SHELL_WORD})"
+    rf"|(?:^|(?<=[\s;&|(]))(rm|cp|mv|touch|cd|sed\s+-i\S*)((?:[ \t]+(?:{_SHELL_WORD}))+)"
+)
+_TEMP_VAR_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:^|[;&\n(])\s*(?:export\s+)?([A-Za-z_]\w*)=\"?(\$\(mktemp\b[^)\n]*\)|/tmp/|/var/tmp/)"
+)
+_TEMP_ROOTS: Final[tuple[str, ...]] = ("/tmp/", "/var/tmp/")
+# Builtins that change how the rest of a command line runs or whether it runs.
+_SHELL_STATE_BUILTINS: Final[frozenset[str]] = frozenset(
+    {".", "alias", "eval", "exec", "exit", "export", "return", "set", "shopt", "source", "trap", "unset"}
+)
+_COMMIT_MESSAGE_RE: Final[re.Pattern[str]] = re.compile(
+    r"(\bgit\s+commit\b[^;&|\n]*?\s-\w*m\s*)(\"(?:[^\"\\]|\\.)+\"|'[^']+')", re.DOTALL
+)
+_FILE_UTILITY_RE: Final[re.Pattern[str]] = re.compile(
+    r"cat|cd|chmod|cp|echo|export|false|head|ls|mkdir|mktemp|mv|printf|pwd|rm|set|sleep|tail|touch|true|wc"
+)
 _PYTHON_EXECUTABLE_RE: Final[re.Pattern[str]] = re.compile(r"python(?:\d+(?:\.\d+)*)?")
 _ALWAYS_TEST_RUNNERS: Final[frozenset[str]] = frozenset(
     {
@@ -202,6 +230,7 @@ def inspect_action(
     succeeded: bool,
     created_paths: frozenset[str] = frozenset(),
     modified_paths: frozenset[str] = frozenset(),
+    working_dir: str = "",
 ) -> ActionFacts:
     """Extract only facts justified by a completed action and visible output."""
     if not succeeded:
@@ -244,7 +273,9 @@ def inspect_action(
             )
         return ActionFacts(files=files)
 
-    category = classify_shell(command, created_paths=created_paths, modified_paths=modified_paths)
+    category = classify_shell(
+        command, created_paths=created_paths, modified_paths=modified_paths, working_dir=working_dir
+    )
     command_files = extract_files(command)
     if category == "read":
         line_range = extract_read_range(command)
@@ -265,14 +296,14 @@ def inspect_action(
         result_files = tuple(normalize_path(item) for item in _RESULT_FILE_RE.findall(result))
         return ActionFacts(files=_dedupe([*command_files, *result_files]))
 
+    created = _dedupe(
+        [
+            *(normalize_path(match) for match in _REDIRECT_RE.findall(command)),
+            *(normalize_path(match) for match in _COPY_DEST_RE.findall(command)),
+            *(normalize_path(match) for match in _TOUCH_RE.findall(command)),
+        ]
+    )
     if category == "change":
-        created = _dedupe(
-            [
-                *(normalize_path(match) for match in _REDIRECT_RE.findall(command)),
-                *(normalize_path(match) for match in _COPY_DEST_RE.findall(command)),
-                *(normalize_path(match) for match in _TOUCH_RE.findall(command)),
-            ]
-        )
         deleted = extract_deleted_files(command)
         changed = _dedupe(
             [
@@ -299,7 +330,9 @@ def inspect_action(
         "reproduce",
         "other",
     }
-    return ActionFacts(files=command_files, opaque_write=opaque)
+    # A check may write its own fixtures or log outside the repository; a later
+    # run of such a file is still candidate-authored.
+    return ActionFacts(files=command_files, opaque_write=opaque, creation_candidates=created)
 
 
 def classify_shell(
@@ -307,6 +340,7 @@ def classify_shell(
     *,
     created_paths: frozenset[str] = frozenset(),
     modified_paths: frozenset[str] = frozenset(),
+    working_dir: str = "",
 ) -> ActionClass:
     """Classify a shell command for Ledger state updates, first match wins.
 
@@ -316,6 +350,9 @@ def classify_shell(
     agent edited is no more independent than one it wrote from scratch.
     """
     command = _strip_cd_prefixes(command)
+    # A commit message is text, not shell: an arrow or the word "touch" in it writes nothing.
+    while (emptied := _COMMIT_MESSAGE_RE.sub(r'\1""', command)) != command:
+        command = emptied
     if re.search(
         r"\b(?:pip|pip3|conda|mamba|poetry|uv)\s+install|\bapt(?:-get)?\s+install",
         command,
@@ -329,6 +366,14 @@ def classify_shell(
         mutation_command = _REDIRECT_RE.sub(
             lambda match: "" if match.group(1).strip("\"'").endswith(".log") else match.group(0), command
         )
+    # A check that sets up its own fixtures in a temp directory edits nothing in
+    # the repository. Writing there without running anything stays a change.
+    without_temp, temp_written = _without_temp_writes(mutation_command, working_dir=working_dir)
+    if temp_written and _runs_a_program(without_temp):
+        mutation_command = without_temp
+        created_paths = created_paths | frozenset(normalize_path(path) for path in temp_written)
+    else:
+        temp_written = ()
     if re.search(
         r"\bsed\s+-i\b|\bgit\s+(?:apply|am)\b|\bpatch\s+-p\d?\b|"
         r"(?<![0-9>])(?:1)?>>?\s*\S+\.\w+|\b(?:cp|mv|touch)\b|"
@@ -337,12 +382,15 @@ def classify_shell(
     ):
         return "change"
     # An inline script that writes files and launches nothing is an edit, not a
-    # behavior check. ponytail: text heuristic; a script that exercises code
-    # in-process after writing a fixture is under-counted as a change.
+    # behavior check, on whichever line of the command it sits. ponytail: text
+    # heuristic; a script that exercises code in-process after writing a fixture
+    # is under-counted as a change.
     if (
-        check_attempt
+        (check_attempt or temp_written or _HEREDOC_RE.search(command))
         and re.search(r"\.write_(?:text|bytes)\(|\bopen\([^)\n]*,\s*['\"][wa]|\bwriteFileSync\(", command)
-        and not re.search(r"\bsubprocess\b|\bos\.(?:system|popen|exec)|\bchild_process\b|\b(?:exec|spawn)Sync\(", command)
+        and not re.search(
+            r"\bsubprocess\b|\bos\.(?:system|popen|exec)|\bchild_process\b|\b(?:exec|spawn)Sync\(", command
+        )
     ):
         return "change"
     test_command = is_test_command(command)
@@ -355,7 +403,10 @@ def classify_shell(
         for created in session_test_paths
         if _paths_equivalent(script_path, created)
     )
-    named_files = extract_files(command)
+    # Only the test invocations say which tests ran: a file another part of
+    # the command reads must not make a run of candidate-authored tests look
+    # like a run of named repository tests.
+    named_files = extract_files(_test_invocations(command) if test_command else command)
     named_created_paths = tuple(
         created
         for named_path in named_files
@@ -382,7 +433,7 @@ def classify_shell(
         # A filter after a runner is not a source-code read, and its exit code
         # cannot give the upstream test repository-test grounding.
         return "other"
-    if check_attempt:
+    if check_attempt or temp_written:
         return "reproduce"
     if re.search(r"\b(?:cat|head|tail|less|more|nl)\b|\bsed\s+-n\b|\bgit\s+diff\b", command):
         return "read"
@@ -434,6 +485,156 @@ def is_verification_attempt(command: str) -> bool:
             ("run", "build"),
             ("run", "typecheck"),
         }:
+            return True
+    return False
+
+
+def split_trailing_check(command: str, *, succeeded: bool) -> tuple[str, str]:
+    """Split an edit-then-check script into (the edit, the check on its last line).
+
+    One record cannot be both a change and the check that followed it. A
+    script's status is its last line's, so that line is judged on its own.
+    Under ``set -e`` a failure may have stopped before the last line, so a
+    failed script stays whole.
+    """
+    statements = _script_statements(command)
+    if not statements or len(statements[-1]) != 1:
+        return "", command
+    check = statements[-1][0].strip()
+    if not succeeded and any(_ERREXIT_RE.match(statement[0].strip()) for statement in statements):
+        return "", command
+    kind = classify_shell(check)
+    if kind == "change" or (kind not in {"test", "self_script", "reproduce"} and not contains_test_attempt(check)):
+        return "", command
+    edit = "\n".join(line for statement in statements[:-1] for line in statement)
+    return (edit, check) if classify_shell(edit) == "change" else ("", command)
+
+
+def _script_statements(command: str) -> list[list[str]]:
+    """Top-level lines of a multi-line script, each with the heredoc body it feeds.
+
+    Empty when a line could skip later lines, sit inside a block or an open
+    quote: the script's status then says nothing about any single line.
+    """
+    statements: list[list[str]] = []
+    until = ""
+    for line in command.strip().split("\n"):
+        if until:
+            statements[-1].append(line)
+            if line.strip() == until:
+                until = ""
+        elif line.strip() and not line.lstrip().startswith("#"):
+            statements.append([line])
+            if match := _HEREDOC_RE.search(line):
+                until = match.group(1)
+    headers = [statement[0] for statement in statements]
+    try:
+        shlex.split("\n".join(headers))
+    except ValueError:
+        return []
+    if until or len(statements) < 2 or any(_SCRIPT_CONTROL_RE.search(header) for header in headers):
+        return []
+    return statements
+
+
+def _without_temp_writes(command: str, *, working_dir: str = "") -> tuple[str, tuple[str, ...]]:
+    """Remove writes that leave the repository as it was; also return what they wrote.
+
+    A path is temp when it is a literal /tmp path, starts with a variable this
+    same command assigns from ``mktemp`` or a literal /tmp path, or is relative
+    after a line of the command has changed into such a directory. Literal /tmp
+    counts only when the command does not itself run under /tmp. A file the
+    command removes again after writing it counts too: a throwaway test file.
+    ponytail: that assumes the file did not exist before; a tracked file
+    overwritten and then deleted is missed.
+    """
+    literal = not working_dir.startswith(_TEMP_ROOTS)
+    names = frozenset(name for name, value in _TEMP_VAR_RE.findall(command) if literal or value.startswith("$"))
+    written: list[str] = []
+    inside = False  # the script has changed into a temp directory
+    # Paths the command removes. A removal that comes before the write is not
+    # dropped below, so it still makes the command a change.
+    removed: set[str] = set()
+    until = ""
+    for line in command.split("\n"):
+        if until:
+            until = "" if line.strip() == until else until
+            continue
+        if heredoc := _HEREDOC_RE.search(line):
+            until = heredoc.group(1)
+        for match in _FILE_OP_RE.finditer(line):
+            if match[2] == "rm":
+                removed.update(normalize_path(word) for word in match[3].split())
+
+    def temp(path: str) -> bool:
+        if ".." in path or path.startswith("~"):
+            return False
+        if path == "/dev/null" or (literal and path.startswith(_TEMP_ROOTS)):
+            return True
+        if not path.startswith(("/", "$")):
+            return inside
+        match = re.match(r"\$(?:(\w+)|\{(\w+)\})(?:/|$)", path)
+        return match is not None and (match[1] or match[2]) in names
+
+    def scratch(path: str) -> bool:
+        return temp(path) or normalize_path(path) in removed
+
+    def drop(match: re.Match[str]) -> str:
+        nonlocal inside
+        target, verb, arguments = match.groups()
+        if target is not None:
+            path = target.strip("\"'")
+            if not scratch(path):
+                return match[0]
+            if path != "/dev/null":
+                written.append(path)
+            return ""
+        try:
+            paths = [word for word in shlex.split(arguments) if not word.startswith("-")]
+        except ValueError:
+            return match[0]
+        if verb == "cd":
+            # A subshell's ``cd`` ends with it; ``cd -`` (no path left) and ``cd ..`` leave.
+            if "(" not in match.string[: match.start()]:
+                inside = len(paths) == 1 and temp(paths[0])
+            return match[0]
+        if verb == "rm":
+            # Removing temp files, or the throwaway files this command wrote, changes nothing.
+            gone = {normalize_path(path) for path in written}
+            return "" if paths and all(temp(path) or normalize_path(path) in gone for path in paths) else match[0]
+        targets = paths if verb == "touch" else paths[-1:]
+        if not targets or not all(scratch(target) for target in targets):
+            return match[0]
+        written.extend(targets)
+        return ""
+
+    kept: list[str] = []
+    until = ""
+    for line in command.split("\n"):
+        if until:
+            until = "" if line.strip() == until else until
+            continue
+        if line.lstrip().startswith(")"):
+            inside = False  # a subshell ended; its directory change ended with it
+        stripped = _FILE_OP_RE.sub(drop, line)
+        heredoc = _HEREDOC_RE.search(line)
+        if heredoc and stripped != line and not _WRITE_TARGET_RE.search(stripped):
+            until = heredoc.group(1)  # the body is the temp file's content, not shell
+        kept.append(stripped)
+    return "\n".join(kept), tuple(written)
+
+
+def _runs_a_program(command: str) -> bool:
+    """Whether the command executes anything beyond file utilities.
+
+    ponytail: splits on shell punctuation without honouring quotes, so a word
+    after ``;`` inside an echoed string counts as a program; parse stages if
+    that ever matters.
+    """
+    for piece in re.split(r"[\n;&|()]+", command):
+        words = [word for word in piece.split() if not _SHELL_ASSIGNMENT_RE.fullmatch(word)]
+        name = _command_basename(words[0].strip("\"'")) if words else ""
+        if re.match(r"[\w.]", name) and not _FILE_UTILITY_RE.fullmatch(name):
             return True
     return False
 
@@ -550,11 +751,15 @@ def opaque_command_reports_test_failure(command: str, output: str) -> bool:
 
 
 def pipefail_test_stage(command: str) -> str:
-    """Find a single final test pipeline whose zero status proves runner success.
+    """Find the test pipeline whose success a zero status proves.
 
     The caller must independently establish shell pipefail and exit zero. Do
     not inherit pipefail through nested shells or accept status-masking shell
-    control flow. Only harmless preparation may precede the runner.
+    control flow. Under pipefail an ``&&`` chain of pipelines exits zero only
+    when every stage did, so other commands may stand before and after the
+    runner in that chain, as they may for an unpiped ``&&`` chain. A ``;``
+    discards the status before it: only harmless preparation may precede it,
+    and nothing may follow the runner after one.
     """
     operators: list[str] = []
     segments = _status_proving_segments(command, allow_pipes=True, operators=operators)
@@ -567,12 +772,18 @@ def pipefail_test_stage(command: str) -> str:
         if not argv:
             return ""
         name = _command_basename(argv[0])
+        if name in _SHELL_STATE_BUILTINS:
+            return ""  # e.g. ``set +o pipefail`` removes the very guarantee relied on here
         if runner is None and name not in {"bash", "sh", "zsh"} and _argv_is_test(stage, depth=0):
             runner = index
         elif runner is None:
-            if name not in {"cd", "ls", "sync"} or index >= len(operators) or operators[index] not in {";", "&&"}:
+            joined = operators[index] if index < len(operators) else ""
+            if joined not in {"&&", "|"} and (joined != ";" or name not in {"cd", "ls", "sync"}):
                 return ""
-        elif name not in {"tail", "cat", "head"} or operators[index - 1] != "|":
+        elif operators[index - 1] == "|":
+            if name not in {"tail", "cat", "head"}:
+                return ""
+        elif operators[index - 1] != "&&":
             return ""
     return segments[runner] if runner is not None else ""
 
@@ -580,9 +791,33 @@ def pipefail_test_stage(command: str) -> str:
 def _is_test_command(command: str, *, depth: int, allow_pipes: bool = False) -> bool:
     if depth > 4:
         return False
-    return any(
-        _argv_is_test(stage, depth=depth, allow_pipes=allow_pipes)
-        for stage in _shell_stages(command, allow_pipes=allow_pipes)
+    stages = _shell_stages(command, allow_pipes=allow_pipes)
+    if not stages and depth == 0 and not allow_pipes:
+        return bool(_errexit_test_lines(command))
+    return any(_argv_is_test(stage, depth=depth, allow_pipes=allow_pipes) for stage in stages)
+
+
+def _errexit_test_lines(command: str) -> tuple[str, ...]:
+    """Test lines that a successful ``set -e`` script proves.
+
+    A zero status proves every simple-command line. An ``&&`` list can skip
+    its last command without stopping the script, so it proves nothing.
+    """
+    statements = _script_statements(command)
+    if not statements or _ERREXIT_RE.fullmatch(statements[0][0].strip()) is None:
+        return ()
+    return tuple(
+        statement[0]
+        for statement in statements[1:]
+        if len(line := _shell_stages(statement[0])) == 1 and _argv_is_test(line[0], depth=1)
+    )
+
+
+def _test_invocations(command: str) -> str:
+    """The text of a command's test-runner stages only."""
+    lines = (command,) if _shell_stages(command) else _errexit_test_lines(command)
+    return "\n".join(
+        " ".join(stage) for line in lines for stage in _shell_stages(line) if _argv_is_test(stage, depth=0)
     )
 
 

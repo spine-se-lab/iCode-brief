@@ -673,6 +673,7 @@ class ClaimMaintenance:
                 state = self._store.snapshot().state
                 if (
                     kwargs.get("recover_pending")
+                    or kwargs.get("closing_focus")
                     or not state.last_maintenance_ok
                     or state.revision <= before
                     or time.monotonic() >= self._deadline
@@ -704,8 +705,15 @@ class ClaimMaintenance:
         model_name: str = "",
         on_conversation_committed=None,
         recover_pending: tuple[str, ...] = (),
+        closing_focus: tuple[str, ...] = (),
     ) -> str | None:
-        """Maintain pending evidence and return a new Brief, or ``None`` on failure/no work."""
+        """Maintain pending evidence and return a new Brief, or ``None`` on failure/no work.
+
+        ``closing_focus`` names the requirements a final review still shows as weak. That
+        window needs no new evidence: it re-reads their stale Claims against checks recorded
+        after the latest change. Validation is unchanged, so it can attach existing evidence
+        but never remove a marker without one.
+        """
         async with self._lock:
             started = time.monotonic()
             self._window_input_tokens = 0
@@ -746,6 +754,7 @@ class ClaimMaintenance:
                 and not user_messages
                 and not reassess_requirements
                 and not recover_pending
+                and not closing_focus
             ):
                 return None
 
@@ -760,6 +769,7 @@ class ClaimMaintenance:
             overflow_actions: list[str] = []
             maintenance_committed = False
             rendered: dict[int, tuple[str, tuple[str, ...]]] = {}
+            closing = _closing_scope(snapshot, closing_focus, evidence) if closing_focus else {}
 
             def render_brief(candidate: ClaimSnapshot) -> str:
                 # Reuse the exact committed text and metrics, including after a
@@ -775,7 +785,12 @@ class ClaimMaintenance:
 
             try:
                 retrieved = await self._retrieve_evidence(
-                    evidence, delta_items, requirements, snapshot.state.processed_evidence_seq, agent_statements
+                    evidence,
+                    delta_items,
+                    requirements,
+                    snapshot.state.processed_evidence_seq,
+                    agent_statements,
+                    closing=closing,
                 )
                 delta = await self._call_model(
                     client,
@@ -791,6 +806,7 @@ class ClaimMaintenance:
                     stage_end=stage_end,
                     required_assessment=requirement_ids if reassess_requirements else frozenset(),
                     recover_pending=recover_pending,
+                    closing=closing,
                 )
                 if stage_end and mechanical_requirement_coverage:
                     coverage = dict(delta.requirement_coverage)
@@ -1394,6 +1410,7 @@ class ClaimMaintenance:
         requirements: tuple[tuple[str, str], ...],
         processed_sequence: int,
         statements: tuple[tuple[int, str] | dict[str, Any], ...] = (),
+        closing: Mapping[str, Any] | None = None,
     ) -> tuple[EvidenceRecord, ...]:
         """Retrieve original observations, not old Claim summaries, within one frozen window.
 
@@ -1419,6 +1436,16 @@ class ClaimMaintenance:
                 for claim in self._store.snapshot().claims:
                     if claim.id in claim_refs:
                         pending_refs.update(claim.evidence_refs)
+
+        if closing:
+            # A closing review asks whether a stale Claim was checked again on the final
+            # code, so checks recorded after the latest change outrank lexical matches.
+            # ponytail: one shared cut-off; a per-Claim cut-off needs the staling change stored.
+            pending_refs.update(
+                evidence_id(item.sequence)
+                for item in evidence
+                if item.sequence > closing["latest_change_sequence"] and _is_check(item)
+            )
 
         def rank(item: EvidenceRecord) -> tuple[int, int]:
             tokens = _contradiction_tokens(_evidence_search_text(item))
@@ -1469,6 +1496,7 @@ class ClaimMaintenance:
         user_messages: tuple[dict, ...] = (),
         required_assessment: frozenset[str] = frozenset(),
         recover_pending: tuple[str, ...] = (),
+        closing: Mapping[str, Any] | None = None,
     ) -> ClaimDelta:
         goal = self._goal.snapshot()
         prompt = _build_prompt(
@@ -1486,6 +1514,7 @@ class ClaimMaintenance:
             first_change_step=self._first_change_step(),
             required_assessment=required_assessment,
             recover_pending=recover_pending,
+            closing=closing,
         )
         # Window-specific IDs/counts belong in user input, not the system Schema.
         # ClaimStore.commit still validates every reference against this window
@@ -1737,6 +1766,7 @@ def _build_prompt(
     user_messages: tuple[dict, ...] = (),
     required_assessment: frozenset[str] = frozenset(),
     recover_pending: tuple[str, ...] = (),
+    closing: Mapping[str, Any] | None = None,
 ) -> str:
     active = {item.id for item in snapshot.claims if item.id in snapshot.state.active_ids}
     requirements = requirement_entries(goal)
@@ -1815,6 +1845,7 @@ def _build_prompt(
         ],
         "required_assessment": sorted(required_assessment),
         "recover_pending": list(recover_pending),
+        **({"closing_focus": dict(closing)} if closing else {}),
     }
     if fold_only and fold_scope:
         fold_rule = (
@@ -1871,10 +1902,63 @@ def _build_prompt(
             "If supplied evidence cannot justify repair, leave the operation pending and return empty updates. "
             "This is a maintenance repair, not a new task or a completion verdict."
         )
+    if closing:
+        fold_rule += (
+            " CLOSING REVIEW before the final answer; this is not a new task or a completion verdict. "
+            "Work on closing_focus only, in this order. (1) For each stale_claim_ids entry and each related "
+            "pending_maintenance_operations row, look in evidence_delta and retrieved_evidence for a check of the "
+            "same condition whose sequence is greater than latest_change_sequence. If one exists, augment the Claim "
+            "with it, or replace a changed result with state_changed and a current observation successor that "
+            "cites that Evidence. If none exists, leave the Claim unchanged. (2) Then link each requirement_ids "
+            "entry in requirement_coverage only to relevant current Claims. Do not invent Evidence, present an "
+            "earlier result as current, or reword a limitation to remove a marker; what stays weak is reported "
+            "to the agent as it is."
+        )
     # Stable contract first, then current state, then this window and its instructions.
     # Do not prepend per-call phase/recovery instructions: that invalidates the prefix.
     payload["maintenance_instructions"] = fold_rule
     return "INPUT:\n" + json.dumps(payload, ensure_ascii=True)
+
+
+def _is_check(item: EvidenceRecord) -> bool:
+    return item.kind == "test" or item.action_class in {"test", "new_test", "self_script", "reproduce"}
+
+
+def _closing_scope(
+    snapshot: ClaimSnapshot, focus: tuple[str, ...], evidence: tuple[EvidenceRecord, ...]
+) -> dict[str, Any]:
+    """What a closing review looks at: the weak requirements and their stale Claims."""
+    active = set(snapshot.state.active_ids)
+    linked = {
+        claim_id
+        for identity in focus
+        if (coverage := snapshot.state.requirement_coverage.get(identity)) is not None
+        for claim_id in coverage.claim_ids
+    }
+    return {
+        "requirement_ids": list(focus),
+        "stale_claim_ids": [
+            item.id
+            for item in snapshot.claims
+            if item.id in active and item.id in linked and item.needs_refresh and not item.superseded_by
+        ],
+        "latest_change_sequence": max(
+            (item.sequence for item in evidence if item.kind == "change" and item.outcome == "ok"), default=0
+        ),
+    }
+
+
+def closing_has_work(
+    snapshot: ClaimSnapshot, focus: tuple[str, ...], evidence: tuple[EvidenceRecord, ...], *, seen: int = 0
+) -> bool:
+    """Whether a closing window could attach anything, decided without a model call.
+
+    It needs a stale Claim in scope and a check recorded after both the latest change and
+    ``seen``, the newest evidence an earlier closing window was already shown.
+    """
+    scope = _closing_scope(snapshot, focus, evidence)
+    floor = max(scope["latest_change_sequence"], seen)
+    return bool(scope["stale_claim_ids"]) and any(item.sequence > floor and _is_check(item) for item in evidence)
 
 
 def _source_quote(quote: object, source: str) -> bool:

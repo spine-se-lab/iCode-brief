@@ -25,8 +25,10 @@ async def compass_tools(ctx: TurnContext) -> str | None:
     if is_non_main_invocation():
         return None
     return (
-        "Use inspect_compass_brief(refs) to look up Goal, Requirement, Constraint, Claim or Evidence by ID; "
-        "when deciding what to test next, look up the relevant R-ID and linked C-ID together if the summary leaves coverage unclear. "
+        "Use inspect_compass_brief(refs) to look up what this session already recorded: pass Goal, Requirement, Constraint, "
+        "Claim or Evidence IDs, a file path, or a question in plain words; "
+        "when deciding what to test next, or before editing code that a recorded check covers, "
+        "look up the relevant R-ID and linked C-ID together or ask in a sentence instead of repeating a check. "
         "For coding tasks, call update_compass_requirements() when Goal/Requirements/Constraints are missing, "
         "when the user adds or changes requirements, or when new repository findings could change them; "
         "do not repeat it without new relevant input or merely because editing has started or continued. "
@@ -34,6 +36,7 @@ async def compass_tools(ctx: TurnContext) -> str | None:
         "after final tests and before committing/submitting a patch or reporting completion; review first refreshes "
         "pending evidence itself, so no separate update call is needed just before it, and it skips if no Brief exists; "
         "treat its reminders as advisory, inspect unresolved IDs and compare final code and tests with the original requirements, "
+        "resolve each open_items entry or state its ID and your reason for leaving it in the final answer, "
         "accounting for each failure_review Evidence ID in the final answer with same-condition retest evidence or an explicit unverified result, and justifying changed assertions against the original contract; "
         "it processes all pending evidence and refreshes outdated requirements from captured user text, "
         "ordinary tool results also trigger maintenance when due, and the Brief is delivered before the next model request within the configured character budget; inspect IDs for full records."

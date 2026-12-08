@@ -21,14 +21,20 @@ async def inspect_compass_brief(
     ctx: ToolContext,
     refs: Annotated[
         list[str],
-        "IDs: goal, R1 requirement, K1 constraint, C-001 claim, E-001 evidence, claims for all recorded Claims including inactive history, failure_review for all historical failed checks; [] for full Brief",
+        "Any mix of: IDs (goal, R1 requirement, K1 constraint, C-001 claim, E-001 evidence); a repository file path, for the recorded evidence that names it; a question in plain words, to search every recorded Claim and Evidence; claims for all recorded Claims including inactive history; failure_review for all historical failed checks; contract_review for the full requirement/claim comparison records; [] for full Brief",
     ],
 ) -> str:
-    """Look up the requirement and linked claim before repeating a check whose scope is unclear.
-    Pass IDs from the current Brief together. Open the linked E-ID if the original input or output
-    would change your next action. Skip the lookup if the visible evidence already answers the question.
-    Use ["claims"] for all recorded Claims with Evidence IDs or ["failure_review"] for historical failures.
-    Read-only: no extraction or maintenance call.
+    """Look up what this session has already recorded: which checks ran and what they showed, which
+    results a later edit made stale, and what each requirement currently rests on.
+    Use it whenever that history can save a step: before editing code an earlier check covered, before
+    repeating a check, or when a one-line Brief row is not enough to decide what to do next.
+    Pass IDs from the Brief, a file path, or a question in plain words such as "was the cycle error
+    message checked after the last edit?". A question searches every recorded Claim and Evidence,
+    including ones the Brief no longer shows, and returns the matching records with their IDs.
+    Use ["claims"] for all recorded Claims with Evidence IDs, ["failure_review"] for historical failures
+    or ["contract_review"] for the full comparison records behind a review; they combine with IDs.
+    Read-only: no extraction or maintenance call. ID and file lookups are instant; a question makes
+    one short search call that only selects which records to show.
     """
     return await tool_session(ctx).inspect(refs)
 
@@ -69,11 +75,7 @@ async def update_compass_brief(ctx: ToolContext) -> str:
     else:
         delivery = "already_in_request" if runtime.gate.latest_brief() else "not_queued"
     return dump(
-        {
-            key: value
-            for key, value in outcome.items()
-            if key not in {"brief", "failure_review", "completion_review"}
-        }
+        {key: value for key, value in outcome.items() if key not in {"brief", "failure_review", "completion_review"}}
         | {"delivery": delivery}
     )
 
@@ -83,9 +85,10 @@ async def review_compass_brief(ctx: ToolContext) -> str:
 
     Use after final tests when a Compass Brief exists; otherwise this tool returns skipped without
     creating a Goal or Brief. It first runs the same pending-evidence maintenance as update_compass_brief(),
-    then returns soft reminders from the latest ledger and queues the updated Brief for the next model request.
-    No separate update call is needed immediately before review. Inspect relevant IDs, address confirmed
-    gaps or report unresolved checks; this tool does not certify completion or block submission.
+    then one closing maintenance pass over requirements still marked ! or ?, and returns soft reminders plus
+    open_items (what stays weak, why, and the next step) and queues the updated Brief for the next model request.
+    No separate update call is needed immediately before review. Inspect relevant IDs and resolve each open item,
+    or state its ID and your reason for leaving it in the final answer; this tool does not certify completion or block submission.
     Reuse an unchanged review; call again only after relevant changes or new evidence.
     """
     return await tool_session(ctx).review_brief()

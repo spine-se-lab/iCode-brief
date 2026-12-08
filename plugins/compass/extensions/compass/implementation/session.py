@@ -19,13 +19,14 @@ from .briefing.notifications import BriefNotifications
 from .briefing.policy import DeliveryFacts, should_deliver, weak_requirements
 from .briefing.render import (
     CANONICAL_DETAIL_ENTRY,
+    _coverage_marker,
     attention_lines,
     render_active_brief,
     tension_lines,
 )
 from .claims.inspection import ClaimInspector
-from .claims.maintenance import ClaimMaintenance
-from .claims.models import evidence_id, statement_excerpt
+from .claims.maintenance import ClaimMaintenance, closing_has_work
+from .claims.models import RequirementCoverage, evidence_id, statement_excerpt
 from .claims.store import ClaimDelta, ClaimStore
 from .conversation.statements import StatementBuffer
 from .events import BriefUpdated, ClaimsUpdated, EvidenceUpdated, GoalUpdated, MaintenanceStatusUpdated
@@ -44,13 +45,35 @@ logger = logging.getLogger(__name__)
 _URGENT_STEPS = 8
 
 
-def _review_unverified(snapshot, requirements, evidence):
-    """Explain the Brief's ! rows without altering evidence, coverage or completion."""
+REVIEW_GUIDANCE = (
+    "Compare every full requirement with the linked claims and original Evidence, including clauses "
+    "whose tests passed. Links mean relevance, not completion. For repeated operations, check both "
+    "the first operation and later operations on changed inputs; inspect output contents and state "
+    "transitions, not only existence or a green test count. Derive expectations from the original "
+    "contract. If wording admits multiple readings, make the chosen interpretation explicit and "
+    "check its consequences; do not infer the intended behavior from the implementation. "
+    "Run missing focused checks or report them as unverified before concluding."
+)
+_OPEN_REASONS = ("check_error", "stale_check", "runner_status_unknown", "limited_check", "no_linked_check")
+
+
+def _marker(coverage) -> str:
+    """The Brief's own ! or ? for a requirement; empty when it carries no marker."""
+    return _coverage_marker(coverage or RequirementCoverage()).strip()
+
+
+def _review_unverified(snapshot, requirements, evidence, limit=8):
+    """Explain the Brief's ! and ? rows without altering evidence, coverage or completion."""
     records = {evidence_id(e.sequence): e for e in evidence}
     active = set(snapshot.state.active_ids)
     observations = {}
     for claim in snapshot.claims:
-        if claim.id not in active or claim.kind != "observation" or claim.superseded_by or claim.assumes_external_provision:
+        if (
+            claim.id not in active
+            or claim.kind != "observation"
+            or claim.superseded_by
+            or claim.assumes_external_provision
+        ):
             continue
         for ref in claim.evidence_refs:
             e = records.get(ref)
@@ -60,8 +83,10 @@ def _review_unverified(snapshot, requirements, evidence):
             # can omit that last command (ABS E-099); the recorded input retains it.
             cmd = (e.action_input or e.target).strip()
             last = cmd.splitlines()[-1] if cmd else ""
-            attempt = e.kind == "test" or e.action_class in {"test", "new_test"} or (
-                e.tool_kind == "shell" and is_test_attempt(last)
+            attempt = (
+                e.kind == "test"
+                or e.action_class in {"test", "new_test"}
+                or (e.tool_kind == "shell" and is_test_attempt(last))
             )
             if not attempt and e.action_class not in {"self_script", "reproduce"}:
                 continue
@@ -69,9 +94,14 @@ def _review_unverified(snapshot, requirements, evidence):
                 reason = "stale_check"
             elif e.outcome == "error":
                 reason = "check_error"
-            elif attempt and (e.exit_code is None or (
-                e.tool_kind == "shell" and e.action_class not in {"test", "new_test"} and not is_test_command(e.target)
-            )):
+            elif attempt and (
+                e.exit_code is None
+                or (
+                    e.tool_kind == "shell"
+                    and e.action_class not in {"test", "new_test"}
+                    and not is_test_command(e.target)
+                )
+            ):
                 reason = "runner_status_unknown"
             else:
                 reason = "limited_check"
@@ -82,14 +112,20 @@ def _review_unverified(snapshot, requirements, evidence):
     groups = {}
     for identity, _ in requirements:
         coverage = snapshot.state.requirement_coverage.get(identity)
-        if coverage and coverage.level not in {"none", "stated", "self_check"}:
+        marker = _marker(coverage)
+        if not marker:
             continue
-        best = max((observations[c] for c in coverage.claim_ids if c in observations),
-                   key=lambda row: row[0], default=None) if coverage else None
+        best = (
+            max(
+                (observations[c] for c in coverage.claim_ids if c in observations), key=lambda row: row[0], default=None
+            )
+            if coverage
+            else None
+        )
         reason, cid, ref = (best[1], best[2].id, best[3]) if best else ("no_linked_check", "", "")
-        key = reason, cid, ref
+        key = marker, reason, cid, ref
         if key not in groups:
-            row = {"items": [], "reason": reason}
+            row = {"items": [], "marker": marker, "reason": reason}
             if best:
                 row.update(claim=cid, evidence=ref, recorded_observation=statement_excerpt(best[2].statement, 320))
                 if reason == "runner_status_unknown" and is_test_attempt(best[4]):
@@ -105,12 +141,19 @@ def _review_unverified(snapshot, requirements, evidence):
         "check_error": "Inspect the error and input. Check that same condition on the final code and record the result.",
         "no_linked_check": "No scoped execution is identified in the linked observations. Inspect the requirement for existing evidence before choosing the smallest check of its condition.",
     }
+    # ! before ?, then the reason a single focused check is most likely to settle.
+    ordered = sorted(groups, key=lambda k: (k[0] != "!", _OPEN_REASONS.index(k[1])))
+    shown = ordered[:limit]
     return {
-        "instructions": "Before submitting, inspect the listed requirement or constraint IDs with the cited Claim and Evidence IDs. "
-        "For any ! you leave unchecked, give its ID, why you are skipping it, what was checked and what remains unverified. "
+        "instructions": "A closing maintenance pass already re-read the stale Claims; these requirements or constraints "
+        "are still marked ! (no strong evidence) or ? (limited support). Resolve each within the remaining budget: "
+        "inspect the ID with the cited Claim and Evidence, then run the missing check or cite existing same-condition "
+        "evidence. For every item you leave open, state in the final answer its ID, why you are leaving it, what was "
+        "checked and what remains unverified. "
         "Group items only if the reason and remaining condition apply to each. A reason does not close an item.",
-        "next_step_by_reason": {reason: steps[reason] for reason in steps if any(k[0] == reason for k in groups)},
-        "groups": list(groups.values()),
+        "next_step_by_reason": {reason: steps[reason] for reason in steps if any(k[1] == reason for k in shown)},
+        "groups": [groups[k] for k in shown],
+        "omitted_items": sum(len(groups[k]["items"]) for k in ordered[limit:]),
     }
 
 
@@ -154,6 +197,7 @@ class CompassSession:
         self._maintenance_interval = maintenance_interval
         self._call_settings = call_settings or CallSettings()
         self._manual = False
+        self.last_searches: tuple[str, ...] = ()  # how the latest inspect matched each question
         self.statements = StatementBuffer()
         self.user_inputs = StatementBuffer()
         self.notifications = BriefNotifications()
@@ -365,7 +409,7 @@ class CompassSession:
         return tuple(lines)
 
     def review_requirements(self) -> dict:
-        """Full contract/claim comparison for explicit final review, not a verdict.
+        """Full contract/claim comparison, on request through inspection; not a verdict.
 
         Include strong links too: relevance and passing tests do not demonstrate
         every clause. This view adds no model call or new evidence.
@@ -379,10 +423,7 @@ class CompassSession:
             refs = [ref for ref in coverage.claim_ids if ref in active] if coverage else []
             used.update(refs)
             requirements.append({"id": identity, "requirement": content, "claim_ids": refs})
-        tracker = getattr(self, "evidence", None)
-        unverified = _review_unverified(snapshot, requirement_entries(self.goals.snapshot()), tracker.snapshot() if tracker else ())
         return {
-            **({"remaining_bang_review": unverified} if unverified else {}),
             "requirements": requirements,
             "comparison_history": [
                 {
@@ -408,16 +449,25 @@ class CompassSession:
                 for item in active.values()
                 if item.id in used
             ],
-            "guidance": (
-                "Compare every full requirement with the linked claims and original Evidence, including clauses "
-                "whose tests passed. Links mean relevance, not completion. For repeated operations, check both "
-                "the first operation and later operations on changed inputs; inspect output contents and state "
-                "transitions, not only existence or a green test count. Derive expectations from the original "
-                "contract. If wording admits multiple readings, make the chosen interpretation explicit and "
-                "check its consequences; do not infer the intended behavior from the implementation. "
-                "Run missing focused checks or report them as unverified before concluding."
-            ),
+            "guidance": REVIEW_GUIDANCE,
         }
+
+    def closing_focus(self) -> tuple[str, ...]:
+        """Requirements and constraints the Brief still marks ! or ?."""
+        coverage = self._current_claims().state.requirement_coverage
+        return tuple(
+            identity for identity, _ in requirement_entries(self.goals.snapshot()) if _marker(coverage.get(identity))
+        )
+
+    def closing_due(self, *, seen: int = 0) -> bool:
+        """Whether a closing pass has a stale Claim to re-read against a check it has not been shown."""
+        return closing_has_work(self.claims.snapshot(), self.closing_focus(), self.evidence.snapshot(), seen=seen)
+
+    def open_items(self) -> dict:
+        """Why each remaining ! or ? is there, bounded for the final review; adds no model call or evidence."""
+        return _review_unverified(
+            self._current_claims(), requirement_entries(self.goals.snapshot()), self.evidence.snapshot()
+        )
 
     def review_checks(self) -> tuple[str, ...]:
         """Bounded, actionable checks; delivery and Claim wording cannot close them."""
@@ -523,7 +573,7 @@ class CompassSession:
             seen.add(key)
             groups.setdefault(check.requirement_id, []).append((check, req, quote, relation))
         for rid, items in groups.items():
-            # Full clauses/observations remain in contract_review and inspection.
+            # Full clauses/observations remain available through inspection.
             selected = items[:2]
             expected = "; ".join(f'"{req}"' for _, req, _, _ in selected)
             observed = []
@@ -564,9 +614,17 @@ class CompassSession:
 
     async def inspect(self, refs=()):
         inspector = ClaimInspector(
-            self.claims, self.evidence, self.goals, self._directory, self._detail_entry, self._detail_renderer
+            self.claims,
+            self.evidence,
+            self.goals,
+            self._directory,
+            self._detail_entry,
+            self._detail_renderer,
+            model=self._model(),
+            call_settings=self._call_settings,
         )
         result = await inspector.inspect_claims(list(refs))
+        self.last_searches = tuple(inspector.searches)
         return result.replace("inspect_claims", self._detail_entry) if not refs else result
 
     @_session_activity
@@ -689,6 +747,7 @@ class CompassSession:
         drain_conversation=True,
         reassess_requirements: bool = False,
         recover_pending: tuple[str, ...] = (),
+        closing_focus: tuple[str, ...] = (),
     ) -> None:
         async with self._maintenance_lock:
             if output.strip():
@@ -720,6 +779,7 @@ class CompassSession:
                     stage_end=stage_end,
                     reassess_requirements=reassess_requirements,
                     recover_pending=recover_pending,
+                    closing_focus=closing_focus,
                     repo_path=self._repo_path(),
                     mechanical_requirement_coverage=coverage or {},
                     agent_statements=statement_batch or (((step, output),) if output else ()),
