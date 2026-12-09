@@ -1,4 +1,4 @@
-"""Context point: the per-turn tool guide and the user's original text.
+"""Context point: the per-turn note on what Compass Brief is and how to use it, and the user's original text.
 
 iCode calls compass_tools at the start of each turn. prepare wraps it so the
 turn's original user text reaches capture_user_input first. Exact, installed
@@ -25,7 +25,18 @@ async def compass_tools(ctx: TurnContext) -> str | None:
     if is_non_main_invocation():
         return None
     return (
-        "Use inspect_compass_brief(refs) to look up what this session already recorded: pass Goal, Requirement, Constraint, "
+        "Compass Brief is a record this session keeps alongside your work, so that a long task does not lose track "
+        "of what was asked and what has actually been checked. It holds three things: the task contract taken from "
+        "the user's own words (a Goal, Requirements R1.., Constraints K1..); Evidence (E-...), the tool calls and "
+        "results recorded as you work; and Claims (C-...), short conclusions drawn from that evidence and linked to "
+        "the requirements they bear on. The Brief is a short summary of this record, delivered to you before a model "
+        "request; a marker on a requirement (!, ~ or ?) shows how well the recorded evidence supports it.\n"
+        "What it is for: it reminds you of the requirements and of what is already established, so that you can "
+        "avoid repeating checks, notice a requirement no recorded check covers, and see when a later edit made an "
+        "earlier check out of date. It is a memory aid and a prompt for review, not a judge: it never decides that "
+        "the task is complete or correct, and it never blocks your work.\n"
+        "How to use its tools: "
+        "use inspect_compass_brief(refs) to look up what this session already recorded: pass Goal, Requirement, Constraint, "
         "Claim or Evidence IDs, a file path, or a question in plain words; "
         "when deciding what to test next, or before editing code that a recorded check covers, "
         "look up the relevant R-ID and linked C-ID together or ask in a sentence instead of repeating a check. "
@@ -36,7 +47,7 @@ async def compass_tools(ctx: TurnContext) -> str | None:
         "after final tests and before committing/submitting a patch or reporting completion; review first refreshes "
         "pending evidence itself, so no separate update call is needed just before it, and it skips if no Brief exists; "
         "treat its reminders as advisory, inspect unresolved IDs and compare final code and tests with the original requirements, "
-        "resolve each open_items entry or state its ID and your reason for leaving it in the final answer, "
+        "look into each open_items entry or state its ID and your reason for leaving it in the final answer, "
         "accounting for each failure_review Evidence ID in the final answer with same-condition retest evidence or an explicit unverified result, and justifying changed assertions against the original contract; "
         "it processes all pending evidence and refreshes outdated requirements from captured user text, "
         "ordinary tool results also trigger maintenance when due, and the Brief is delivered before the next model request within the configured character budget; inspect IDs for full records."

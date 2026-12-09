@@ -16,8 +16,8 @@
   },
   "adapters/icode/context.py": {
     "bundle_path": "adapters/context.py",
-    "source_sha256": "0492809a6a6f62d9600cb6f840a82858b76af4595602ec168dfb09d24ea3c2ae",
-    "bundle_sha256": "0492809a6a6f62d9600cb6f840a82858b76af4595602ec168dfb09d24ea3c2ae"
+    "source_sha256": "d6db71b5d6a92e94065699d840aca74c0b6e46edf28d7d039ef3bb099aa2ed03",
+    "bundle_sha256": "d6db71b5d6a92e94065699d840aca74c0b6e46edf28d7d039ef3bb099aa2ed03"
   },
   "adapters/icode/credentials.py": {
     "bundle_path": "adapters/credentials.py",
