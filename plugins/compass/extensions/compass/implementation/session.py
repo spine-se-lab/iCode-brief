@@ -42,9 +42,10 @@ from .task_contract.extraction import extract_issue_structure, generate_issue_la
 from .task_contract.tracker import GoalTracker
 
 logger = logging.getLogger(__name__)
-# Tests and errors coalesce over this many evidence steps. With 3, 0.2.20 iCode
-# trials ran one maintenance per 4-6 tool steps and produced 125-425 claims each.
-_URGENT_STEPS = 8
+# Tests and errors coalesce over this many evidence steps, the same as other evidence:
+# with 8, a run that tests often maintained and delivered a Brief every 8 steps. With 3,
+# 0.2.20 iCode trials ran one maintenance per 4-6 tool steps and produced 125-425 claims each.
+_URGENT_STEPS = 24
 
 
 REVIEW_GUIDANCE = (

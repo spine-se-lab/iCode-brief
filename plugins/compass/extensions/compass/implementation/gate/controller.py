@@ -15,7 +15,7 @@ from .maintenance import MaintenanceTriggerDecision
 from ..persistence.session_store import SessionStore
 from ..ports import EventSink, MaintenanceModel, SessionArtifactStore
 from ..provenance import dump
-from ..session import REVIEW_GUIDANCE, CompassSession
+from ..session import _URGENT_STEPS, REVIEW_GUIDANCE, CompassSession
 from ..task_contract.extraction import requirement_entries
 
 STATE = "compass_tools"
@@ -363,7 +363,10 @@ class CompassGate:
         ):
             return MaintenanceTriggerDecision(trigger=True, reason="requirements_unassessed")
         processed = claim_state.processed_evidence_seq
-        if any(
+        # A finished test is maintained promptly, but no more often than the test window allows.
+        last = claim_state.last_maintenance_attempt_step
+        step = max((item.step for item in evidence), default=0)
+        if (not last or step - last >= _URGENT_STEPS) and any(
             item.sequence > processed and (item.kind == "test" or item.action_class in {"test", "new_test"})
             for item in evidence
         ):
