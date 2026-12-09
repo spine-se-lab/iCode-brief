@@ -30,7 +30,7 @@ async def compass_tools(ctx: TurnContext) -> str | None:
         "the user's own words (a Goal, Requirements R1.., Constraints K1..); Evidence (E-...), the tool calls and "
         "results recorded as you work; and Claims (C-...), short conclusions drawn from that evidence and linked to "
         "the requirements they bear on. The Brief is a short summary of this record, delivered to you before a model "
-        "request; a marker on a requirement (!, ~ or ?) shows how well the recorded evidence supports it.\n"
+        "request; a marker on a requirement (! or ?) shows how well the recorded evidence supports it.\n"
         "What it is for: it reminds you of the requirements and of what is already established, so that you can "
         "avoid repeating checks, notice a requirement no recorded check covers, and see when a later edit made an "
         "earlier check out of date. It is a memory aid and a prompt for review, not a judge: it never decides that "

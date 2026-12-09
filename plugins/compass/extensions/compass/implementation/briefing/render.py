@@ -72,7 +72,6 @@ def _claims_intro(snapshot: ClaimSnapshot, shown: int, labels=(), *, compact=Fal
 def requirement_legend(levels=(), *, compact=False) -> str:
     return (
         "Legend (also used below): ! = no strong evidence recorded; "
-        "~ = test support recorded, but the code changed after that test (rerun it on the final code); "
         "? = limited support. "
         "Parenthesized C-IDs link related claims, not necessarily proof of completion. "
         'Use inspect_compass_brief(["R1"]) to inspect a requirement and its linked claims.\n'
@@ -483,26 +482,16 @@ def evidence_freshness(snapshot: ClaimSnapshot, evidence: tuple[EvidenceRecord, 
     return f"Evidence recorded: {recorded}; Steps since last reminder: {since}."
 
 
-def _coverage_marker(coverage: RequirementCoverage, claims: dict[str, ClaimRecord] | None = None) -> str:
-    """No marker, ``?`` or ``!``; ``~`` is a ``!`` whose only test support went stale after a later edit.
+def _coverage_marker(coverage: RequirementCoverage) -> str:
+    """No marker, ``?`` or ``!``, from the support of the requirement's active Claims only.
 
-    A stale Claim has expired and left the links; ``expired_ids`` still names it. ``~`` tells the agent
-    that rerunning a test it already ran on the final code would lift the row, which ``!`` (nothing usable
-    recorded) does not.
+    Support whose Claim expired after a later change counts for nothing: the row shows ``!``.
     """
     if coverage.level == "repo_test":
         return ""
     if coverage.level in {"repo", "new_test"}:
         return "? "
-    stale_test = any(
-        (record := (claims or {}).get(claim_id)) is not None
-        and record.needs_refresh
-        and record.grounding in {"repo_test", "new_test"}
-        and record.kind != "activity"
-        and not record.assumes_external_provision
-        for claim_id in (*coverage.claim_ids, *coverage.expired_ids)
-    )
-    return "~ " if stale_test else "! "
+    return "! "
 
 
 def _append_requirement_section(
@@ -519,12 +508,11 @@ def _append_requirement_section(
     lines.extend(("", title))
     if show_legend:
         lines.append(requirement_legend())
-    claims = {item.id: item for item in snapshot.claims}
     for requirement_id, content in items:
         coverage = snapshot.state.requirement_coverage.get(requirement_id, RequirementCoverage())
         identifiers = f" ({', '.join(coverage.claim_ids)})" if coverage.claim_ids else ""
         lines.append(
-            f"  {_coverage_marker(coverage, claims)}{requirement_id}: {_requirement_digest(content, content_chars)}{identifiers}"
+            f"  {_coverage_marker(coverage)}{requirement_id}: {_requirement_digest(content, content_chars)}{identifiers}"
         )
 
 
@@ -966,7 +954,7 @@ def _render_minimal_brief(
         rows = []
         for requirement_id, content in items:
             coverage = snapshot.state.requirement_coverage.get(requirement_id, RequirementCoverage())
-            row = f"{_coverage_marker(coverage, {item.id: item for item in snapshot.claims})}{requirement_id}:"
+            row = f"{_coverage_marker(coverage)}{requirement_id}:"
             # Behavioral requirement wording often carries exact output keys
             # that must remain visible.  On the ID-only fallback, retain that
             # bounded R prose while K rows remain traceable by their complete

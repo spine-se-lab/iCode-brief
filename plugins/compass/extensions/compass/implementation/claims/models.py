@@ -122,8 +122,8 @@ class RequirementCoverage:
     """Host-computed support level and active Claim IDs for one requirement.
 
     Links hold only active Claims. ``expired_ids`` are stale Claims this requirement lost
-    and has not yet replaced with support at least as strong: they keep the ``~`` marker
-    and the closing review, and are never linked again.
+    and has not yet replaced with support at least as strong: the closing review and the
+    review's open list read them, and they are never linked again.
     """
 
     claim_ids: tuple[str, ...] = ()
