@@ -433,14 +433,14 @@ class CompassGate:
                 error = session.maintenance_status().error
             # With the markers updated, say briefly why each one is still there: once per ledger state.
             if closing["open_after"] and "explanations" not in closing:
-                closing["explanations"] = await session.explain_open()
+                closing["explanations"], closing["checks"] = await session.explain_open()
             explanations = closing.get("explanations", {})
             state = session.claims.snapshot().state
             latest = self.latest_brief()
             failures = outcome["failure_review"]
             pending_steps = sum(item.sequence > state.processed_evidence_seq for item in session.evidence.snapshot())
             priority = list(session.review_checks())
-            open_items = session.open_items(explanations)
+            open_items = session.open_items(explanations, closing.get("checks", {}))
             # One row per review call: when it came, and what the closing pass left for the agent.
             self.state()[STATE]["reviews"] = [
                 *self.state()[STATE].get("reviews", [])[-19:],
@@ -478,7 +478,7 @@ class CompassGate:
                 "priority_checks": priority,
                 "review_items": review_items,
                 "closing_maintenance": {
-                    key: value for key, value in closing.items() if key not in {"key", "explanations"}
+                    key: value for key, value in closing.items() if key not in {"key", "explanations", "checks"}
                 },
                 "open_items": open_items,
                 "review_guidance": REVIEW_GUIDANCE,
@@ -500,8 +500,8 @@ class CompassGate:
                     + "Start with priority_checks: these are recorded comparison limits, not established defects. "
                     "Inspect other linked Claims and original Evidence; check each condition if still unverified, "
                     "or cite the supporting result. "
-                    "open_items lists what the Brief still marks ! or ? after a closing maintenance pass, each with a short reason; "
-                    "look into each item further, or name its ID and your reason for leaving it in the final answer. "
+                    "open_items lists what the Brief still marks ! or ? after a closing maintenance pass, each with why and the check to run; "
+                    "run each check on the final code and call review once more, or name the ID and why its check cannot be run in the final answer. "
                     'Use inspect_compass_brief(["contract_review"]) only if you need the full requirement/claim comparison records. '
                     "Before committing/submitting the patch or reporting completion, inspect the listed IDs "
                     "against the latest Brief; check concrete failures and unverified public behavior within the remaining budget. "
@@ -590,7 +590,9 @@ class CompassGate:
                     *saved.get("turn_closings", [])[-19:],
                     {
                         "evidence_seq": latest,
-                        **{key: value for key, value in closing.items() if key not in {"key", "explanations"}},
+                        **{
+                            key: value for key, value in closing.items() if key not in {"key", "explanations", "checks"}
+                        },
                     },
                 ]
                 self.save()

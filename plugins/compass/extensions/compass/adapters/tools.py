@@ -86,9 +86,9 @@ async def review_compass_brief(ctx: ToolContext) -> str:
     Use after final tests when a Compass Brief exists; otherwise this tool returns skipped without
     creating a Goal or Brief. It first runs the same pending-evidence maintenance as update_compass_brief(),
     then one closing maintenance pass over requirements still marked ! or ?, and returns soft reminders plus
-    open_items (what stays weak and a short reason why) and queues the updated Brief for the next model request.
-    No separate update call is needed immediately before review. Inspect relevant IDs and look into each open item,
-    or state its ID and your reason for leaving it in the final answer; this tool does not certify completion or block submission.
+    open_items (what stays weak, why, and the check to run) and queues the updated Brief for the next model request.
+    No separate update call is needed immediately before review. Run each open item's check on the final code, then
+    call review once more; state an item's ID and reason in the final answer only if its check cannot be run; this tool does not certify completion or block submission.
     Reuse an unchanged review; call again only after relevant changes or new evidence.
     """
     return await tool_session(ctx).review_brief()
