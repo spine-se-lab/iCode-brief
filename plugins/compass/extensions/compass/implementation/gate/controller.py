@@ -431,12 +431,16 @@ class CompassGate:
             closing, ran = await self._closing_review(session)
             if ran and "error" not in closing:
                 error = session.maintenance_status().error
+            # With the markers updated, say briefly why each one is still there: once per ledger state.
+            if closing["open_after"] and "explanations" not in closing:
+                closing["explanations"] = await session.explain_open()
+            explanations = closing.get("explanations", {})
             state = session.claims.snapshot().state
             latest = self.latest_brief()
             failures = outcome["failure_review"]
             pending_steps = sum(item.sequence > state.processed_evidence_seq for item in session.evidence.snapshot())
             priority = list(session.review_checks())
-            open_items = session.open_items()
+            open_items = session.open_items(explanations)
             # One row per review call: when it came, and what the closing pass left for the agent.
             self.state()[STATE]["reviews"] = [
                 *self.state()[STATE].get("reviews", [])[-19:],
@@ -446,6 +450,7 @@ class CompassGate:
                     "closing_ran": ran,
                     "open_before": closing["open_before"],
                     "open_after": closing["open_after"],
+                    "explained": len(explanations),
                     "groups_returned": len(open_items.get("groups", ())),
                     "items_omitted": open_items.get("omitted_items", 0),
                 },
@@ -472,7 +477,9 @@ class CompassGate:
                 "pending_evidence_steps": pending_steps,
                 "priority_checks": priority,
                 "review_items": review_items,
-                "closing_maintenance": {key: value for key, value in closing.items() if key != "key"},
+                "closing_maintenance": {
+                    key: value for key, value in closing.items() if key not in {"key", "explanations"}
+                },
                 "open_items": open_items,
                 "review_guidance": REVIEW_GUIDANCE,
                 "failure_evidence_ids": [item["evidence_id"] for item in failures],
@@ -493,8 +500,8 @@ class CompassGate:
                     + "Start with priority_checks: these are recorded comparison limits, not established defects. "
                     "Inspect other linked Claims and original Evidence; check each condition if still unverified, "
                     "or cite the supporting result. "
-                    "open_items lists what the Brief still marks !, ~ or ? after a closing maintenance pass re-read the stale Claims; "
-                    "resolve each item, or name its ID and your reason for leaving it in the final answer. "
+                    "open_items lists what the Brief still marks !, ~ or ? after a closing maintenance pass, each with a short reason; "
+                    "look into each item further, or name its ID and your reason for leaving it in the final answer. "
                     'Use inspect_compass_brief(["contract_review"]) only if you need the full requirement/claim comparison records. '
                     "Before committing/submitting the patch or reporting completion, inspect the listed IDs "
                     "against the latest Brief; check concrete failures and unverified public behavior within the remaining budget. "
@@ -581,7 +588,10 @@ class CompassGate:
                 closing, _ = await self._closing_review(session)
                 saved["turn_closings"] = [
                     *saved.get("turn_closings", [])[-19:],
-                    {"evidence_seq": latest, **{key: value for key, value in closing.items() if key != "key"}},
+                    {
+                        "evidence_seq": latest,
+                        **{key: value for key, value in closing.items() if key not in {"key", "explanations"}},
+                    },
                 ]
                 self.save()
             return outcome
