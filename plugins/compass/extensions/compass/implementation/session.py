@@ -69,7 +69,7 @@ def _review_unverified(snapshot, requirements, evidence, limit=8):
     observations = {}
     for claim in snapshot.claims:
         if (
-            claim.id not in active
+            (claim.id not in active and not claim.needs_refresh)
             or claim.kind != "observation"
             or claim.superseded_by
             or claim.assumes_external_provision
@@ -117,7 +117,9 @@ def _review_unverified(snapshot, requirements, evidence, limit=8):
             continue
         best = (
             max(
-                (observations[c] for c in coverage.claim_ids if c in observations), key=lambda row: row[0], default=None
+                (observations[c] for c in (*coverage.claim_ids, *coverage.expired_ids) if c in observations),
+                key=lambda row: row[0],
+                default=None,
             )
             if coverage
             else None
@@ -423,7 +425,11 @@ class CompassSession:
             coverage = snapshot.state.requirement_coverage.get(identity)
             refs = [ref for ref in coverage.claim_ids if ref in active] if coverage else []
             used.update(refs)
-            requirements.append({"id": identity, "requirement": content, "claim_ids": refs})
+            row = {"id": identity, "requirement": content, "claim_ids": refs}
+            if coverage and coverage.expired_ids:
+                # Stale Claims this requirement lost; a fresh check makes a new Claim.
+                row["expired_claim_ids"] = list(coverage.expired_ids)
+            requirements.append(row)
         return {
             "requirements": requirements,
             "comparison_history": [

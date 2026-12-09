@@ -229,16 +229,20 @@ class ClaimStore:
         claims = tuple(
             replace(item, needs_refresh=True) if item.id in stale else item for item in self._snapshot.claims
         )
+        records = {item.id: item for item in claims}
+        active = _without_expired(self._snapshot.state.active_ids, records)
         return replace(
             self._snapshot,
             claims=claims,
             state=replace(
                 self._snapshot.state,
+                active_ids=active,
                 requirement_coverage=_project_coverage(
                     {key: value.claim_ids for key, value in self._snapshot.state.requirement_coverage.items()},
-                    {item.id: item for item in claims},
-                    set(self._snapshot.state.active_ids),
+                    records,
+                    set(active),
                     self._snapshot.conflict_notes,
+                    expired=_expired_links(self._snapshot.state.requirement_coverage),
                 ),
             ),
         )
@@ -304,16 +308,20 @@ class ClaimStore:
             )
             for record_id in stale:
                 records[record_id] = replace(records[record_id], needs_refresh=True)
+            # A stale Claim has expired, including one an older version kept active.
+            active = _without_expired(snapshot.state.active_ids, records)
             snapshot = replace(
                 snapshot,
                 claims=tuple(records[item.id] for item in snapshot.claims),
                 state=replace(
                     snapshot.state,
+                    active_ids=active,
                     requirement_coverage=_project_coverage(
                         {key: value.claim_ids for key, value in snapshot.state.requirement_coverage.items()},
                         records,
-                        set(snapshot.state.active_ids),
+                        set(active),
                         snapshot.conflict_notes,
+                        expired=_expired_links(snapshot.state.requirement_coverage),
                     ),
                 ),
             )
@@ -568,8 +576,8 @@ class ClaimStore:
                         current,
                         evidence_refs=_unique((*current.evidence_refs, *item.evidence_refs)),
                         evidence_digest=digest,
-                        needs_refresh=current.needs_refresh
-                        and not self._has_newer_observation(item.evidence_refs, current.evidence_refs),
+                        # An expired Claim is never revived; later evidence makes a new Claim.
+                        needs_refresh=current.needs_refresh,
                     )
                     updated = replace(
                         updated,
@@ -808,6 +816,17 @@ class ClaimStore:
             active_set.difference_update(deactivated)
 
             for item in resolved_conflicts:
+                # A conflict with an older Claim expires the older one; the newer one stays.
+                # Two Claims made in this same commit are both new: keep both and the tension.
+                if not (item.a in new_ids and item.b in new_ids):
+                    older, newer = sorted((item.a, item.b), key=lambda ref: parse_claim_id(ref) or 0)
+                    if older in active_set and newer in active_set:
+                        updated = replace(records[older], superseded_by=newer)
+                        records[older] = updated
+                        changed[older] = updated
+                        active = [value for value in active if value != older]
+                        active_set.discard(older)
+                    continue
                 for left, right in ((item.a, item.b), (item.b, item.a)):
                     current = records[left]
                     updated = replace(current, conflicts_with=_unique((*current.conflicts_with, right)))
@@ -886,6 +905,12 @@ class ClaimStore:
                 elif previous_note:
                     notes.append((requirement_id, record_id, previous_note))
 
+            # A stale Claim expires here and never returns to the active set. A link the
+            # model makes to it in this window still records it as an expired link.
+            expired_now = {value for value in active if value in records and records[value].needs_refresh}
+            active = [value for value in active if value not in expired_now]
+            active_set.difference_update(expired_now)
+
             # Merges and corrections both remove records from the active
             # projection.  Conflict edges may only connect records that
             # remain active, regardless of which operation removed one.
@@ -910,27 +935,20 @@ class ClaimStore:
                 )
             ]
 
-            # Carry relevance to an explicitly supported successor without carrying old tensions.
-            coverage_successors = {
-                **child_to_parent,
-                **{
-                    item.id: records[item.id].superseded_by
-                    for _, item, _, _ in candidates
-                    if item.reason_kind == "state_changed"
-                },
-            }
+            # A requirement drops its links to expired Claims (the projection below remembers
+            # the stale ones) and gains a new Claim only when this window links it. A merge is
+            # the one exception: the merged Claim is its sources combined, and a fold window
+            # emits no links, so their links move to it.
             coverage_ids = {
-                requirement_id: tuple(
-                    value
-                    for value in _unique(
-                        tuple(coverage_successors.get(item, item) for item in requirement_coverage.claim_ids)
-                    )
-                    if value in active_set
+                requirement_id: _unique(
+                    tuple(child_to_parent.get(item, item) for item in requirement_coverage.claim_ids)
                 )
                 for requirement_id, requirement_coverage in self._snapshot.state.requirement_coverage.items()
             }
+            expired_links = _expired_links(self._snapshot.state.requirement_coverage)
             if replace_requirement_coverage:
                 coverage_ids = dict.fromkeys(sorted(requirement_ids, key=_requirement_sort_key), ())
+                expired_links = {}
             # Model proposals are additions, never implicit retractions. An empty
             # row records assessment only for a previously unassessed requirement.
             # Full replacement is reserved for explicit trusted Store callers;
@@ -947,7 +965,7 @@ class ClaimStore:
                     seen_coverage.add(requirement_id)
                     resolved = _unique(tuple(_resolve_new_ref(value, new_claim_ids) for value in covered_by))
                     resolved = _unique(tuple(child_to_parent.get(value, value) for value in resolved))
-                    if any(record_id not in active_set for record_id in resolved):
+                    if any(record_id not in active_set and record_id not in expired_now for record_id in resolved):
                         raise ClaimCommitError(f"coverage references inactive claims: {covered_by}")
                 except ClaimCommitError as exc:
                     if isolate_invalid:
@@ -966,7 +984,7 @@ class ClaimStore:
                 evidence_ids=evidence_delta_ids,
                 added_pairs=added_pairs,
             )
-            coverage = _project_coverage(coverage_ids, records, active_set, tuple(notes))
+            coverage = _project_coverage(coverage_ids, records, active_set, tuple(notes), expired=expired_links)
             weak_requirement_since: dict[str, int] = {}
             # Remember even requirements the model omitted, without fabricating
             # an assessed coverage row. Full replacement may remove old task IDs.
@@ -1238,6 +1256,7 @@ class ClaimStore:
             self._claims_by_id,
             active,
             snapshot.conflict_notes,
+            expired=_expired_links(snapshot.state.requirement_coverage),
         )
         weak_requirement_since = {
             requirement_id: snapshot.state.weak_requirement_since.get(requirement_id, snapshot.state.processed_step)
@@ -1476,12 +1495,28 @@ def _is_repository_test(evidence: EvidenceRecord) -> bool:
     return not evidence.tool_kind and not evidence.action_class and is_test_command(evidence.target)
 
 
+def _without_expired(active_ids: tuple[str, ...], records: dict[str, ClaimRecord]) -> tuple[str, ...]:
+    """Active IDs minus stale Claims: a Claim only moves from active to expired."""
+    return tuple(value for value in active_ids if value in records and not records[value].needs_refresh)
+
+
+def _expired_links(coverage: dict[str, RequirementCoverage]) -> dict[str, tuple[str, ...]]:
+    return {requirement_id: item.expired_ids for requirement_id, item in coverage.items() if item.expired_ids}
+
+
 def _project_coverage(
     coverage_ids: dict[str, tuple[str, ...]],
     records: dict[str, ClaimRecord],
     active: set[str],
     notes: tuple[tuple[str, str, str], ...],
+    *,
+    expired: dict[str, tuple[str, ...]] | None = None,
 ) -> dict[str, RequirementCoverage]:
+    """Keep links to active Claims only, and remember the stale Claims a requirement lost.
+
+    A lost stale Claim stays in ``expired_ids`` until the requirement's current links
+    support it at least as strongly as that Claim did before it went stale.
+    """
     conflicts = {
         (a, b) if _is_requirement_id(a) else (b, a)
         for a, b, note in notes
@@ -1497,12 +1532,25 @@ def _project_coverage(
             and not records[record_id].assumes_external_provision
             and (requirement_id, record_id) not in conflicts
         )
-        coverage[requirement_id] = RequirementCoverage(eligible, _coverage_level(eligible, records))
+        level = _coverage_level(eligible, records)
+        lost = tuple(
+            record_id
+            for record_id in _unique((*(expired or {}).get(requirement_id, ()), *claim_ids))
+            if record_id not in active
+            and (record := records.get(record_id)) is not None
+            and record.needs_refresh
+            and not record.superseded_by
+            and _LEVEL_PRIORITY[_coverage_level((record_id,), {record_id: replace(record, needs_refresh=False)})]
+            > _LEVEL_PRIORITY[level]
+        )
+        coverage[requirement_id] = RequirementCoverage(eligible, level, lost)
     return coverage
 
 
+_LEVEL_PRIORITY: dict[str, int] = {"none": 0, "self_check": 1, "stated": 2, "repo": 3, "new_test": 4, "repo_test": 5}
+
+
 def _coverage_level(claim_ids: tuple[str, ...], records: dict[str, ClaimRecord]) -> CoverageLevel:
-    priorities = {"none": 0, "self_check": 1, "stated": 2, "repo": 3, "new_test": 4, "repo_test": 5}
     levels: list[CoverageLevel] = ["none"]
     for record_id in claim_ids:
         record = records.get(record_id)
@@ -1518,7 +1566,7 @@ def _coverage_level(claim_ids: tuple[str, ...], records: dict[str, ClaimRecord])
             levels.append(record.grounding)
         elif record.kind == "stated" and record.grounding == "agent_only":
             levels.append("stated")
-    return max(levels, key=priorities.__getitem__)
+    return max(levels, key=_LEVEL_PRIORITY.__getitem__)
 
 
 def _claims_staled_by_changes(

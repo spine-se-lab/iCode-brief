@@ -486,8 +486,9 @@ def evidence_freshness(snapshot: ClaimSnapshot, evidence: tuple[EvidenceRecord, 
 def _coverage_marker(coverage: RequirementCoverage, claims: dict[str, ClaimRecord] | None = None) -> str:
     """No marker, ``?`` or ``!``; ``~`` is a ``!`` whose only test support went stale after a later edit.
 
-    Coverage already ignores stale Claims. ``~`` tells the agent that rerunning a test it already ran on
-    the final code would lift the row, which ``!`` (nothing usable recorded) does not.
+    A stale Claim has expired and left the links; ``expired_ids`` still names it. ``~`` tells the agent
+    that rerunning a test it already ran on the final code would lift the row, which ``!`` (nothing usable
+    recorded) does not.
     """
     if coverage.level == "repo_test":
         return ""
@@ -499,7 +500,7 @@ def _coverage_marker(coverage: RequirementCoverage, claims: dict[str, ClaimRecor
         and record.grounding in {"repo_test", "new_test"}
         and record.kind != "activity"
         and not record.assumes_external_provision
-        for claim_id in coverage.claim_ids
+        for claim_id in (*coverage.claim_ids, *coverage.expired_ids)
     )
     return "~ " if stale_test else "! "
 

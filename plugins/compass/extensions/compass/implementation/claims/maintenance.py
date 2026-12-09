@@ -512,7 +512,9 @@ Rules:
   compare the related executed edit before continuing to describe the earlier guarantee as current. An assertion
   or documentation change is not evidence that the original required behavior now works.
   Do not deactivate on age, absence of mention, partial excerpts, or a different input/working directory alone.
-- If two claims cannot both be true, record a conflict. Do not decide which one is right. Do not drop either.
+- If a new claim and an existing claim cannot both be true, record a conflict: the host expires the existing
+  (older) claim and keeps the new one, so record it only when the new claim reflects the later state. Two claims
+  created in this same response are both kept with the tension.
 - Lack of verification is not a contradiction. A lint pass and an untested behavior can both be true.
   Compare the same behavior, inputs and candidate state before recording a tension; a changed result after
   an edit is a scoped history, not by itself a conflict. Do not equate tool completion with behavior correctness.
@@ -577,8 +579,11 @@ Rules:
 - When phase_output or agent text proposes a concrete value (an API key name, a mapping, a default, an enum choice, a list of fields, a file path) that the implementation depends on, emit a claim with kind="stated"; group the values of one decision into one claim. If the agent itself said it had no evidence, or the only support is the agent's recollection, put the phrase "no repository evidence" in evidence_digest.
 - Never write "verified" or "confirmed" in a statement unless evidence_refs contain the read/grep/test that verified it.
 - Tool outcome only describes execution, not truth. Cite evidence for the exact statement and preserve
-  counterevidence as scoped observations/conflicts. needs_refresh is host-owned after relevant changes;
-  never emit or clear it. An augment can refresh a claim only by citing a later recorded observation.
+  counterevidence as scoped observations/conflicts. A claim only moves from active to expired: the host
+  expires a claim when a later change makes its observation stale, and it leaves current_claims. Never revive
+  an expired claim; when later evidence establishes the result again, create a new claim. A requirement's
+  links to expired claims are dropped and are not passed on to a replacing claim (only a merge keeps them):
+  link each new claim to the requirements it addresses in requirement_coverage.
 - A claim about a test or script result must state its origin (repository-original test, newly-added test,
   or self-written one-off script) and the exact observed pass/fail counts. Keep exact paths, command and cwd
   in evidence_digest; include them in the statement only if needed to distinguish scope. Never describe
@@ -1905,12 +1910,12 @@ def _build_prompt(
     if closing:
         fold_rule += (
             " CLOSING REVIEW before the final answer; this is not a new task or a completion verdict. "
-            "Work on closing_focus only, in this order. (1) For each stale_claim_ids entry and each related "
+            "Work on closing_focus only, in this order. (1) For each stale_claims entry and each related "
             "pending_maintenance_operations row, look in evidence_delta and retrieved_evidence for a check of the "
-            "same condition whose sequence is greater than latest_change_sequence. If one exists, augment the Claim "
-            "with it, or replace a changed result with state_changed and a current observation successor that "
-            "cites that Evidence. If none exists, leave the Claim unchanged. (2) Then link each requirement_ids "
-            "entry in requirement_coverage only to relevant current Claims. Do not invent Evidence, present an "
+            "same condition whose sequence is greater than latest_change_sequence. If one exists, create a new "
+            "Claim that states that check's result and cites that Evidence; the stale Claim has expired and is never "
+            "reused. If none exists, add nothing for it. (2) Then link each requirement_ids "
+            "entry in requirement_coverage only to relevant current Claims, including the new ones. Do not invent Evidence, present an "
             "earlier result as current, or reword a limitation to remove a marker; what stays weak is reported "
             "to the agent as it is."
         )
@@ -1927,20 +1932,19 @@ def _is_check(item: EvidenceRecord) -> bool:
 def _closing_scope(
     snapshot: ClaimSnapshot, focus: tuple[str, ...], evidence: tuple[EvidenceRecord, ...]
 ) -> dict[str, Any]:
-    """What a closing review looks at: the weak requirements and their stale Claims."""
-    active = set(snapshot.state.active_ids)
-    linked = {
+    """What a closing review looks at: the weak requirements and the stale Claims they lost."""
+    expired = {
         claim_id
         for identity in focus
         if (coverage := snapshot.state.requirement_coverage.get(identity)) is not None
-        for claim_id in coverage.claim_ids
+        for claim_id in coverage.expired_ids
     }
+    stale = [item for item in snapshot.claims if item.id in expired and item.needs_refresh and not item.superseded_by]
     return {
         "requirement_ids": list(focus),
-        "stale_claim_ids": [
-            item.id
-            for item in snapshot.claims
-            if item.id in active and item.id in linked and item.needs_refresh and not item.superseded_by
+        "stale_claim_ids": [item.id for item in stale],
+        "stale_claims": [
+            {"id": item.id, "statement": item.statement, "evidence_refs": list(item.evidence_refs)} for item in stale
         ],
         "latest_change_sequence": max(
             (item.sequence for item in evidence if item.kind == "change" and item.outcome == "ok"), default=0

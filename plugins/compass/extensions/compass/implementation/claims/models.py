@@ -119,10 +119,16 @@ class ClaimRecord:
 
 @dataclass(frozen=True, slots=True)
 class RequirementCoverage:
-    """Host-computed support level and active Claim IDs for one requirement."""
+    """Host-computed support level and active Claim IDs for one requirement.
+
+    Links hold only active Claims. ``expired_ids`` are stale Claims this requirement lost
+    and has not yet replaced with support at least as strong: they keep the ``~`` marker
+    and the closing review, and are never linked again.
+    """
 
     claim_ids: tuple[str, ...] = ()
     level: CoverageLevel = "none"
+    expired_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -313,7 +319,7 @@ def parse_claims(raw: object) -> ClaimSnapshot:
         last_brief_step=_nonnegative_int(state_map.get("last_brief_step")),
         last_maintenance_ok=state_map.get("last_maintenance_ok", True) is not False,
         maintenance_degraded_after_step=_optional_nonnegative_int(state_map.get("maintenance_degraded_after_step")),
-        requirement_coverage=_parse_requirement_coverage(raw_coverage, set(active_ids)),
+        requirement_coverage=_parse_requirement_coverage(raw_coverage, set(active_ids), known),
         weak_requirement_since=_parse_weak_requirement_since(raw_weak_since),
         last_maintenance_error=_text(state_map.get("last_maintenance_error"))[:200],
         maintenance_rejections=tuple(
@@ -399,6 +405,7 @@ def serialize_claims(snapshot: ClaimSnapshot) -> dict[str, object]:
                 requirement_id: {
                     "claim_ids": list(coverage.claim_ids),
                     "level": coverage.level,
+                    "expired_ids": list(coverage.expired_ids),
                 }
                 for requirement_id, coverage in snapshot.state.requirement_coverage.items()
             },
@@ -512,7 +519,9 @@ def _requirement_mapping_was_cleaned(raw: object) -> bool:
     return any(not isinstance(requirement_id, str) or not _is_requirement_id(requirement_id) for requirement_id in raw)
 
 
-def _parse_requirement_coverage(raw: object, known_claim_ids: set[str]) -> dict[str, RequirementCoverage]:
+def _parse_requirement_coverage(
+    raw: object, known_claim_ids: set[str], recorded_ids: set[str] | frozenset[str] = frozenset()
+) -> dict[str, RequirementCoverage]:
     if not isinstance(raw, dict):
         return {}
     result: dict[str, RequirementCoverage] = {}
@@ -520,15 +529,18 @@ def _parse_requirement_coverage(raw: object, known_claim_ids: set[str]) -> dict[
         if not isinstance(requirement_id, str) or not _is_requirement_id(requirement_id):
             continue
         claim_ids = raw_coverage
+        expired_ids: object = ()
         level: CoverageLevel = "none"
         if isinstance(raw_coverage, dict):
             claim_ids = raw_coverage.get("claim_ids")
+            expired_ids = raw_coverage.get("expired_ids")
             raw_level = _text(raw_coverage.get("level"))
             if raw_level in COVERAGE_LEVELS:
                 level = raw_level  # type: ignore[assignment]
         result[requirement_id] = RequirementCoverage(
             claim_ids=tuple(value for value in _strings(claim_ids) if value in known_claim_ids),
             level=level,
+            expired_ids=tuple(value for value in _strings(expired_ids) if value in recorded_ids),
         )
     return result
 

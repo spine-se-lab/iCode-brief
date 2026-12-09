@@ -35,7 +35,10 @@ def evidence_status(snapshot: ClaimSnapshot, evidence: tuple[EvidenceRecord, ...
     lines.extend(f"{read.path}: {labels[read.freshness]} (read at {evidence_id(read.sequence)})" for read in reads[:8])
     if len(reads) > 8:
         lines.append(f"{len(reads) - 8} older file entries omitted.")
-    stale = tuple(item.id for item in snapshot.claims if item.needs_refresh)
+    # Stale Claims have expired; name only those a requirement lost and has not replaced.
+    stale = tuple(
+        dict.fromkeys(ref for item in snapshot.state.requirement_coverage.values() for ref in item.expired_ids)
+    )
     if stale:
         shown = ", ".join(stale[:8]) + (f", … (+{len(stale) - 8})" if len(stale) > 8 else "")
         lines.append(f"\nClaims needing fresh observations: {shown}. Inspect their details before relying on them.")

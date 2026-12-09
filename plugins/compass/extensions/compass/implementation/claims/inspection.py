@@ -317,6 +317,13 @@ class ClaimInspector:
                     if claim is not None
                     else f"- {claim_id}: not found"
                 )
+        if coverage.expired_ids:
+            lines.append("Expired after a later change (a fresh check makes a new Claim):")
+            lines.extend(
+                f"- {claim_id}: {claim.statement}"
+                for claim_id in coverage.expired_ids
+                if (claim := self._claims.get(claim_id)) is not None
+            )
         return "\n".join(lines)
 
     def _evidence_text(self, ref: str) -> str:
