@@ -117,6 +117,21 @@ _ASSESS_SCHEMA = {
 }
 
 
+def with_assessment(snapshot, assessment, latest_sequence: int):
+    """``snapshot`` with the review's assessed statuses, while the ledger is still in the state they were made on.
+
+    ``assessment`` is (key, statuses), key being (claims revision, latest evidence sequence).
+    """
+    if not assessment or tuple(assessment[0]) != (snapshot.state.revision, latest_sequence):
+        return snapshot
+    statuses = assessment[1]
+    coverage = {
+        identity: replace(item, assessed=statuses.get(identity, ""))
+        for identity, item in snapshot.state.requirement_coverage.items()
+    }
+    return replace(snapshot, state=replace(snapshot.state, requirement_coverage=coverage))
+
+
 def _assessment_holds(status, refs, allowed, evidence) -> bool:
     """A status stands only on Evidence its current linked Claims cite; ``met`` needs a passing test run."""
     cited = [evidence[ref] for ref in refs if ref in allowed and ref in evidence]
@@ -910,14 +925,7 @@ class CompassSession:
             frozenset(evidence_id(item.sequence) for item in self.evidence.snapshot() if item.sequence > processed),
             repo_path=self._repo_path(),
         )
-        if self._assessment is None or self._assessment[0] != self._ledger_key():
-            return snapshot
-        statuses = self._assessment[1]
-        coverage = {
-            identity: replace(item, assessed=statuses.get(identity, ""))
-            for identity, item in snapshot.state.requirement_coverage.items()
-        }
-        return replace(snapshot, state=replace(snapshot.state, requirement_coverage=coverage))
+        return with_assessment(snapshot, self._assessment, self._ledger_key()[1])
 
     def _ledger_key(self) -> tuple[int, int]:
         return (
@@ -925,9 +933,17 @@ class CompassSession:
             max((item.sequence for item in self.evidence.snapshot()), default=0),
         )
 
-    def apply_assessment(self, statuses: Mapping[str, str]) -> None:
-        """Show these statuses in place of the rule until the ledger or the evidence changes."""
-        self._assessment = (self._ledger_key(), dict(statuses)) if statuses else None
+    def apply_assessment(self, statuses: Mapping[str, str], *, key: tuple[int, int] | None = None) -> None:
+        """Show these statuses in place of the rule until the ledger or the evidence changes.
+
+        ``key`` is the ledger state they were assessed on (a resumed session passes the saved
+        one); they apply only while the ledger is still in that state.
+        """
+        self._assessment = (key or self._ledger_key(), dict(statuses)) if statuses else None
+
+    def current_claims(self):
+        """The claim view the Brief and the review show, assessed statuses included."""
+        return self._current_claims()
 
     def _brief(self, phase: str = "") -> str:
         return render_active_brief(

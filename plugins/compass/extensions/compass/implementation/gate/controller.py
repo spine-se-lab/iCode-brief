@@ -130,6 +130,10 @@ class CompassGate:
         if saved is not None and "requirements_pending" not in saved:
             claims = session.claims.snapshot()
             saved["requirements_pending"] = bool(claims.claims and not claims.state.requirement_coverage)
+        # A resumed session shows the last review's assessed statuses while its ledger is unchanged.
+        review = (saved or {}).get("closing_review") or {}
+        if review.get("statuses") and len(review.get("key") or ()) == 2:
+            session.apply_assessment(review["statuses"], key=tuple(review["key"]))
         self.session = session
         self._checkpoint = saved
         return session

@@ -11,6 +11,7 @@ from ...implementation.briefing.render import render_active_brief
 from ...implementation.claims.models import ClaimSnapshot, parse_claims
 from ...implementation.evidence.models import EvidenceRecord, parse_evidence
 from ...implementation.gate.controller import STATE
+from ...implementation.session import with_assessment
 from ...implementation.state import STATE_KEY, decode_state
 from ...implementation.task_contract.extraction import requirement_entries
 from ...implementation.task_contract.models import GoalState, parse_goal_state
@@ -46,7 +47,7 @@ def status_snapshot(runtime: ToolCompass) -> CompassStatus:
     saved = gate.state().get(STATE) or {}
     if gate.session is not None:
         session = gate.session
-        goal, evidence, claims = session.goals.snapshot(), session.evidence.snapshot(), session.claims.snapshot()
+        goal, evidence, claims = session.goals.snapshot(), session.evidence.snapshot(), session.current_claims()
         status = session.maintenance_status()
         phase, reason, error = status.phase, status.reason, status.error
         decision = gate.maintenance_decision(session)
@@ -58,6 +59,11 @@ def status_snapshot(runtime: ToolCompass) -> CompassStatus:
         checkpoint = saved.get("core") or (gate.state().get("compass_interactive") or {}).get("core") or {}
         raw_goal, raw_evidence, raw_claims = decode_state(checkpoint.get(STATE_KEY))
         goal, evidence, claims = parse_goal_state(raw_goal), parse_evidence(raw_evidence), parse_claims(raw_claims)
+        # The last review's assessed statuses, while the saved ledger is still the one they were made on.
+        review = saved.get("closing_review") or {}
+        if review.get("statuses") and len(review.get("key") or ()) == 2:
+            latest = max((item.sequence for item in evidence), default=0)
+            claims = with_assessment(claims, (review["key"], review["statuses"]), latest)
         phase, reason, error = "not_loaded", "", claims.state.last_maintenance_error
         brief = (
             render_active_brief(claims, goal, evidence) if goal.description or goal.conclusions else claims.latest_brief
