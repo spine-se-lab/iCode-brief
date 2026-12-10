@@ -305,7 +305,8 @@ class ClaimInspector:
             # The assessed status and the rule-based level are separate facts: show both.
             cited = f" (cites {', '.join(status.evidence_refs)})" if status.evidence_refs else ""
             state = "expired: its linked Claims changed" if status.expired or not coverage.assessed else "standing"
-            lines.append(f"Assessed status: {status.status} [{state}]{cited}. {status.why}".rstrip())
+            basis = " on a repository-state check" if status.about == "repository_state" else ""
+            lines.append(f"Assessed status: {status.status} [{state}]{basis}{cited}. {status.why}".rstrip())
         lines.append("Covered by:")
         if not coverage.claim_ids:
             lines.append("- (none)")

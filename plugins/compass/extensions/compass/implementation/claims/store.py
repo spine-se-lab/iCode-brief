@@ -1159,7 +1159,7 @@ class ClaimStore:
         """Record the assessed statuses that hold on the current links; returns those accepted.
 
         A status must cite Evidence of the requirement's current linked Claims (``met`` a passing
-        test run). An accepted one replaces the requirement's earlier record and stands until its
+        test run or, for a repository-state requirement, a successful inspecting command). An accepted one replaces the requirement's earlier record and stands until its
         links change. No Claim, link or level changes, and the revision does not advance.
         """
         async with self._lock:
@@ -1171,7 +1171,7 @@ class ClaimStore:
                 linked = coverage.get(requirement_id, RequirementCoverage()).claim_ids
                 allowed = {ref for claim in linked for ref in self._claims_by_id[claim].evidence_refs}
                 if requirement_id in coverage and status_holds(
-                    record.status, record.evidence_refs, allowed, self._evidence_lookup
+                    record.status, record.evidence_refs, allowed, self._evidence_lookup, record.about
                 ):
                     statuses[requirement_id] = replace(record, claim_ids=linked, expired=False)
                     accepted[requirement_id] = record.status
@@ -1566,11 +1566,31 @@ def _expire_statuses(
     }
 
 
-def status_holds(status: str, refs: tuple[str, ...], allowed: set[str], evidence_lookup) -> bool:
-    """A status stands only on Evidence the requirement's linked Claims cite; ``met`` needs a passing test run."""
+def status_holds(
+    status: str, refs: tuple[str, ...], allowed: set[str], evidence_lookup, about: str = "behaviour"
+) -> bool:
+    """A status stands only on Evidence the requirement's linked Claims cite.
+
+    ``met`` needs a passing test run. A requirement about the state of the repository, which no
+    test exercises, is also met on a successful shell command that only inspects (the read,
+    search and safe classes: git status, git log, ls). Such a command runs no project code and
+    cannot show how code behaves, so it never settles a behaviour requirement.
+    """
     cited = [item for ref in refs if ref in allowed and (item := evidence_lookup(ref)) is not None]
     if status == "met":
-        return any(item.kind == "test" and item.exit_code == 0 for item in cited)
+        return any(
+            item.exit_code == 0
+            and (
+                item.kind == "test"
+                or (
+                    about == "repository_state"
+                    and item.kind == "observation"
+                    and item.tool_kind == "shell"
+                    and item.action_class in {"read", "search", "safe"}
+                )
+            )
+            for item in cited
+        )
     if status == "partial":
         return any(item.kind != "change" for item in cited)
     return status == "unverified"

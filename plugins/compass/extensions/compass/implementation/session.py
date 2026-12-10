@@ -82,13 +82,19 @@ _ASSESS_RULES = (
     "test run, 'tests': the names of the tests it ran ('tests_from' says whether they were read from its output or "
     "from the test files it ran). 'items' lists each requirement with its rule-based marker (! no usable evidence, "
     "? limited support such as a code read or a newly written test, none for an existing repository test) and the "
-    "current Claims linked to it with the Evidence IDs they cite. Give each item one status:\n"
+    "current Claims linked to it with the Evidence IDs they cite. First say what each item is 'about': "
+    "'behaviour' when it describes how the code behaves; 'repository_state' only when it describes the state of "
+    "the repository or the work process and no code behaviour (work on a new branch, commit the changes, a file "
+    "exists or is left untouched). Then give it one status:\n"
     "- met: a cited test run passed (kind test, exit code 0) and its 'tests' include a test whose name describes "
     "this requirement's behaviour (when 'tests' is empty, its command or output must name such a test). A passing "
     "run with a matching test name is enough: do not ask to see the assertions or the whole output, and do not "
     "lower the status because output was shortened. A newly written test counts like an existing one. A "
     "requirement with several distinct parts needs a matching test for each part, in any cited passing run. Cite "
     "the run or runs in evidence_refs.\n"
+    "- met, for a repository_state item only: a cited command that just inspects the repository (git status, git "
+    "log, git branch, ls) succeeded (exit code 0) and the end of its output shows that state after the last "
+    "change. No test run is needed. A behaviour item is never met without a passing test run.\n"
     "- partial: matching tests passed for some parts but none is listed for another part, or only an executed "
     "check that is not a test run (a script, a reproduction) or a code read supports it. 'why' names the part "
     "that has no test.\n"
@@ -143,9 +149,10 @@ _ASSESS_SCHEMA = {
             "items": {
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["id", "status", "why", "check", "evidence_refs"],
+                "required": ["id", "about", "status", "why", "check", "evidence_refs"],
                 "properties": {
                     "id": {"type": "string"},
+                    "about": {"type": "string", "enum": ["behaviour", "repository_state"]},
                     "status": {"type": "string", "enum": ["met", "partial", "unverified"]},
                     "why": {"type": "string", "maxLength": 240},
                     "check": {"type": "string", "maxLength": 240},
@@ -710,6 +717,7 @@ class CompassSession:
                     why=" ".join(str(entry["why"]).split())[:240],
                     check=" ".join(str(entry["check"]).split())[:240],
                     evidence_refs=tuple(str(ref) for ref in entry["evidence_refs"]),
+                    about=entry["about"],
                 )
                 for entry in json.loads(reply.text)["assessments"]
                 if entry["id"] in allowed

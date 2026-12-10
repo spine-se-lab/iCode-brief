@@ -136,6 +136,7 @@ class RequirementCoverage:
 
 
 REQUIREMENT_STATUSES: Final[tuple[str, ...]] = ("met", "partial", "unverified")
+REQUIREMENT_SUBJECTS: Final[tuple[str, ...]] = ("behaviour", "repository_state")
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,7 +145,9 @@ class RequirementStatus:
 
     It stands only while the requirement is linked to exactly ``claim_ids``, the active Claims it
     was assessed on: a Claim that expires, or a newly linked one, expires the record for good.
-    A later assessment writes a new record; an expired one is never revived.
+    A later assessment writes a new record; an expired one is never revived. ``about`` is what the
+    model said the requirement describes: code behaviour, which only a passing test run settles,
+    or the state of the repository (a branch, a commit, a file), which a command inspecting it settles.
     """
 
     status: str
@@ -153,6 +156,7 @@ class RequirementStatus:
     evidence_refs: tuple[str, ...] = ()
     claim_ids: tuple[str, ...] = ()
     expired: bool = False
+    about: str = "behaviour"
 
 
 @dataclass(frozen=True, slots=True)
@@ -598,6 +602,7 @@ def _parse_requirement_status(raw: object) -> dict[str, RequirementStatus]:
                 evidence_refs=_strings(row.get("evidence_refs")),
                 claim_ids=_strings(row.get("claim_ids")),
                 expired=row.get("expired") is True,
+                about=about if (about := _text(row.get("about"))) in REQUIREMENT_SUBJECTS else "behaviour",
             )
     return result
 
