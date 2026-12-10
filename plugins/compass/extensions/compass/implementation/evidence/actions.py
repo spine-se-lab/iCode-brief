@@ -298,7 +298,7 @@ def inspect_action(
 
     created = _dedupe(
         [
-            *(normalize_path(match) for match in _REDIRECT_RE.findall(command)),
+            *(normalize_path(match) for match in _REDIRECT_RE.findall(_without_program_heredocs(command))),
             *(normalize_path(match) for match in _COPY_DEST_RE.findall(command)),
             *(normalize_path(match) for match in _TOUCH_RE.findall(command)),
         ]
@@ -374,11 +374,13 @@ def classify_shell(
         created_paths = created_paths | frozenset(normalize_path(path) for path in temp_written)
     else:
         temp_written = ()
+    # The body of a heredoc fed to an interpreter is program text: an arrow, "cp" or "rm" in it is
+    # not a shell redirection or command. The inline-writer rule below still reads it as code.
     if re.search(
         r"\bsed\s+-i\b|\bgit\s+(?:apply|am)\b|\bpatch\s+-p\d?\b|"
         r"(?<![0-9>])(?:1)?>>?\s*\S+\.\w+|\b(?:cp|mv|touch)\b|"
         r"\bgit\s+(?:checkout|restore)\b[^\n|;&]*\s\S+\.\w+|(?:^|[\s;&|])rm\s+",
-        mutation_command,
+        _without_program_heredocs(mutation_command),
     ):
         return "change"
     # An inline script that writes files and launches nothing is an edit, not a
@@ -487,6 +489,84 @@ def is_verification_attempt(command: str) -> bool:
         }:
             return True
     return False
+
+
+def _without_program_heredocs(command: str) -> str:
+    """``command`` without the bodies of heredocs fed to an interpreter (python, node, ruby, perl)."""
+    kept: list[str] = []
+    until = ""
+    for line in command.split("\n"):
+        if until:
+            if line.strip() == until:
+                until = ""
+            continue
+        kept.append(line)
+        if (match := _HEREDOC_RE.search(line)) and re.search(
+            r"(?:^|[\s;&|/])(?:python[\d.]*|node|ruby|perl)\b[^|;&\n]*$", line[: match.start()]
+        ):
+            until = match.group(1)
+    return "\n".join(kept)
+
+
+def printed_test_status(command: str, output: str) -> tuple[str, int] | None:
+    """Test runs whose own exit status the command printed, as (test command, status).
+
+    ``pytest tests; echo "EXIT=$?"`` discards the runner's status from the shell's, but prints it:
+    the labelled line in the output is that run's status. Only a runner that stands alone (not
+    behind ``&&`` or in a pipe) directly before the ``echo`` counts, and the echo needs a label,
+    so that a bare number in the output is never taken for a status. With every printed status
+    zero the passing runs are returned joined by ``&&``; otherwise the first failing run.
+    """
+    steps: list[tuple[str, str] | None] = []  # (segment, operator after it); None where parsing stops
+    until = ""
+    for line in command.split("\n"):
+        if until:
+            if line.strip() == until:
+                until = ""
+            continue
+        if match := _HEREDOC_RE.search(line):
+            until = match.group(1)
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        operators: list[str] = []
+        segments = _status_proving_segments(line, allow_pipes=True, operators=operators)
+        if not segments or _SCRIPT_CONTROL_RE.search(line):
+            steps.append(None)
+            continue
+        steps.extend(zip(segments, [*operators, ";"], strict=True))
+    output = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", output)
+    found: list[tuple[str, re.Pattern[str]]] = []
+    for index, step in enumerate(steps[:-1]):
+        following = steps[index + 1]
+        before = steps[index - 1] if index else None
+        if step is None or following is None or step[1] != ";" or (before is not None and before[1] != ";"):
+            continue
+        try:
+            runner = tuple(shlex.split(step[0]))
+            echo = shlex.split(following[0])
+        except ValueError:
+            continue
+        if not echo or echo[0] != "echo" or "'" in following[0] or not _argv_is_test(runner, depth=0):
+            continue
+        text = " ".join(word for word in echo[1:] if not re.fullmatch(r"-[neE]+", word))
+        if text.count("$?") != 1 or len(text.replace("$?", "").strip()) < 3:
+            continue
+        pattern = re.escape(text).replace(re.escape("$?"), r"(\d+)")
+        found.append((step[0], re.compile(rf"(?m)^{pattern}\s*$")))
+    statuses: list[tuple[str, int]] = []
+    used: dict[str, int] = {}
+    for runner_text, pattern in found:
+        matches = pattern.findall(output)
+        # Runs sharing a label print it once each, in order; any other count proves nothing.
+        if len(matches) != sum(other.pattern == pattern.pattern for _, other in found):
+            return None
+        position = used.get(pattern.pattern, 0)
+        used[pattern.pattern] = position + 1
+        statuses.append((runner_text, int(matches[position])))
+    if not statuses:
+        return None
+    failed = next(((text, status) for text, status in statuses if status), None)
+    return failed or (" && ".join(text for text, _ in statuses), 0)
 
 
 def split_trailing_check(command: str, *, succeeded: bool) -> tuple[str, str]:

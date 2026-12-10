@@ -126,8 +126,8 @@
   },
   "adapters/icode/ui/commands.py": {
     "bundle_path": "adapters/ui/commands.py",
-    "source_sha256": "a405938a66ff6ca394528e2528f718adf29eff95b0ca23fea3c36de1c107ee55",
-    "bundle_sha256": "c56c3cac38fd2c5f3ae6edf7246eef199fe1c571a47ff3df0cd2ccc4730e516d"
+    "source_sha256": "a98c792d22eb4e04bbcd472721f9733499594add8273156c18acae9664be2d91",
+    "bundle_sha256": "057a43a986668b878d43aceab9af9d0bba465b2e085f744f4817f4720e9a1176"
   },
   "adapters/icode/ui/details.py": {
     "bundle_path": "adapters/ui/details.py",
@@ -206,8 +206,8 @@
   },
   "claims/inspection.py": {
     "bundle_path": "implementation/claims/inspection.py",
-    "source_sha256": "8f975a6d6ee324c5e4b135723a531fa186cda9aeeebfb79d7b0eaff8f4e80948",
-    "bundle_sha256": "9d61fa2a79973e2e650b68b0042513828e62cd851577a55d3d6577a4e35ea79e"
+    "source_sha256": "24a27fbd8c8597ab70c4a684bf609ca2c6ac000f91a2f39f1ff87f3c12b0d482",
+    "bundle_sha256": "192ba305ae86527666fbebe4c14aae5dd8eb3c4264b16c84b47fc31d2f40c1e5"
   },
   "claims/maintenance.py": {
     "bundle_path": "implementation/claims/maintenance.py",
@@ -216,13 +216,13 @@
   },
   "claims/models.py": {
     "bundle_path": "implementation/claims/models.py",
-    "source_sha256": "e2e8152cbe25af437613f37d62abe51954d502d5681435ecfe659805e1a3dc8c",
-    "bundle_sha256": "e2e8152cbe25af437613f37d62abe51954d502d5681435ecfe659805e1a3dc8c"
+    "source_sha256": "7e05561b5b4168e26958cc5c6270a0bfcc118487a330c95d03d251f2d03f8baa",
+    "bundle_sha256": "7e05561b5b4168e26958cc5c6270a0bfcc118487a330c95d03d251f2d03f8baa"
   },
   "claims/store.py": {
     "bundle_path": "implementation/claims/store.py",
-    "source_sha256": "17506d2f692fc22f5add5f16efafbc757b5893179b2312f2b40428d6b9d5ad40",
-    "bundle_sha256": "c0b9746bfdc969a3fbea157a5c26b61b6ea1729550ec438b95594d0b43d5050d"
+    "source_sha256": "e40641c541e348fe40b391defd0053a4e4b3ab05f6c56658675c155d017b703f",
+    "bundle_sha256": "5254e253bf49778fa45103736b21d4eee6f4de598741212b68268fb8889253f0"
   },
   "cli.py": {
     "bundle_path": "implementation/cli.py",
@@ -281,8 +281,8 @@
   },
   "evidence/actions.py": {
     "bundle_path": "implementation/evidence/actions.py",
-    "source_sha256": "4e595c9772f0c2939ade362cc904a3433e0d2205445590e390beb074039f5e4e",
-    "bundle_sha256": "a6cc2e738f10e77d4d57f77299bf047f826126ee869197f303fbdb7675f2ebad"
+    "source_sha256": "3169f0ccb506f24d7d82301d3e8ba03c0b9dabcdc6cf9bf16c2be50f98e2e6f4",
+    "bundle_sha256": "0d8d67991c58a50d16b2d71cf46d2c3981548819c50a7eab6e09719f738c8955"
   },
   "evidence/models.py": {
     "bundle_path": "implementation/evidence/models.py",
@@ -291,8 +291,8 @@
   },
   "evidence/observation.py": {
     "bundle_path": "implementation/evidence/observation.py",
-    "source_sha256": "5a15049adef9a3c85527c42c06562c3e7a02f6b2f4499a93fd0945ea92bac880",
-    "bundle_sha256": "8b74f982b0319b4108ae28846b439b04d869f21b9dbae6bf5719b550f5ec2340"
+    "source_sha256": "6ae1b294ded0c8f74cd5ecb46e02cfdf3591413d740b15569f266e7d1f5151f0",
+    "bundle_sha256": "8e68618186c39176491916fc9af0dfde52e0e9741a8e3052b077d118c7a16421"
   },
   "evidence/semantics.py": {
     "bundle_path": "implementation/evidence/semantics.py",
@@ -311,8 +311,8 @@
   },
   "gate/controller.py": {
     "bundle_path": "implementation/gate/controller.py",
-    "source_sha256": "c8d4544a2e2e412f822ac63f77210f100bda347e597657d811fb22ccc3478e58",
-    "bundle_sha256": "df3566570b9884ca748f863dc9b60d7127cdc8360a08a5ce7b86bcdb2e867aae"
+    "source_sha256": "43a2fc3c06af32242d223df5d48133787ddba82535f4ee8fda40af85677aeb8f",
+    "bundle_sha256": "838eb49013387cfab0840c1144a089b0bc37a7bf7f4b6132d8660ba7541ecf64"
   },
   "gate/maintenance.py": {
     "bundle_path": "implementation/gate/maintenance.py",
@@ -361,8 +361,8 @@
   },
   "session.py": {
     "bundle_path": "implementation/session.py",
-    "source_sha256": "4744881b6491b9fe5f31493ae171d155a5d481dfc7eb94cf1406c6092e146557",
-    "bundle_sha256": "b4f96be6b18618dc2755d2f9594e69bd9acadec3257f74995e76ad689234a9fd"
+    "source_sha256": "8ab05462afbec20c5b093a80d4c92340685eb9311d78a3f3b01c24b170e8a4d2",
+    "bundle_sha256": "cc99242aa171516fbb468d710314d193e48ef390bdc1b217c82be5e6cbe8c77f"
   },
   "state.py": {
     "bundle_path": "implementation/state.py",

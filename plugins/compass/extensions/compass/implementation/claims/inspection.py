@@ -299,7 +299,14 @@ class ClaimInspector:
             return f"not found: {ref}"
         coverage = self._claims.snapshot().state.requirement_coverage.get(normalized, RequirementCoverage())
         label = "Constraint" if prefix == "K" else "Requirement"
-        lines = [normalized, requirement_legend(), f"{label}: {content}", f"Level: {coverage.level}", "Covered by:"]
+        lines = [normalized, requirement_legend(), f"{label}: {content}", f"Level: {coverage.level}"]
+        status = self._claims.snapshot().state.requirement_status.get(normalized)
+        if status is not None:
+            # The assessed status and the rule-based level are separate facts: show both.
+            cited = f" (cites {', '.join(status.evidence_refs)})" if status.evidence_refs else ""
+            state = "expired: its linked Claims changed" if status.expired or not coverage.assessed else "standing"
+            lines.append(f"Assessed status: {status.status} [{state}]{cited}. {status.why}".rstrip())
+        lines.append("Covered by:")
         if not coverage.claim_ids:
             lines.append("- (none)")
         else:

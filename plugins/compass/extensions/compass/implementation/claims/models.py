@@ -130,10 +130,29 @@ class RequirementCoverage:
     level: CoverageLevel = "none"
     expired_ids: tuple[str, ...] = ()
     assessed: str = ""
-    """The final review's status (met, partial or unverified), shown instead of the level's marker.
+    """The standing assessed status (met, partial or unverified), shown instead of the level's marker.
 
-    Set only on the session's view of an unchanged ledger, never stored: any later maintenance
-    rebuilds coverage without it, so the rule-based marker returns."""
+    Derived from the requirement's ``RequirementStatus`` record while that record stands."""
+
+
+REQUIREMENT_STATUSES: Final[tuple[str, ...]] = ("met", "partial", "unverified")
+
+
+@dataclass(frozen=True, slots=True)
+class RequirementStatus:
+    """A model's assessment of one requirement, validated by the host when it was recorded.
+
+    It stands only while the requirement is linked to exactly ``claim_ids``, the active Claims it
+    was assessed on: a Claim that expires, or a newly linked one, expires the record for good.
+    A later assessment writes a new record; an expired one is never revived.
+    """
+
+    status: str
+    why: str = ""
+    check: str = ""
+    evidence_refs: tuple[str, ...] = ()
+    claim_ids: tuple[str, ...] = ()
+    expired: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -276,6 +295,7 @@ class ClaimState:
     last_maintenance_error: str = ""
     maintenance_rejections: tuple[dict, ...] = ()
     requirement_checks: tuple[RequirementCheck, ...] = ()
+    requirement_status: dict[str, RequirementStatus] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -332,6 +352,7 @@ def parse_claims(raw: object) -> ClaimSnapshot:
         )
         if isinstance(state_map.get("maintenance_rejections", []), (list, tuple))
         else (),
+        requirement_status=_parse_requirement_status(state_map.get("requirement_status")),
         requirement_checks=tuple(
             (
                 check
@@ -411,8 +432,14 @@ def serialize_claims(snapshot: ClaimSnapshot) -> dict[str, object]:
                     "claim_ids": list(coverage.claim_ids),
                     "level": coverage.level,
                     "expired_ids": list(coverage.expired_ids),
+                    "assessed": coverage.assessed,
                 }
                 for requirement_id, coverage in snapshot.state.requirement_coverage.items()
+            },
+            "requirement_status": {
+                requirement_id: asdict(record)
+                | {"evidence_refs": list(record.evidence_refs), "claim_ids": list(record.claim_ids)}
+                for requirement_id, record in snapshot.state.requirement_status.items()
             },
             "weak_requirement_since": dict(snapshot.state.weak_requirement_since),
         },
@@ -535,10 +562,12 @@ def _parse_requirement_coverage(
             continue
         claim_ids = raw_coverage
         expired_ids: object = ()
+        assessed = ""
         level: CoverageLevel = "none"
         if isinstance(raw_coverage, dict):
             claim_ids = raw_coverage.get("claim_ids")
             expired_ids = raw_coverage.get("expired_ids")
+            assessed = _text(raw_coverage.get("assessed"))
             raw_level = _text(raw_coverage.get("level"))
             if raw_level in COVERAGE_LEVELS:
                 level = raw_level  # type: ignore[assignment]
@@ -546,7 +575,30 @@ def _parse_requirement_coverage(
             claim_ids=tuple(value for value in _strings(claim_ids) if value in known_claim_ids),
             level=level,
             expired_ids=tuple(value for value in _strings(expired_ids) if value in recorded_ids),
+            assessed=assessed if assessed in REQUIREMENT_STATUSES else "",
         )
+    return result
+
+
+def _parse_requirement_status(raw: object) -> dict[str, RequirementStatus]:
+    if not isinstance(raw, dict):
+        return {}
+    result: dict[str, RequirementStatus] = {}
+    for requirement_id, row in raw.items():
+        if (
+            isinstance(requirement_id, str)
+            and _is_requirement_id(requirement_id)
+            and isinstance(row, dict)
+            and _text(row.get("status")) in REQUIREMENT_STATUSES
+        ):
+            result[requirement_id] = RequirementStatus(
+                status=_text(row.get("status")),
+                why=_text(row.get("why"))[:240],
+                check=_text(row.get("check"))[:240],
+                evidence_refs=_strings(row.get("evidence_refs")),
+                claim_ids=_strings(row.get("claim_ids")),
+                expired=row.get("expired") is True,
+            )
     return result
 
 

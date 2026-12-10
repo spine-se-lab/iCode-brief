@@ -28,7 +28,7 @@ from .briefing.render import (
 )
 from .claims.inspection import ClaimInspector
 from .claims.maintenance import ClaimMaintenance, closing_has_work
-from .claims.models import RequirementCoverage, evidence_id, statement_excerpt
+from .claims.models import RequirementCoverage, RequirementStatus, evidence_id, statement_excerpt
 from .claims.store import ClaimDelta, ClaimStore
 from .conversation.statements import StatementBuffer
 from .events import BriefUpdated, ClaimsUpdated, EvidenceUpdated, GoalUpdated, MaintenanceStatusUpdated
@@ -115,31 +115,6 @@ _ASSESS_SCHEMA = {
         }
     },
 }
-
-
-def with_assessment(snapshot, assessment, latest_sequence: int):
-    """``snapshot`` with the review's assessed statuses, while the ledger is still in the state they were made on.
-
-    ``assessment`` is (key, statuses), key being (claims revision, latest evidence sequence).
-    """
-    if not assessment or tuple(assessment[0]) != (snapshot.state.revision, latest_sequence):
-        return snapshot
-    statuses = assessment[1]
-    coverage = {
-        identity: replace(item, assessed=statuses.get(identity, ""))
-        for identity, item in snapshot.state.requirement_coverage.items()
-    }
-    return replace(snapshot, state=replace(snapshot.state, requirement_coverage=coverage))
-
-
-def _assessment_holds(status, refs, allowed, evidence) -> bool:
-    """A status stands only on Evidence its current linked Claims cite; ``met`` needs a passing test run."""
-    cited = [evidence[ref] for ref in refs if ref in allowed and ref in evidence]
-    if status == "met":
-        return any(item.kind == "test" and item.exit_code == 0 for item in cited)
-    if status == "partial":
-        return any(item.kind != "change" for item in cited)
-    return status == "unverified"
 
 
 def _marker(coverage) -> str:
@@ -297,7 +272,6 @@ class CompassSession:
         self._maintenance_config = maintenance_config or MaintenanceTriggerConfig()
         self._maintenance_interval = maintenance_interval
         self._call_settings = call_settings or CallSettings()
-        self._assessment: tuple[tuple[int, int], dict[str, str]] | None = None
         self._manual = False
         self.last_searches: tuple[str, ...] = ()  # how the latest inspect matched each question
         self.statements = StatementBuffer()
@@ -592,15 +566,17 @@ class CompassSession:
         )
 
     async def assess_requirements(self) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
-        """The final review's status for each requirement, with why and the check that would settle it.
+        """Assess every requirement still marked, and record the statuses that hold in the ledger.
 
         One small model call over the recorded Claims and Evidence; it changes no Claim, link or level.
-        A status stands only when the Evidence it cites belongs to the requirement's current linked
-        Claims, and ``met`` only on a passing test run; otherwise the rule-based marker stays. Returns
-        (statuses, reasons, checks); all empty without a model or when the call fails.
+        The ledger accepts a status only when the Evidence it cites belongs to the requirement's current
+        linked Claims, and ``met`` only on a passing test run; otherwise the earlier marker stays. An
+        accepted status stands until the requirement's links change. Returns (accepted statuses,
+        reasons, checks); all empty without a model or when the call fails.
         """
         snapshot = self.claims.snapshot_for_review(frozenset(), repo_path=self._repo_path())
-        requirements = requirement_entries(self.goals.snapshot())
+        open_now = self.open_markers()
+        requirements = [row for row in requirement_entries(self.goals.snapshot()) if row[0] in open_now]
         model = self._model()
         if not requirements or model is None:
             return {}, {}, {}
@@ -639,20 +615,20 @@ class CompassSession:
                 }
             )
 
-        def parse(reply):
-            statuses, reasons, checks = {}, {}, {}
-            for entry in json.loads(reply.text)["assessments"]:
-                identity = entry["id"]
-                if identity not in allowed:
-                    continue
-                reasons[identity] = " ".join(str(entry["why"]).split())[:240]
-                checks[identity] = " ".join(str(entry["check"]).split())[:240]
-                if _assessment_holds(entry["status"], entry["evidence_refs"], allowed[identity], evidence):
-                    statuses[identity] = entry["status"]
-            return statuses, {k: v for k, v in reasons.items() if v}, {k: v for k, v in checks.items() if v}
+        def parse(reply) -> dict[str, RequirementStatus]:
+            return {
+                entry["id"]: RequirementStatus(
+                    status=entry["status"],
+                    why=" ".join(str(entry["why"]).split())[:240],
+                    check=" ".join(str(entry["check"]).split())[:240],
+                    evidence_refs=tuple(str(ref) for ref in entry["evidence_refs"]),
+                )
+                for entry in json.loads(reply.text)["assessments"]
+                if entry["id"] in allowed
+            }
 
         try:
-            return await structured_call(
+            proposed = await structured_call(
                 model,
                 system_prompt=_ASSESS_RULES,
                 user_prompt=json.dumps({"items": items}, ensure_ascii=False),
@@ -666,7 +642,13 @@ class CompassSession:
                 ),
             )
         except ModelCallError:
-            return {}, {}, {}  # the rule-based markers and reasons stand in
+            return {}, {}, {}  # the earlier markers and the ledger's own reasons stand in
+        accepted = await self.claims.record_requirement_status(proposed)
+        return (
+            accepted,
+            {identity: record.why for identity, record in proposed.items() if record.why},
+            {identity: record.check for identity, record in proposed.items() if record.check},
+        )
 
     def review_checks(self) -> tuple[str, ...]:
         """Bounded, actionable checks; delivery and Claim wording cannot close them."""
@@ -916,30 +898,12 @@ class CompassSession:
             await self.publish_maintenance_status()
 
     def _current_claims(self):
-        """Project pending mutations without consuming evidence or rewriting the ledger.
-
-        The final review's assessed statuses apply while the ledger and evidence are those it assessed.
-        """
+        """Project pending mutations without consuming evidence or rewriting the ledger."""
         processed = self.claims.snapshot().state.processed_evidence_seq
-        snapshot = self.claims.snapshot_for_review(
+        return self.claims.snapshot_for_review(
             frozenset(evidence_id(item.sequence) for item in self.evidence.snapshot() if item.sequence > processed),
             repo_path=self._repo_path(),
         )
-        return with_assessment(snapshot, self._assessment, self._ledger_key()[1])
-
-    def _ledger_key(self) -> tuple[int, int]:
-        return (
-            self.claims.snapshot().state.revision,
-            max((item.sequence for item in self.evidence.snapshot()), default=0),
-        )
-
-    def apply_assessment(self, statuses: Mapping[str, str], *, key: tuple[int, int] | None = None) -> None:
-        """Show these statuses in place of the rule until the ledger or the evidence changes.
-
-        ``key`` is the ledger state they were assessed on (a resumed session passes the saved
-        one); they apply only while the ledger is still in that state.
-        """
-        self._assessment = (key or self._ledger_key(), dict(statuses)) if statuses else None
 
     def current_claims(self):
         """The claim view the Brief and the review show, assessed statuses included."""

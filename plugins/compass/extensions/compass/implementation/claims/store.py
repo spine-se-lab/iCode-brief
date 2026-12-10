@@ -29,6 +29,7 @@ from .models import (
     CoverageLevel,
     RequirementCheck,
     RequirementCoverage,
+    RequirementStatus,
     claim_id,
     parse_claim_id,
     parse_claims,
@@ -243,6 +244,7 @@ class ClaimStore:
                     set(active),
                     self._snapshot.conflict_notes,
                     expired=_expired_links(self._snapshot.state.requirement_coverage),
+                    statuses=self._snapshot.state.requirement_status,
                 ),
             ),
         )
@@ -322,6 +324,7 @@ class ClaimStore:
                         set(active),
                         snapshot.conflict_notes,
                         expired=_expired_links(snapshot.state.requirement_coverage),
+                        statuses=snapshot.state.requirement_status,
                     ),
                 ),
             )
@@ -984,7 +987,21 @@ class ClaimStore:
                 evidence_ids=evidence_delta_ids,
                 added_pairs=added_pairs,
             )
-            coverage = _project_coverage(coverage_ids, records, active_set, tuple(notes), expired=expired_links)
+            # A status stands only on the links it was assessed on: one that no longer stands
+            # expires for good, and a changed task contract starts with none.
+            statuses = (
+                {}
+                if replace_requirement_coverage
+                else {
+                    requirement_id: record
+                    for requirement_id, record in self._snapshot.state.requirement_status.items()
+                    if not requirement_ids or requirement_id in requirement_ids
+                }
+            )
+            coverage = _project_coverage(
+                coverage_ids, records, active_set, tuple(notes), expired=expired_links, statuses=statuses
+            )
+            statuses = _expire_statuses(statuses, coverage)
             weak_requirement_since: dict[str, int] = {}
             # Remember even requirements the model omitted, without fabricating
             # an assessed coverage row. Full replacement may remove old task IDs.
@@ -1069,6 +1086,7 @@ class ClaimStore:
                 requirement_coverage=coverage,
                 weak_requirement_since=weak_requirement_since,
                 requirement_checks=checks,
+                requirement_status=statuses,
             )
             ordered = tuple(sorted(records.values(), key=lambda record: parse_claim_id(record.id) or 0))
             snapshot = ClaimSnapshot(
@@ -1136,6 +1154,36 @@ class ClaimStore:
                 self._snapshot = previous
                 raise
             return self._snapshot
+
+    async def record_requirement_status(self, proposed: dict[str, RequirementStatus]) -> dict[str, str]:
+        """Record the assessed statuses that hold on the current links; returns those accepted.
+
+        A status must cite Evidence of the requirement's current linked Claims (``met`` a passing
+        test run). An accepted one replaces the requirement's earlier record and stands until its
+        links change. No Claim, link or level changes, and the revision does not advance.
+        """
+        async with self._lock:
+            previous = self._snapshot
+            coverage = previous.state.requirement_coverage
+            statuses = dict(previous.state.requirement_status)
+            accepted: dict[str, str] = {}
+            for requirement_id, record in proposed.items():
+                linked = coverage.get(requirement_id, RequirementCoverage()).claim_ids
+                allowed = {ref for claim in linked for ref in self._claims_by_id[claim].evidence_refs}
+                if requirement_id in coverage and status_holds(
+                    record.status, record.evidence_refs, allowed, self._evidence_lookup
+                ):
+                    statuses[requirement_id] = replace(record, claim_ids=linked, expired=False)
+                    accepted[requirement_id] = record.status
+            if not accepted:
+                return {}
+            self._install(replace(previous, state=replace(previous.state, requirement_status=statuses)))
+            try:
+                await self._persist_audit()
+            except OSError:
+                self._install(previous)
+                raise
+            return accepted
 
     def _derive_grounding(
         self,
@@ -1257,6 +1305,7 @@ class ClaimStore:
             active,
             snapshot.conflict_notes,
             expired=_expired_links(snapshot.state.requirement_coverage),
+            statuses=snapshot.state.requirement_status,
         )
         weak_requirement_since = {
             requirement_id: snapshot.state.weak_requirement_since.get(requirement_id, snapshot.state.processed_step)
@@ -1269,6 +1318,7 @@ class ClaimStore:
                 snapshot.state,
                 requirement_coverage=coverage,
                 weak_requirement_since=weak_requirement_since,
+                requirement_status=_expire_statuses(snapshot.state.requirement_status, coverage),
             ),
         )
         self._next_sequence = max((parse_claim_id(item.id) or 0 for item in snapshot.claims), default=0) + 1
@@ -1504,6 +1554,28 @@ def _expired_links(coverage: dict[str, RequirementCoverage]) -> dict[str, tuple[
     return {requirement_id: item.expired_ids for requirement_id, item in coverage.items() if item.expired_ids}
 
 
+def _expire_statuses(
+    statuses: dict[str, RequirementStatus], coverage: dict[str, RequirementCoverage]
+) -> dict[str, RequirementStatus]:
+    """Mark every status that no longer stands as expired; an expired one never stands again."""
+    return {
+        requirement_id: record
+        if record.expired or (requirement_id in coverage and coverage[requirement_id].assessed)
+        else replace(record, expired=True)
+        for requirement_id, record in statuses.items()
+    }
+
+
+def status_holds(status: str, refs: tuple[str, ...], allowed: set[str], evidence_lookup) -> bool:
+    """A status stands only on Evidence the requirement's linked Claims cite; ``met`` needs a passing test run."""
+    cited = [item for ref in refs if ref in allowed and (item := evidence_lookup(ref)) is not None]
+    if status == "met":
+        return any(item.kind == "test" and item.exit_code == 0 for item in cited)
+    if status == "partial":
+        return any(item.kind != "change" for item in cited)
+    return status == "unverified"
+
+
 def _project_coverage(
     coverage_ids: dict[str, tuple[str, ...]],
     records: dict[str, ClaimRecord],
@@ -1511,11 +1583,13 @@ def _project_coverage(
     notes: tuple[tuple[str, str, str], ...],
     *,
     expired: dict[str, tuple[str, ...]] | None = None,
+    statuses: dict[str, RequirementStatus] | None = None,
 ) -> dict[str, RequirementCoverage]:
     """Keep links to active Claims only, and remember the stale Claims a requirement lost.
 
     A lost stale Claim stays in ``expired_ids`` until the requirement's current links
-    support it at least as strongly as that Claim did before it went stale.
+    support it at least as strongly as that Claim did before it went stale. A recorded
+    status is shown (``assessed``) only while the links are exactly those it was assessed on.
     """
     conflicts = {
         (a, b) if _is_requirement_id(a) else (b, a)
@@ -1543,7 +1617,9 @@ def _project_coverage(
             and _LEVEL_PRIORITY[_coverage_level((record_id,), {record_id: replace(record, needs_refresh=False)})]
             > _LEVEL_PRIORITY[level]
         )
-        coverage[requirement_id] = RequirementCoverage(eligible, level, lost)
+        status = (statuses or {}).get(requirement_id)
+        stands = status is not None and not status.expired and set(status.claim_ids) == set(eligible)
+        coverage[requirement_id] = RequirementCoverage(eligible, level, lost, status.status if stands else "")
     return coverage
 
 

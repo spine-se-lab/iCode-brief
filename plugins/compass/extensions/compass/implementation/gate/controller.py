@@ -130,10 +130,6 @@ class CompassGate:
         if saved is not None and "requirements_pending" not in saved:
             claims = session.claims.snapshot()
             saved["requirements_pending"] = bool(claims.claims and not claims.state.requirement_coverage)
-        # A resumed session shows the last review's assessed statuses while its ledger is unchanged.
-        review = (saved or {}).get("closing_review") or {}
-        if review.get("statuses") and len(review.get("key") or ()) == 2:
-            session.apply_assessment(review["statuses"], key=tuple(review["key"]))
         self.session = session
         self._checkpoint = saved
         return session
@@ -438,9 +434,9 @@ class CompassGate:
             closing, ran = await self._closing_review(session)
             if ran and "error" not in closing:
                 error = session.maintenance_status().error
-            # With the markers updated, say briefly why each one is still there: once per ledger state.
-            # New evidence since the previous review that left its markers as they were: reuse its
-            # sentences and end the review loop. A repeat with no new evidence returns the same review.
+            # Markers already reflect the statuses the ledger holds. New evidence since the previous
+            # review that left them as that review did: reuse its sentences and end the review loop.
+            # A repeat with no new evidence returns the same review.
             markers = session.open_markers()
             seen = outcome["latest_evidence_seq"]
             previous = self.state()[STATE].get("last_open")
@@ -451,30 +447,27 @@ class CompassGate:
                 and (previous["evidence_seq"] < seen or previous["unchanged"])
             )
             if unchanged:
-                closing.setdefault("statuses", previous.get("statuses", {}))
                 closing.setdefault("explanations", previous["explanations"])
                 closing.setdefault("checks", previous["checks"])
-            elif closing["open_after"] and "statuses" not in closing:
-                # The final status of each requirement is assessed from its cited evidence; where
-                # the assessment does not stand, the rule-based marker stays.
-                closing["statuses"], closing["explanations"], closing["checks"] = await session.assess_requirements()
-            statuses = closing.get("statuses", {})
+            elif markers and "explanations" not in closing:
+                # Each requirement still marked is assessed from its cited evidence and the status
+                # recorded in the ledger; where it does not hold, the earlier marker stays.
+                _, closing["explanations"], closing["checks"] = await session.assess_requirements()
+                markers = session.open_markers()
+                self.queue_brief(session)  # the final Brief shows the assessed statuses
             explanations = closing.get("explanations", {})
-            session.apply_assessment(statuses)
-            self.queue_brief(session)  # the final Brief shows the assessed statuses
             self.state()[STATE]["last_open"] = {
                 "markers": markers,
-                "statuses": statuses,
                 "explanations": explanations,
                 "checks": closing.get("checks", {}),
                 "evidence_seq": seen,
                 "unchanged": unchanged,
             }
+            standing = [item.assessed for item in session.current_claims().state.requirement_coverage.values()]
             requirement_count = len(requirement_entries(session.goals.snapshot()))
-            assessment = {
-                status: sum(value == status for value in statuses.values())
-                for status in ("met", "partial", "unverified")
-            } | {"by_rule": requirement_count - len(statuses)}
+            assessment = {status: standing.count(status) for status in ("met", "partial", "unverified")} | {
+                "by_rule": requirement_count - sum(bool(status) for status in standing)
+            }
             state = session.claims.snapshot().state
             latest = self.latest_brief()
             failures = outcome["failure_review"]
@@ -491,7 +484,7 @@ class CompassGate:
                     "open_before": closing["open_before"],
                     "open_after": closing["open_after"],
                     "explained": len(explanations),
-                    "assessed": len(statuses),
+                    "assessed": sum(bool(status) for status in standing),
                     "unchanged": unchanged,
                     "groups_returned": len(open_items.get("groups", ())),
                     "items_omitted": open_items.get("omitted_items", 0),

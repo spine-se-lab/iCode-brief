@@ -13,6 +13,7 @@ from .actions import (
     is_test_attempt,
     is_test_command,
     pipefail_test_stage,
+    printed_test_status,
     split_trailing_check,
 )
 from .models import EvidenceKind, evidence_excerpt
@@ -53,6 +54,14 @@ async def record_observation(tracker, observation: ToolObservation):
                 ),
             )
             observation = replace(observation, arguments={**args, key: check}, action_input="")
+        elif (printed := printed_test_status(args[key], observation.result)) and classify_shell(args[key]) not in {
+            "change",
+            "environment",
+        }:
+            # The command printed its test runs' own status: record those runs with that status.
+            observation = replace(
+                observation, arguments={**args, key: printed[0]}, exit_code=printed[1], failed=False, action_input=""
+            )
     return await _record(tracker, observation)
 
 
