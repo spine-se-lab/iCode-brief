@@ -608,6 +608,11 @@ Rules:
 - requirement_coverage adds links to claims (existing or <new:i>) addressing the same field, behavior or artifact.
   This is relevance, NOT satisfaction. Empty covered_by or omitted rows mean NO CHANGE to existing links.
   For a previously unassessed requirement, an empty row records that no related claim has been found yet.
+- Link a test-run claim to EVERY requirement whose behaviour its tests exercise, not only to one: a test file or
+  suite that covers several functions or rules is relevant to each requirement it checks, even when the claim is
+  worded as "the suite passes". Judge from the test names and output in its evidence. When a requirement has a
+  current test-run claim and a one-off script or code-read claim about the same behaviour, link the test-run claim
+  too; never leave a requirement linked only to the weaker claim while a relevant test-run claim exists.
 - coverage_retractions removes one existing link only when new evidence shows the association itself was wrong.
   Specify requirement_id, claim_id, a concrete reason and evidence_refs from evidence_delta (not retrieved history).
   Missing new evidence, a different phase, or not mentioning a claim this round is NOT a reason to unlink it.
@@ -1915,7 +1920,8 @@ def _build_prompt(
             "same condition whose sequence is greater than latest_change_sequence. If one exists, create a new "
             "Claim that states that check's result and cites that Evidence; the stale Claim has expired and is never "
             "reused. If none exists, add nothing for it. (2) Then link each requirement_ids "
-            "entry in requirement_coverage only to relevant current Claims, including the new ones. Do not invent Evidence, present an "
+            "entry in requirement_coverage only to relevant current Claims, including the new ones, and to every current "
+            "test-run Claim whose tests exercise it. Do not invent Evidence, present an "
             "earlier result as current, or reword a limitation to remove a marker; what stays weak is reported "
             "to the agent as it is."
         )
