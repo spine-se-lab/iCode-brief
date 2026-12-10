@@ -185,11 +185,13 @@ def _open_requirements(snapshot, requirements, evidence):
     return rows
 
 
-def _review_unverified(snapshot, requirements, evidence, limit=8, explanations=None, checks=None):
+def _review_unverified(snapshot, requirements, evidence, limit=8, explanations=None, checks=None, unchanged=False):
     """The final review's open list: each marked requirement, why it is marked and the check that settles it.
 
     ``explanations`` and ``checks`` are the sentences written after the closing maintenance pass; a
     requirement without one gets the ledger's own. Requirements sharing all three share a row.
+    ``unchanged`` means the markers are those of the previous review: asking for another review
+    would only repeat it, so the agent is told to report the items instead.
     """
     groups = {}
     for row in _open_requirements(snapshot, requirements, evidence):
@@ -199,14 +201,26 @@ def _review_unverified(snapshot, requirements, evidence, limit=8, explanations=N
     if not groups:
         return {}
     shown = list(groups)[:limit]
+    if unchanged:
+        instructions = (
+            "These markers are the same as at your previous review_compass_brief() call: the checks since then "
+            "did not change them. Do not call review_compass_brief() again for them. In the final answer, state "
+            "each ID below and why it is left (for example, its check cannot be run here, or no existing "
+            "repository test covers this new behaviour). A marker is not proof of a defect, and this review "
+            "does not block submission."
+        )
+    else:
+        instructions = (
+            "Before you finish, settle these: after a closing maintenance pass they are still marked "
+            "! (no usable evidence recorded, or only a check made before a later edit) or ? (limited support). "
+            "'why' says what is missing and 'check' what to run. For each item, run that check (or an equivalent "
+            "same-condition check) on the final code, then call review_compass_brief() once more so the markers are "
+            "updated. Leave an item only when its check cannot be run here, or when a ? stays only because no existing "
+            "repository test covers new behaviour; then state its ID and that reason in the final answer. "
+            "A marker is not proof of a defect, and this review does not block submission."
+        )
     return {
-        "instructions": "Before you finish, settle these: after a closing maintenance pass they are still marked "
-        "! (no usable evidence recorded, or only a check made before a later edit) or ? (limited support). "
-        "'why' says what is missing and 'check' what to run. For each item, run that check (or an equivalent "
-        "same-condition check) on the final code, then call review_compass_brief() once more so the markers are "
-        "updated. Leave an item only when its check cannot be run here, or when a ? stays only because no existing "
-        "repository test covers new behaviour; then state its ID and that reason in the final answer. "
-        "A marker is not proof of a defect, and this review does not block submission.",
+        "instructions": instructions,
         "groups": [{"items": groups[key], "marker": key[0], "why": key[1], "check": key[2]} for key in shown],
         "omitted_items": sum(len(groups[key]) for key in list(groups)[limit:]),
     }
@@ -511,19 +525,28 @@ class CompassSession:
             "guidance": REVIEW_GUIDANCE,
         }
 
+    def open_markers(self) -> dict[str, str]:
+        """The ! or ? of each requirement and constraint the Brief still marks, in contract order."""
+        coverage = self._current_claims().state.requirement_coverage
+        markers = {
+            identity: _marker(coverage.get(identity)) for identity, _ in requirement_entries(self.goals.snapshot())
+        }
+        return {identity: marker for identity, marker in markers.items() if marker}
+
     def closing_focus(self) -> tuple[str, ...]:
         """Requirements and constraints the Brief still marks ! or ?."""
-        coverage = self._current_claims().state.requirement_coverage
-        return tuple(
-            identity for identity, _ in requirement_entries(self.goals.snapshot()) if _marker(coverage.get(identity))
-        )
+        return tuple(self.open_markers())
 
     def closing_due(self, *, seen: int = 0) -> bool:
         """Whether a closing pass has a stale Claim to re-read against a check it has not been shown."""
         return closing_has_work(self.claims.snapshot(), self.closing_focus(), self.evidence.snapshot(), seen=seen)
 
     def open_items(
-        self, explanations: Mapping[str, str] | None = None, checks: Mapping[str, str] | None = None
+        self,
+        explanations: Mapping[str, str] | None = None,
+        checks: Mapping[str, str] | None = None,
+        *,
+        unchanged: bool = False,
     ) -> dict:
         """Why each remaining ! or ? is there and what to run, bounded; adds no model call or evidence."""
         return _review_unverified(
@@ -532,6 +555,7 @@ class CompassSession:
             self.evidence.snapshot(),
             explanations=explanations,
             checks=checks,
+            unchanged=unchanged,
         )
 
     async def explain_open(self) -> tuple[dict[str, str], dict[str, str]]:
