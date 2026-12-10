@@ -311,8 +311,8 @@
   },
   "gate/controller.py": {
     "bundle_path": "implementation/gate/controller.py",
-    "source_sha256": "43a2fc3c06af32242d223df5d48133787ddba82535f4ee8fda40af85677aeb8f",
-    "bundle_sha256": "838eb49013387cfab0840c1144a089b0bc37a7bf7f4b6132d8660ba7541ecf64"
+    "source_sha256": "365a14925071b4fdf9b65e8d8b07bf1587522c8efe6cbb68a5be575481e68142",
+    "bundle_sha256": "8332e8d98af2145adb71b4f5e9e8a885edf8e56d066d2ac9e793eb567cbcc8ad"
   },
   "gate/maintenance.py": {
     "bundle_path": "implementation/gate/maintenance.py",
@@ -361,8 +361,8 @@
   },
   "session.py": {
     "bundle_path": "implementation/session.py",
-    "source_sha256": "8ab05462afbec20c5b093a80d4c92340685eb9311d78a3f3b01c24b170e8a4d2",
-    "bundle_sha256": "cc99242aa171516fbb468d710314d193e48ef390bdc1b217c82be5e6cbe8c77f"
+    "source_sha256": "6c78f77a171e25f07ca57f25a4c3cedec1f0b9186b906db134ce139fe2f4e90d",
+    "bundle_sha256": "1a826e7296823a32299043b51314bb17921aec4efb6fe0faa5683c409a950af0"
   },
   "state.py": {
     "bundle_path": "implementation/state.py",

@@ -434,32 +434,36 @@ class CompassGate:
             closing, ran = await self._closing_review(session)
             if ran and "error" not in closing:
                 error = session.maintenance_status().error
-            # Markers already reflect the statuses the ledger holds. New evidence since the previous
-            # review that left them as that review did: reuse its sentences and end the review loop.
-            # A repeat with no new evidence returns the same review.
-            markers = session.open_markers()
+            # Each requirement still marked and without a standing status is assessed from its cited
+            # evidence and the status recorded in the ledger; where it does not hold, the earlier
+            # marker stays. The others keep the status, reason and check the ledger already holds.
+            # A repeat with the same ledger and evidence returns the same review with no new call.
             seen = outcome["latest_evidence_seq"]
+            assessed_at = [session.claims.snapshot().state.revision, seen]
             previous = self.state()[STATE].get("last_open")
+            explanations: dict[str, str] = {}
+            checks: dict[str, str] = {}
+            if previous is not None and previous.get("assessed_at") == assessed_at:
+                explanations, checks = previous["explanations"], previous["checks"]
+            elif session.open_markers():
+                accepted, explanations, checks = await session.assess_requirements()
+                if accepted:
+                    self.queue_brief(session)  # the final Brief shows the assessed statuses
+            # New evidence since the previous review that left the same requirements open ends the
+            # review loop, whatever marker each carries: a status that lapsed and was assessed again
+            # is no progress.
+            still_open = list(session.open_markers())
             unchanged = (
-                bool(markers)
+                bool(still_open)
                 and previous is not None
-                and previous["markers"] == markers
+                and previous.get("open") == still_open
                 and (previous["evidence_seq"] < seen or previous["unchanged"])
             )
-            if unchanged:
-                closing.setdefault("explanations", previous["explanations"])
-                closing.setdefault("checks", previous["checks"])
-            elif markers and "explanations" not in closing:
-                # Each requirement still marked is assessed from its cited evidence and the status
-                # recorded in the ledger; where it does not hold, the earlier marker stays.
-                _, closing["explanations"], closing["checks"] = await session.assess_requirements()
-                markers = session.open_markers()
-                self.queue_brief(session)  # the final Brief shows the assessed statuses
-            explanations = closing.get("explanations", {})
             self.state()[STATE]["last_open"] = {
-                "markers": markers,
+                "open": still_open,
                 "explanations": explanations,
-                "checks": closing.get("checks", {}),
+                "checks": checks,
+                "assessed_at": assessed_at,
                 "evidence_seq": seen,
                 "unchanged": unchanged,
             }
@@ -473,7 +477,7 @@ class CompassGate:
             failures = outcome["failure_review"]
             pending_steps = sum(item.sequence > state.processed_evidence_seq for item in session.evidence.snapshot())
             priority = list(session.review_checks())
-            open_items = session.open_items(explanations, closing.get("checks", {}), unchanged=unchanged)
+            open_items = session.open_items(explanations, checks, unchanged=unchanged)
             # One row per review call: when it came, and what the closing pass left for the agent.
             self.state()[STATE]["reviews"] = [
                 *self.state()[STATE].get("reviews", [])[-19:],
@@ -540,7 +544,7 @@ class CompassGate:
                     "or cite the supporting result. "
                     "open_items lists what the Brief still marks ! or ? after a closing maintenance pass, each with why and the check to run; "
                     "run each check on the final code and call review once more, or name the ID and why its check cannot be run in the final answer; "
-                    "when open_items says the markers are unchanged since your previous review, do not call review again. "
+                    "when open_items says the same items were open at your previous review, do not call review again. "
                     'Use inspect_compass_brief(["contract_review"]) only if you need the full requirement/claim comparison records. '
                     "Before committing/submitting the patch or reporting completion, inspect the listed IDs "
                     "against the latest Brief; check concrete failures and unverified public behavior within the remaining budget. "
