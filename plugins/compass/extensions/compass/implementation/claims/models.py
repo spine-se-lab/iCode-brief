@@ -129,6 +129,11 @@ class RequirementCoverage:
     claim_ids: tuple[str, ...] = ()
     level: CoverageLevel = "none"
     expired_ids: tuple[str, ...] = ()
+    assessed: str = ""
+    """The final review's status (met, partial or unverified), shown instead of the level's marker.
+
+    Set only on the session's view of an unchanged ledger, never stored: any later maintenance
+    rebuilds coverage without it, so the rule-based marker returns."""
 
 
 @dataclass(frozen=True, slots=True)

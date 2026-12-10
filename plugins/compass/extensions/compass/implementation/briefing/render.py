@@ -69,6 +69,12 @@ def _claims_intro(snapshot: ClaimSnapshot, shown: int, labels=(), *, compact=Fal
     )
 
 
+ASSESSED_NOTE = (
+    "Markers reflect the final review's assessment of each requirement against its cited Evidence; "
+    'inspect_compass_brief(["R1"]) shows the rule-based level.'
+)
+
+
 def requirement_legend(levels=(), *, compact=False) -> str:
     return (
         "Legend (also used below): ! = no strong evidence recorded; "
@@ -486,7 +492,10 @@ def _coverage_marker(coverage: RequirementCoverage) -> str:
     """No marker, ``?`` or ``!``, from the support of the requirement's active Claims only.
 
     Support whose Claim expired after a later change counts for nothing: the row shows ``!``.
+    A status the final review assessed from cited evidence takes the place of the rule.
     """
+    if coverage.assessed:
+        return {"met": "", "partial": "? ", "unverified": "! "}[coverage.assessed]
     if coverage.level == "repo_test":
         return ""
     if coverage.level in {"repo", "new_test"}:
@@ -508,6 +517,11 @@ def _append_requirement_section(
     lines.extend(("", title))
     if show_legend:
         lines.append(requirement_legend())
+        if any(
+            snapshot.state.requirement_coverage.get(requirement_id, RequirementCoverage()).assessed
+            for requirement_id, _ in items
+        ):
+            lines.append(ASSESSED_NOTE)
     for requirement_id, content in items:
         coverage = snapshot.state.requirement_coverage.get(requirement_id, RequirementCoverage())
         identifiers = f" ({', '.join(coverage.claim_ids)})" if coverage.claim_ids else ""
@@ -967,6 +981,11 @@ def _render_minimal_brief(
         lines.append(f"{title}:")
         if prefix == "R" or not any(identity.startswith("R") for identity, _ in requirements):
             lines.append(requirement_legend(compact=True))
+            if any(
+                snapshot.state.requirement_coverage.get(identity, RequirementCoverage()).assessed
+                for identity, _ in requirements
+            ):
+                lines.append(ASSESSED_NOTE)
         lines.extend(rows)
     footer = (
         f"Evidence step: {step}; Steps since last reminder: {max(0, step - snapshot.state.last_brief_step)}. "

@@ -447,18 +447,30 @@ class CompassGate:
                 and (previous["evidence_seq"] < seen or previous["unchanged"])
             )
             if unchanged:
+                closing.setdefault("statuses", previous.get("statuses", {}))
                 closing.setdefault("explanations", previous["explanations"])
                 closing.setdefault("checks", previous["checks"])
-            elif closing["open_after"] and "explanations" not in closing:
-                closing["explanations"], closing["checks"] = await session.explain_open()
+            elif closing["open_after"] and "statuses" not in closing:
+                # The final status of each requirement is assessed from its cited evidence; where
+                # the assessment does not stand, the rule-based marker stays.
+                closing["statuses"], closing["explanations"], closing["checks"] = await session.assess_requirements()
+            statuses = closing.get("statuses", {})
             explanations = closing.get("explanations", {})
+            session.apply_assessment(statuses)
+            self.queue_brief(session)  # the final Brief shows the assessed statuses
             self.state()[STATE]["last_open"] = {
                 "markers": markers,
+                "statuses": statuses,
                 "explanations": explanations,
                 "checks": closing.get("checks", {}),
                 "evidence_seq": seen,
                 "unchanged": unchanged,
             }
+            requirement_count = len(requirement_entries(session.goals.snapshot()))
+            assessment = {
+                status: sum(value == status for value in statuses.values())
+                for status in ("met", "partial", "unverified")
+            } | {"by_rule": requirement_count - len(statuses)}
             state = session.claims.snapshot().state
             latest = self.latest_brief()
             failures = outcome["failure_review"]
@@ -475,6 +487,7 @@ class CompassGate:
                     "open_before": closing["open_before"],
                     "open_after": closing["open_after"],
                     "explained": len(explanations),
+                    "assessed": len(statuses),
                     "unchanged": unchanged,
                     "groups_returned": len(open_items.get("groups", ())),
                     "items_omitted": open_items.get("omitted_items", 0),
@@ -503,9 +516,12 @@ class CompassGate:
                 "priority_checks": priority,
                 "review_items": review_items,
                 "closing_maintenance": {
-                    key: value for key, value in closing.items() if key not in {"key", "explanations", "checks"}
+                    key: value
+                    for key, value in closing.items()
+                    if key not in {"key", "explanations", "checks", "statuses"}
                 },
                 "open_items": open_items,
+                "assessment": assessment,
                 "review_guidance": REVIEW_GUIDANCE,
                 "failure_evidence_ids": [item["evidence_id"] for item in failures],
                 "pending_maintenance_items": sum(
@@ -617,7 +633,9 @@ class CompassGate:
                     {
                         "evidence_seq": latest,
                         **{
-                            key: value for key, value in closing.items() if key not in {"key", "explanations", "checks"}
+                            key: value
+                            for key, value in closing.items()
+                            if key not in {"key", "explanations", "checks", "statuses"}
                         },
                     },
                 ]
