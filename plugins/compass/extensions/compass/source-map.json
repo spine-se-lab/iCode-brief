@@ -311,8 +311,8 @@
   },
   "gate/controller.py": {
     "bundle_path": "implementation/gate/controller.py",
-    "source_sha256": "5e468807674721d9a371eb4fa0e19f67983157be05494c9b17038ebd86e50c53",
-    "bundle_sha256": "2689c3e27a3f54ac6487291f260da4a6011003f713040a63c81e8a439b43a167"
+    "source_sha256": "f91075d99a14b6ab08e57586a4a7ef512f16f459ddf64bd519222a16542dfa86",
+    "bundle_sha256": "98e14c6119e5bfbe617a922270afb557efa428c1dc9557020bdd0c1f90a9252d"
   },
   "gate/maintenance.py": {
     "bundle_path": "implementation/gate/maintenance.py",

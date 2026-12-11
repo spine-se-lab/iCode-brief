@@ -674,16 +674,19 @@ class CompassGate:
                     },
                 ]
                 self.save()
-            await self._assess_at_turn_end(session, latest)
+            await self._assess_lapsed(session, latest, "turn_end")
             return outcome
 
-    async def _assess_at_turn_end(self, session: CompassSession, latest: int) -> None:
+    async def _assess_lapsed(self, session: CompassSession, latest: int, when: str) -> None:
         """One assessment of the requirements still marked without a standing status, per ledger state.
 
-        A check the agent ran after its last review is linked only by the turn-end closing pass,
-        which expires the status assessed before it; nobody will call review again, so the
-        assessment runs here. No call when nothing marked has a linked Claim without a standing
-        status, or when this ledger state was already assessed, by a review or here.
+        A requirement's status is the model's, never the rule's: every maintenance window that
+        changes the ledger (new or expired Claims, changed links) lapses the statuses assessed
+        on the old links, so each window is followed by an assessment of what lapsed, and the
+        turn-end closing pass, which links a check run after the last review, by another. The
+        rule-based marker shows only until then, or when the ledger refuses the model's status.
+        No call when nothing marked has a linked Claim without a standing status, or when this
+        ledger state was already assessed, by a review or here.
         """
         saved = self.state()[STATE]
         key = [session.claims.snapshot().state.revision, latest]
@@ -691,13 +694,13 @@ class CompassGate:
         if not any(
             (row := coverage.get(identity)) is not None and row.claim_ids and not row.assessed
             for identity in session.open_markers()
-        ) or key in (saved.get("turn_end_assessed_at"), (saved.get("last_open") or {}).get("assessed_at")):
+        ) or key in (saved.get("assessed_at"), (saved.get("last_open") or {}).get("assessed_at")):
             return
         accepted, _, _ = await session.assess_requirements(linked_only=True)
-        saved["turn_end_assessed_at"] = key
-        saved["turn_end_assessments"] = [
-            *saved.get("turn_end_assessments", [])[-19:],
-            {"evidence_seq": latest, "revision": key[0], "accepted": len(accepted)},
+        saved["assessed_at"] = key
+        saved["assessments"] = [
+            *saved.get("assessments", [])[-39:],
+            {"when": when, "evidence_seq": latest, "revision": key[0], "accepted": len(accepted)},
         ]
         if accepted:
             self.queue_brief(session)  # the saved Brief shows the assessed statuses
@@ -775,6 +778,11 @@ class CompassGate:
             await self._recover_rejections(session)
             state = session.claims.snapshot().state
             after = state.revision
+            if after > before:
+                # The window changed the ledger: statuses assessed on the old links lapsed.
+                latest = max((item.sequence for item in session.evidence.snapshot()), default=0)
+                await self._assess_lapsed(session, latest, "window")
+                state = session.claims.snapshot().state
             if decision.trigger and state.last_maintenance_ok and after > before:
                 self.state()[STATE]["requirements_pending"] = False
             if any(
