@@ -15,10 +15,23 @@ from .maintenance import MaintenanceTriggerDecision
 from ..persistence.session_store import SessionStore
 from ..ports import EventSink, MaintenanceModel, SessionArtifactStore
 from ..provenance import dump
-from ..session import _URGENT_STEPS, REVIEW_GUIDANCE, CompassSession
+from ..session import _URGENT_STEPS, REVIEW_GUIDANCE, REVIEW_GUIDANCE_AGAIN, CompassSession
 from ..task_contract.extraction import requirement_entries
 
 STATE = "compass_tools"
+# What the review says about checks that failed earlier in the session. It names their Evidence IDs
+# and leaves it to the agent to open the ones that matter, instead of sending it to the whole list.
+FAILED_CHECKS_GUIDANCE = (
+    "failure_evidence_ids lists the checks that failed earlier in this session; they are not automatically "
+    "current defects. For each, say in the final answer whether the code was fixed, the test expectation was "
+    "corrected, or it remains unverified; pass an E-ID to inspect_compass_brief when you need its original "
+    "command and output. For a changed expectation, quote the original requirement or repository contract "
+    "that authorizes it: a green run alone is not that justification."
+)
+INSPECT_IDS = (
+    "To look closer, pass IDs to inspect_compass_brief: an R or K ID shows the requirement, its status and "
+    "linked Claims; a C ID shows the Claim and its Evidence; an E ID shows the recorded command and output."
+)
 _CONTRACT_POLICY_VERSION = 5
 _COMPASS_INVOCATION_RE = re.compile(
     r"(?:please\s+)?(?:call|use|invoke)\s+"
@@ -477,7 +490,10 @@ class CompassGate:
             failures = outcome["failure_review"]
             pending_steps = sum(item.sequence > state.processed_evidence_seq for item in session.evidence.snapshot())
             priority = list(session.review_checks())
-            open_items = session.open_items(explanations, checks, unchanged=unchanged)
+            # The full guidance is given once per turn; a later review of the turn refers back to it.
+            first = not self.state()[STATE].get("guidance_shown")
+            self.state()[STATE]["guidance_shown"] = True
+            open_items = session.open_items(explanations, checks, unchanged=unchanged, repeat=not first)
             # One row per review call: when it came, and what the closing pass left for the agent.
             self.state()[STATE]["reviews"] = [
                 *self.state()[STATE].get("reviews", [])[-19:],
@@ -499,7 +515,7 @@ class CompassGate:
                 refs = ", ".join(item["evidence_id"] for item in failures[:3])
                 priority.append(
                     f"Historical failed checks: {refs} ({len(failures)} total; not current-defect verdicts). "
-                    "Inspect failure_review and compare the original input/expected/actual with a later "
+                    "Pass an E-ID to inspect_compass_brief and compare the original input/expected/actual with a later "
                     "same-condition result; justify changed expectations from the original contract."
                 )
             # Avoid a second unbounded list of generic urgent items behind the focus list.
@@ -523,7 +539,7 @@ class CompassGate:
                 },
                 "open_items": open_items,
                 "assessment": assessment,
-                "review_guidance": REVIEW_GUIDANCE,
+                "review_guidance": REVIEW_GUIDANCE if first else REVIEW_GUIDANCE_AGAIN,
                 "failure_evidence_ids": [item["evidence_id"] for item in failures],
                 "pending_maintenance_items": sum(
                     not item.get("resolved_revision") for item in state.maintenance_rejections
@@ -539,33 +555,46 @@ class CompassGate:
                         if pending_steps
                         else ""
                     )
-                    + "Start with priority_checks: these are recorded comparison limits, not established defects. "
-                    "Inspect other linked Claims and original Evidence; check each condition if still unverified, "
-                    "or cite the supporting result. "
-                    "open_items lists what the Brief still marks ! or ? after a closing maintenance pass, each with why and the check to run; "
-                    "run each check on the final code and call review once more, or name the ID and why its check cannot be run in the final answer; "
-                    "when open_items says the same items were open at your previous review, do not call review again. "
-                    'Use inspect_compass_brief(["contract_review"]) only if you need the full requirement/claim comparison records. '
-                    "Before committing/submitting the patch or reporting completion, inspect the listed IDs "
-                    "against the latest Brief; check concrete failures and unverified public behavior within the remaining budget. "
-                    "Derive expected results from the original requirements and repository contract, not the implementation. "
-                    "Check affected paths after the latest edit; a passing self-written test covers only its exercised case. "
-                    "For each priority check, cite the same-condition Evidence and contract basis or explicitly report it unverified. Receiving this review, committing, or replacing a Claim does not resolve it. Fix confirmed problems or state what remains unresolved. Weak coverage is not proof of a defect, "
-                    "and an empty review list is not proof of completion. This advisory review does not block submission. "
-                    "For an unclear priority check, pass its R-ID and linked C-ID together to inspect_compass_brief; "
-                    "open a linked E-ID if the input or output matters."
+                    + (
+                        (
+                            "Start with priority_checks: these are recorded comparison limits, not established defects. "
+                            "Inspect other linked Claims and original Evidence; check each condition if still unverified, "
+                            "or cite the supporting result. "
+                            "open_items lists what the Brief still marks ! or ? after a closing maintenance pass, each with why and the check to run; "
+                            "run each check on the final code and call review once more, or name the ID and why its check cannot be run in the final answer; "
+                            "when open_items says the same items were open at your previous review, do not call review again. "
+                            'Use inspect_compass_brief(["contract_review"]) only if you need the full requirement/claim comparison records. '
+                            "Before committing/submitting the patch or reporting completion, inspect the listed IDs "
+                            "against the latest Brief; check concrete failures and unverified public behavior within the remaining budget. "
+                            "Derive expected results from the original requirements and repository contract, not the implementation. "
+                            "Check affected paths after the latest edit; a passing self-written test covers only its exercised case. "
+                            "For each priority check, cite the same-condition Evidence and contract basis or explicitly report it unverified. Receiving this review, committing, or replacing a Claim does not resolve it. Fix confirmed problems or state what remains unresolved. Weak coverage is not proof of a defect, "
+                            "and an empty review list is not proof of completion. This advisory review does not block submission. "
+                            "For an unclear priority check, pass its R-ID and linked C-ID together to inspect_compass_brief; "
+                            "open a linked E-ID if the input or output matters." + " " + INSPECT_IDS
+                        )
+                        if first
+                        else (
+                            "As in your first review of this turn: settle priority_checks and open_items on the final "
+                            "code, or report them as unverified with the reason. Pass any R, K, C or E ID to "
+                            "inspect_compass_brief for its records. This advisory review does not block submission."
+                        )
+                    )
                     + (
                         ' Use inspect_compass_brief(["maintenance"]) for unresolved rejected updates.'
                         if error == "partial_delta"
                         else ""
                     )
                     + (
-                        ' Use inspect_compass_brief(["failure_review"]) for the original failed checks.'
-                        if failures
+                        " Checks that failed earlier are in failure_evidence_ids: pass an E-ID to "
+                        "inspect_compass_brief for its command and output."
+                        if failures and first
                         else ""
                     )
                 ),
-                "failure_review_guidance": COMPLETION_REVIEW if failures else "",
+                "failure_review_guidance": (
+                    "" if not failures else FAILED_CHECKS_GUIDANCE if first else REVIEW_GUIDANCE_AGAIN
+                ),
             }
 
     async def _closing_review(self, session: CompassSession) -> tuple[dict[str, Any], bool]:
@@ -614,6 +643,8 @@ class CompassGate:
         async with self.lock:
             session = await self.ready()
             await self.flush_observations(session)
+            if self.state()[STATE].pop("guidance_shown", None):
+                self.save()  # the next turn's first review gives the full guidance again
             if self.requirements_missing(session):
                 return None
             state = session.claims.snapshot().state

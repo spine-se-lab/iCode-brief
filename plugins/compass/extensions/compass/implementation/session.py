@@ -57,6 +57,8 @@ REVIEW_GUIDANCE = (
     "check its consequences; do not infer the intended behavior from the implementation. "
     "Run missing focused checks or report them as unverified before concluding."
 )
+REVIEW_GUIDANCE_AGAIN = "As in your first review of this turn."
+_CHECK_QUOTE = 200
 _OPEN_REASONS = ("check_error", "stale_check", "runner_status_unknown", "limited_check", "no_linked_check")
 # The ledger's own one-sentence reason for a marker, used when no written explanation is available.
 _OPEN_WHY = {
@@ -239,13 +241,16 @@ def _open_requirements(snapshot, requirements, evidence):
     return rows
 
 
-def _review_unverified(snapshot, requirements, evidence, limit=8, explanations=None, checks=None, unchanged=False):
+def _review_unverified(
+    snapshot, requirements, evidence, limit=8, explanations=None, checks=None, unchanged=False, repeat=False
+):
     """The final review's open list: each marked requirement, why it is marked and the check that settles it.
 
     ``explanations`` and ``checks`` are the sentences written after the closing maintenance pass; a
     requirement without one gets the ledger's own. Requirements sharing all three share a row.
     ``unchanged`` means the same items were open at the previous review: asking for another review
-    would only repeat it, so the agent is told to report the items instead.
+    would only repeat it, so the agent is told to report the items instead. ``repeat`` means the
+    agent already has the full instructions from an earlier review of this turn.
     """
     groups = {}
     for row in _open_requirements(snapshot, requirements, evidence):
@@ -262,6 +267,11 @@ def _review_unverified(snapshot, requirements, evidence, limit=8, explanations=N
             "each ID below and why it is left (for example, its check cannot be run here, or no existing "
             "repository test covers this new behaviour). A marker is not proof of a defect, and this review "
             "does not block submission."
+        )
+    elif repeat:
+        instructions = (
+            "Still marked ! or ? after this review. As before: run each 'check' on the final code and call "
+            "review_compass_brief() once more, or state the ID and why it is left in the final answer."
         )
     else:
         instructions = (
@@ -601,6 +611,7 @@ class CompassSession:
         checks: Mapping[str, str] | None = None,
         *,
         unchanged: bool = False,
+        repeat: bool = False,
     ) -> dict:
         """Why each remaining ! or ? is there and what to run, bounded; adds no model call or evidence."""
         return _review_unverified(
@@ -610,6 +621,7 @@ class CompassSession:
             explanations=explanations,
             checks=checks,
             unchanged=unchanged,
+            repeat=repeat,
         )
 
     async def _assessment_evidence(self, refs) -> dict[str, dict]:
@@ -804,25 +816,41 @@ class CompassSession:
                 )
             else:
                 current_tensions.append(line)
-        specific = []
+        # A requirement the final review assessed as met on a cited passing run is not listed again,
+        # and each other requirement gets one entry: its newest open question, with a count of the
+        # rest. Claim text is shortened; the full records stay available through inspection.
+        met = {
+            identity for identity, coverage in snapshot.state.requirement_coverage.items() if coverage.assessed == "met"
+        }
+        questions: dict[str, list[str]] = {}
         seen_questions = set()
         for check in reversed(checks):
             for clause, question in check.questions:
                 key = check.requirement_id, question
                 created_sequence = dict(check.question_sequences).get(question, check.checked_sequence)
-                if key in seen_questions or answered.get(key, 0) > created_sequence:
+                if check.requirement_id in met or key in seen_questions or answered.get(key, 0) > created_sequence:
                     continue
                 seen_questions.add(key)
                 claim = records.get(check.claim_id)
                 refs = claim.evidence_refs if claim and claim.statement == check.claim_statement else ()
-                specific.append(
+                questions.setdefault(check.requirement_id, []).append(
                     f'{check.requirement_id}: Requirement: "{clause}". '
-                    f'Recorded observation ({check.claim_id}): "{check.claim_statement}". '
+                    f'Recorded observation ({check.claim_id}): "{statement_excerpt(check.claim_statement, _CHECK_QUOTE)}". '
                     f"Check (unverified): {question} "
                     "Use the same public entry point, input/configuration and expected/actual result; "
                     "a broad passing suite or Claim replacement does not close this question."
                     + (f" [{', '.join(refs)}]" if refs else "")
                 )
+        specific = [
+            items[0]
+            + (
+                f" {len(items) - 1} further open questions on {identity} are in "
+                'inspect_compass_brief(["contract_review"]).'
+                if len(items) > 1
+                else ""
+            )
+            for identity, items in questions.items()
+        ]
         lines = []
         groups = {}
         # Concrete differing readings precede absent descriptions; newest within
@@ -837,6 +865,8 @@ class CompassSession:
         seen = set()
         for check, req, quote, relation in pending:
             key = check.requirement_id, " ".join(req.split())
+            if check.requirement_id in met or check.requirement_id in questions:
+                continue
             # A broad clause resolution must not close a more specific question.
             if any(q_req == req for q_req, _ in check.questions):
                 continue
@@ -856,7 +886,7 @@ class CompassSession:
                 historical = current is None or current.statement != check.claim_statement
                 observed.append(
                     f"{check.claim_id} (recorded{', now changed/inactive' if historical else ''}): "
-                    f'"{quote or check.claim_statement}"'
+                    f'"{statement_excerpt(quote or check.claim_statement, _CHECK_QUOTE)}"'
                 )
                 if claim and claim.statement == check.claim_statement:
                     refs.extend(claim.evidence_refs)
