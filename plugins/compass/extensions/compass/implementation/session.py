@@ -661,7 +661,9 @@ class CompassSession:
             shown[ref] = entry
         return shown
 
-    async def assess_requirements(self) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+    async def assess_requirements(
+        self, *, linked_only: bool = False
+    ) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
         """Assess the marked requirements that have no standing status, and record the statuses that hold.
 
         A requirement whose recorded status still stands is not asked about again: its links, and so
@@ -670,7 +672,9 @@ class CompassSession:
         when the Evidence it cites belongs to the requirement's current linked Claims, and ``met``
         only on a passing test run; otherwise the earlier marker stays. Returns (statuses accepted
         now, reasons, checks); the reasons and checks are those of every standing status and of this
-        call, and no status is accepted without a model or when the call fails.
+        call, and no status is accepted without a model or when the call fails. ``linked_only``
+        leaves out requirements with no linked Claim: no status can hold on them, and only a review
+        has a reader for the reason the model would give.
         """
         snapshot = self.claims.snapshot_for_review(frozenset(), repo_path=self._repo_path())
         coverage = snapshot.state.requirement_coverage
@@ -678,7 +682,9 @@ class CompassSession:
         requirements = [
             row
             for row in requirement_entries(self.goals.snapshot())
-            if row[0] in open_now and not (coverage.get(row[0]) or RequirementCoverage()).assessed
+            if row[0] in open_now
+            and not (coverage.get(row[0]) or RequirementCoverage()).assessed
+            and (not linked_only or (coverage.get(row[0]) or RequirementCoverage()).claim_ids)
         ]
         proposed: dict[str, RequirementStatus] = {}
 

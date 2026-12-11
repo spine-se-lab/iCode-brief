@@ -638,7 +638,9 @@ class CompassGate:
         """Persist a tail snapshot and finish our own bookkeeping; this is not delivery or a further agent run.
 
         The agent may edit and re-check after its last review, or never review. The closing pass
-        then runs here, so the saved Brief does not keep markers a recorded later check answers.
+        then runs here, so the saved Brief does not keep markers a recorded later check answers,
+        and what it leaves marked without a standing status is assessed as a review would: the
+        record is saved with the ledger and shown when the session is resumed.
         """
         async with self.lock:
             session = await self.ready()
@@ -672,7 +674,34 @@ class CompassGate:
                     },
                 ]
                 self.save()
+            await self._assess_at_turn_end(session, latest)
             return outcome
+
+    async def _assess_at_turn_end(self, session: CompassSession, latest: int) -> None:
+        """One assessment of the requirements still marked without a standing status, per ledger state.
+
+        A check the agent ran after its last review is linked only by the turn-end closing pass,
+        which expires the status assessed before it; nobody will call review again, so the
+        assessment runs here. No call when nothing marked has a linked Claim without a standing
+        status, or when this ledger state was already assessed, by a review or here.
+        """
+        saved = self.state()[STATE]
+        key = [session.claims.snapshot().state.revision, latest]
+        coverage = session.current_claims().state.requirement_coverage
+        if not any(
+            (row := coverage.get(identity)) is not None and row.claim_ids and not row.assessed
+            for identity in session.open_markers()
+        ) or key in (saved.get("turn_end_assessed_at"), (saved.get("last_open") or {}).get("assessed_at")):
+            return
+        accepted, _, _ = await session.assess_requirements(linked_only=True)
+        saved["turn_end_assessed_at"] = key
+        saved["turn_end_assessments"] = [
+            *saved.get("turn_end_assessments", [])[-19:],
+            {"evidence_seq": latest, "revision": key[0], "accepted": len(accepted)},
+        ]
+        if accepted:
+            self.queue_brief(session)  # the saved Brief shows the assessed statuses
+        self.save()
 
     async def _recover_rejections(self, session: CompassSession) -> None:
         """One repair batch per refresh, at most two attempts per operation key.
