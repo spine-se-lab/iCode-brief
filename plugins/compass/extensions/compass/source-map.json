@@ -361,8 +361,8 @@
   },
   "session.py": {
     "bundle_path": "implementation/session.py",
-    "source_sha256": "c12e0b9c7aafdf57727a961dfd5e9b27a99c5482be0d39b084ff343b7790d0ee",
-    "bundle_sha256": "1b04b44089c3b1e3ff5186f8c0bcf949edc9c4dec602ce80f51a27cb30ee7718"
+    "source_sha256": "876edf660ecd312b62f8eefccf6b0c70ff6fc6079b4412763379d1f66b18707f",
+    "bundle_sha256": "602a429f2a94cffada7db23a8a7f2377d2ee6e6c18a9f6ed7a6250bde7ba134e"
   },
   "state.py": {
     "bundle_path": "implementation/state.py",

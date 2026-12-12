@@ -92,34 +92,30 @@ _ASSESS_RULES = (
     "this requirement's behaviour (when 'tests' is empty, its command or output must name such a test). A passing "
     "run with a matching test name is enough only for the exact condition that name distinguishes; do not "
     "lower the status because output was shortened. A newly written test counts like an existing one. A "
-    "generic label such as independence or idempotence does not establish which object changed, when, or what stayed "
-    "untouched. Where test_source_excerpts are supplied, check their setup, order of calls and actual assertions. "
-    "For a requirement promising independence, compare both execution orders: what happens to the other object "
-    "if it has already run, and if it has never run? Check the observed side effects BEFORE the other object acts. "
-    "A final count can hide an effect that happened too early. A test expecting that effect merely selects an "
-    "interpretation. Without a contract basis allowing the effect, keep partial and name the before/after "
-    "assertion that distinguishes the readings. An explicit independent-state assertion can settle this gap. "
-    "These are source context, never additional passing runs. A self-authored assertion that chooses one of two "
-    "plausible interpretations does not settle the contract. State the unresolved alternative and a discriminating "
-    "test or repository contract to check. If a materially different observable outcome fits the same test name, use "
-    "partial, describe both readings, and ask for a discriminating assertion including the initial state, action and observable result. A "
-    "requirement with several distinct parts needs a matching test for each part, in any cited passing run. Cite "
-    "the run or runs in evidence_refs.\n"
-    "Fill scope_gap BEFORE choosing the status. For self-authored tests, try to falsify the inference: name an "
-    "observable side effect allowed by the assertions that a reasonable reading of the requirement forbids. "
-    "Trace the initial state, call order and intermediate observations in all supplied matching tests, including "
-    "any assertion that encodes the alternative reading. If such a side effect occurs or remains possible, write "
-    "the precise missing verification in scope_gap, even if a matching test passes and repeats the requirement "
-    "verbatim. For an independence guarantee, account explicitly for both orders in why. Return an empty "
-    "scope_gap only when no concrete unresolved condition is supported by the supplied material. In check give "
-    "an actionable observable assertion, with the expected value at the distinguishing point. If the existing "
-    "test asserts the competing outcome, explicitly contrast its expected value with the alternative before the "
-    "second operation. If the competing implementations give the same final result, a verification checking only "
-    "that final result cannot settle the gap. Name the intermediate value to assert; do not ask for another run "
-    "of a condition already present in the source.\n"
+    "test title establishes only the condition it distinguishes. Use test_source_excerpts to compare the actual "
+    "setup, actions and assertions. They describe scope and never count as additional passing runs. A "
+    "requirement with several distinct parts needs a matching test for each part. Cite the runs in evidence_refs.\n"
+    "Before choosing the status, fill scope_gap: which materially different observable outcome fits the passing "
+    "tests but conflicts with a reasonable reading of the contract? Leave it empty if none. If a self-authored "
+    "test encodes one plausible reading, keep partial until the contract or an independent observation settles it. "
+    "Give an executable check of the missing condition, including its initial state and decisive observation.\n"
+    "For items with isolation_probe, fill isolation_observation BEFORE choosing a status. Look at the test where "
+    "the first subject acts while the other has NEVER acted. Inspect the observable effect on that untouched "
+    "subject immediately, before any later action. A test with the second subject already active does not answer "
+    "this question. Copy the test title and its exact decisive assertion from the cited test_source_excerpts. "
+    "For subject quote the requirement text naming WHO acts independently; for other quote the subject protected "
+    "by its negative clause. Copy first_action and other_action from that test (other_action empty only if never "
+    "executed there). The assertion must follow first_action and precede any other_action. Say unchanged, changed, "
+    "or unknown. If the assertion "
+    "expects an effect to have happened, say changed, even when a later action does not repeat the effect. "
+    "Use unknown if the necessary order or intermediate observation is missing. An unconfirmed self-authored "
+    "expectation choosing the coupled reading leaves the public requirement partial. For other items omit this object.\n"
     "- met, for a repository_state item only: a cited command that just inspects the repository (git status, git "
     "log, git branch, ls) succeeded (exit code 0) and the end of its output shows that state after the last "
-    "change. No test run is needed. A behaviour item is never met without a passing test run.\n"
+    "change. For a request to commit all changes, a clean final working tree on the requested branch plus a "
+    "visible commit and evidence of the requested starting branch suffice. A complete file-by-file stat is needed "
+    "only when the requirement names particular files. Leave scope_gap empty for repository_state; describe a "
+    "missing repository fact in check. No test run is needed. A behaviour item is never met without a passing test run.\n"
     "- partial: matching tests passed for some parts but none is listed for another part, or only an executed "
     "check that is not a test run (a script, a reproduction) or a code read supports it. 'why' names the part "
     "that has no test.\n"
@@ -221,6 +217,20 @@ _ASSESS_SCHEMA = {
                 "properties": {
                     "id": {"type": "string"},
                     "about": {"type": "string", "enum": ["behaviour", "repository_state"]},
+                    "isolation_observation": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["subject", "other", "effect", "test", "first_action", "other_action", "assertion"],
+                        "properties": {
+                            "subject": {"type": "string", "maxLength": 60},
+                            "other": {"type": "string", "maxLength": 60},
+                            "effect": {"type": "string", "enum": ["unchanged", "changed", "unknown"]},
+                            "test": {"type": "string", "maxLength": 120},
+                            "first_action": {"type": "string", "maxLength": 120},
+                            "other_action": {"type": "string", "maxLength": 120},
+                            "assertion": {"type": "string", "maxLength": 180},
+                        },
+                    },
                     "scope_gap": {"type": "string", "maxLength": 240},
                     "status": {"type": "string", "enum": ["met", "partial", "unverified"]},
                     "why": {"type": "string", "maxLength": 240},
@@ -813,18 +823,90 @@ class CompassSession:
             {ref for item in items for claim in item["claims"] for ref in claim["evidence"]}, items
         )
 
+        # For explicit independence claims supported only by self-authored runs, a name
+        # can conceal an order-dependent side effect. Require the observed intermediate state.
+        probe_sources = {}
+        for item in items:
+            if not re.search(
+                r"\bindependen(?:t|tly|ce)\b|\bin isolation\b|独立|隔离", item["requirement"], re.IGNORECASE
+            ):
+                continue
+            if not re.search(
+                r"\b(?:not|never|without|unchanged|unaffected|untouched)\b|不|未", item["requirement"], re.IGNORECASE
+            ):
+                continue
+            runs = [
+                evidence[ref]
+                for claim in item["claims"]
+                for ref in claim["evidence"]
+                if ref in evidence and evidence[ref]["kind"] == "test"
+            ]
+            if runs and all(run["class"] == "new_test" for run in runs):
+                item["isolation_probe"] = True
+                probe_sources[item["id"]] = {
+                    ref: evidence[ref].get("test_source_excerpts", {})
+                    for claim in item["claims"]
+                    for ref in claim["evidence"]
+                    if ref in evidence
+                }
+
         def parse(reply) -> dict[str, RequirementStatus]:
-            return {
-                entry["id"]: RequirementStatus(
-                    status="partial" if entry["status"] == "met" and entry.get("scope_gap") else entry["status"],
-                    why=" ".join(str(entry["why"]).split())[:240],
-                    check=" ".join(str(entry["check"] or entry.get("scope_gap", "")).split())[:240],
+            requirements_by_id = dict(requirements)
+            records = {}
+            for entry in json.loads(reply.text)["assessments"]:
+                identity = entry["id"]
+                if identity not in allowed:
+                    continue
+                status = entry["status"]
+                why = " ".join(str(entry["why"]).split())[:240]
+                check = " ".join(str(entry["check"] or entry.get("scope_gap", "")).split())[:240]
+                if entry["about"] == "behaviour" and status == "met" and entry.get("scope_gap"):
+                    status = "partial"
+                if entry["about"] == "behaviour" and identity in probe_sources:
+                    probe = entry.get("isolation_observation") or {}
+                    quote = " ".join(probe.get("assertion", "").split())
+                    title = probe.get("test", "")
+                    first = probe.get("subject", "")
+                    other = probe.get("other", "")
+                    source_text = requirements_by_id[identity].casefold()
+                    named = bool(
+                        first
+                        and other
+                        and first != other
+                        and first.casefold() in source_text
+                        and other.casefold() in source_text
+                    )
+                    action = " ".join(probe.get("first_action", "").split())
+                    later = " ".join(probe.get("other_action", "").split())
+                    witnessed = False
+                    for ref in entry["evidence_refs"]:
+                        code = " ".join(probe_sources[identity].get(ref, {}).get(title, "").split())
+                        start = code.find(action)
+                        observed = code.find(quote, start + len(action))
+                        if (
+                            action
+                            and quote
+                            and start >= 0
+                            and observed >= 0
+                            and (not later or code.find(later) > observed)
+                        ):
+                            witnessed = True
+                            break
+                    if not (named and witnessed and probe.get("effect") == "unchanged"):
+                        if status == "met":
+                            status = "partial"
+                        why = "The cited self-authored checks do not establish isolation with the other subject still in its initial state."
+                        if not named:
+                            first, other = "the independent subject", "the other subject"
+                        check = f"Start fresh. Exercise only “{first[:50]}”. Immediately observe “{other[:50]}”, before any later action. Isolation predicts no change from baseline. Confirm the intended outcome."
+                records[identity] = RequirementStatus(
+                    status=status,
+                    why=why,
+                    check=check,
                     evidence_refs=tuple(str(ref) for ref in entry["evidence_refs"]),
                     about=entry["about"],
                 )
-                for entry in json.loads(reply.text)["assessments"]
-                if entry["id"] in allowed
-            }
+            return records
 
         try:
             proposed = await structured_call(
