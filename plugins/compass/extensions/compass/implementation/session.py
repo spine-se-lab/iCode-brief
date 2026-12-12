@@ -105,7 +105,8 @@ _ASSESS_RULES = (
     "this question. Copy the test title and its exact decisive assertion from the cited test_source_excerpts. "
     "For subject quote the requirement text naming WHO acts independently; for other quote the subject protected "
     "by its negative clause. Copy first_action and other_action from that test (other_action empty only if never "
-    "executed there). The assertion must follow first_action and precede any other_action. Say unchanged, changed, "
+    "executed there). For observable, copy the exact counter, spy or state expression measured in the assertion. "
+    "The assertion must follow first_action and precede any other_action. Say unchanged, changed, "
     "or unknown. If the assertion "
     "expects an effect to have happened, say changed, even when a later action does not repeat the effect. "
     "Use unknown if the necessary order or intermediate observation is missing. An unconfirmed self-authored "
@@ -229,6 +230,7 @@ _ASSESS_SCHEMA = {
                             "first_action": {"type": "string", "maxLength": 120},
                             "other_action": {"type": "string", "maxLength": 120},
                             "assertion": {"type": "string", "maxLength": 180},
+                            "observable": {"type": "string", "maxLength": 60},
                         },
                     },
                     "scope_gap": {"type": "string", "maxLength": 240},
@@ -878,11 +880,18 @@ class CompassSession:
                     )
                     action = " ".join(probe.get("first_action", "").split())
                     later = " ".join(probe.get("other_action", "").split())
+                    grounded_action = ""
+                    grounded_observable = ""
                     witnessed = False
                     for ref in entry["evidence_refs"]:
                         code = " ".join(probe_sources[identity].get(ref, {}).get(title, "").split())
                         start = code.find(action)
                         observed = code.find(quote, start + len(action))
+                        if action and start >= 0:
+                            grounded_action = action
+                            observable = probe.get("observable", "")
+                            if quote and quote in code and observable in quote:
+                                grounded_observable = observable
                         if (
                             action
                             and quote
@@ -898,7 +907,13 @@ class CompassSession:
                         why = "The cited self-authored checks do not establish isolation with the other subject still in its initial state."
                         if not named:
                             first, other = "the independent subject", "the other subject"
-                        check = f"Start fresh. Exercise only “{first[:50]}”. Immediately observe “{other[:50]}”, before any later action. Isolation predicts no change from baseline. Confirm the intended outcome."
+                        operation = grounded_action or first
+                        observation = grounded_observable or other
+                        check = (
+                            f"Fresh fixture, both inactive. Record the baseline of `{observation}`. "
+                            f"Run only `{operation}`. Immediately assert the baseline still holds "
+                            "before activating the other subject."
+                        )
                 records[identity] = RequirementStatus(
                     status=status,
                     why=why,
