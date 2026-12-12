@@ -95,15 +95,24 @@ _ASSESS_RULES = (
     "test title establishes only the condition it distinguishes. Use test_source_excerpts to compare the actual "
     "setup, actions and assertions. They describe scope and never count as additional passing runs. A "
     "requirement with several distinct parts needs a matching test for each part. Cite the runs in evidence_refs.\n"
+    "When previous_check is present, compare it with the cited current test bodies and matching_output. "
+    "Name the decisive observation in why. Close a satisfied check and keep check empty. Do not ask to rerun "
+    "a case already demonstrated. A previous check is a diagnostic question, not an extra requirement. "
+    "Distinguish different preconditions (especially dependent versus unrelated subjects). If only intended "
+    "semantics remain ambiguous, ask for that decision instead of another run of the same test. "
     "Before choosing the status, fill scope_gap: which materially different observable outcome fits the passing "
     "tests but conflicts with a reasonable reading of the contract? Leave it empty if none. If a self-authored "
     "test encodes one plausible reading, keep partial until the contract or an independent observation settles it. "
+    "An edge case outside the stated requirement is not by itself a scope gap. When separate tests distinguish "
+    "both preconditions, judge the specified behaviour and avoid requesting an assertion already shown. "
     "Give an executable check of the missing condition, including its initial state and decisive observation.\n"
     "For items with isolation_probe, fill isolation_observation BEFORE choosing a status. Look at the test where "
-    "the first subject acts while the other has NEVER acted. Inspect the observable effect on that untouched "
+    "the first subject acts while the other has NEVER acted. Prefer a case where the first does not depend "
+    "on the other. Use the baseline assertion after the first action, before the protected subject acts. "
+    "Check a dependency case separately. Inspect the observable effect on that untouched "
     "subject immediately, before any later action. A test with the second subject already active does not answer "
     "this question. Copy the test title and its exact decisive assertion from the cited test_source_excerpts. "
-    "For subject quote the requirement text naming WHO acts independently; for other quote the subject protected "
+    "For subject quote only the noun phrase naming WHO acts independently; for other quote the subject protected "
     "by its negative clause. Copy first_action and other_action from that test (other_action empty only if never "
     "executed there). For observable, copy the exact counter, spy or state expression measured in the assertion. "
     "The assertion must follow first_action and precede any other_action. Say unchanged, changed, "
@@ -179,7 +188,7 @@ def _test_sources(root, files, names, requirements):
             continue
         found = list(_DEFINED_TEST_RE.finditer(source))
         for index, match in enumerate(found):
-            title = match[match.lastindex]
+            title = " ".join(match[match.lastindex].split())[:120]
             if title in names:
                 end = found[index + 1].start() if index + 1 < len(found) else len(source)
                 candidates[title] = source[match.start() : end].strip()[:1250]
@@ -191,16 +200,21 @@ def _test_sources(root, files, names, requirements):
             if s not in {"with", "that", "when", "should", "test", "must", "from"}
         }
 
-    selected = {}
+    # Give each question a first match before adding alternatives for the same question.
+    ranked_matches = []
     for requirement in requirements:
         terms = tokens(requirement)
         ranked = sorted(candidates, key=lambda title: len(tokens(title) & terms), reverse=True)
-        for title in ranked[:3]:
-            if terms & tokens(title):
+        ranked_matches.append([title for title in ranked[:3] if terms & tokens(title)])
+    selected = {}
+    for rank in range(3):
+        for matches in ranked_matches:
+            if rank < len(matches):
+                title = matches[rank]
                 selected[title] = candidates[title]
-        if len(selected) >= 8:
-            break
-    return dict(list(selected.items())[:8])
+                if len(selected) == 8:
+                    return selected
+    return selected
 
 
 _ASSESS_SCHEMA = {
@@ -726,30 +740,52 @@ class CompassSession:
             if record.kind == "observation":
                 entry["output_start"] = " ".join(record.excerpt.split())[:250]
             if record.kind == "test":
-                names = _test_names(_PASSED_TEST_RE, await self.evidence.recorded_output(record))
+                output = await self.evidence.recorded_output(record)
+                names = _test_names(_PASSED_TEST_RE, output)
                 source = "its output: these passed"
-                if not names and record.exit_code == 0:
-                    source = "the test files it ran"
-                    names = await asyncio.to_thread(_defined_tests, self._repo_path(), record.files)
-                    if not names and record.action_class == "new_test":
-                        source = "the test files written in this session, which it ran with the rest"
-                        names = await asyncio.to_thread(_defined_tests, self._repo_path(), written)
-                if record.action_class == "new_test" and names:
-                    changed_after = {
-                        path
-                        for later in records.values()
-                        if later.sequence > record.sequence and later.kind == "change"
-                        for path in later.files
-                    }
-                    files = [path for path in record.files or written if path not in changed_after]
-                    scopes = [
-                        item["requirement"]
-                        for item in items
-                        if any(ref in claim["evidence"] for claim in item["claims"])
-                    ]
+                questions = [item for item in items if any(ref in claim["evidence"] for claim in item["claims"])]
+                checks = [item["previous_check"] for item in questions if item.get("previous_check")]
+                scopes = checks + [item["requirement"] for item in questions]
+                changed_after = {
+                    path
+                    for later in records.values()
+                    if later.sequence > record.sequence and later.kind == "change"
+                    for path in later.files
+                }
+                files = [path for path in record.files if path not in changed_after]
+                # A tail may list a few names but report a complete, unfiltered file run.
+                # Filtered runs can only establish the tests explicitly reported as passed.
+                filtered = re.search(
+                    r"(?:^|\s)(?:-[tk]|-m(?!\s+pytest\b)|--(?:testNamePattern|test-name-pattern|grep|filter))(?:[=\s]|$)|::|\b\d+ (?:skipped|deselected)\b",
+                    record.target + "\n" + output,
+                )
+                if record.exit_code == 0 and not filtered:
+                    count = re.search(r"(?m)^Tests:\s+(\d+) passed, (\d+) total\s*$", output)
+                    if not names or (count and len(names) < int(count[1])):
+                        definitions = await asyncio.to_thread(_defined_tests, self._repo_path(), files)
+                        if not names and not definitions and record.action_class == "new_test" and not record.files:
+                            files = [path for path in written if path not in changed_after]
+                            definitions = await asyncio.to_thread(_defined_tests, self._repo_path(), files)
+                            source = "the test files written in this session, which it ran with the rest"
+                        elif not names:
+                            source = "the test files it ran"
+                        if not count or (
+                            int(count[1]) == int(count[2]) == len(definitions) and set(names) <= set(definitions)
+                        ):
+                            if names:
+                                source = "the full test file matched the passing count; output showed only some names"
+                            names = definitions
+                if names and scopes and record.exit_code == 0:
                     excerpts = await asyncio.to_thread(_test_sources, self._repo_path(), files, names, scopes)
                     if excerpts:
                         entry["test_source_excerpts"] = excerpts
+                        matches = [
+                            statement_excerpt(line.strip(), 180)
+                            for line in output.splitlines()
+                            if _PASSED_TEST_RE.match(line) and any(title in line for title in excerpts)
+                        ]
+                        if matches:
+                            entry["matching_output"] = matches[:8]
                 entry["tests"] = names[:_TESTS_SHOWN]
                 if names:
                     entry["tests_from"] = source
@@ -759,12 +795,12 @@ class CompassSession:
         return shown
 
     async def assess_requirements(
-        self, *, linked_only: bool = False
+        self, *, linked_only: bool = False, recheck: frozenset[str] = frozenset()
     ) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
         """Assess the marked requirements that have no standing status, and record the statuses that hold.
 
-        A requirement whose recorded status still stands is not asked about again: its links, and so
-        the evidence, are as assessed. One small model call over the other marked requirements'
+        A standing status is only revisited on explicit refresh after inspection of an open check.
+        Automatic windows assess only lapsed links. One small model call over the other marked requirements'
         Claims and Evidence; it changes no Claim, link or level. The ledger accepts a status only
         when the Evidence it cites belongs to the requirement's current linked Claims, and ``met``
         only on a passing test run; otherwise the earlier marker stays. Returns (statuses accepted
@@ -780,7 +816,7 @@ class CompassSession:
             row
             for row in requirement_entries(self.goals.snapshot())
             if row[0] in open_now
-            and not (coverage.get(row[0]) or RequirementCoverage()).assessed
+            and (row[0] in recheck if recheck else not (coverage.get(row[0]) or RequirementCoverage()).assessed)
             and (not linked_only or (coverage.get(row[0]) or RequirementCoverage()).claim_ids)
         ]
         proposed: dict[str, RequirementStatus] = {}
@@ -808,6 +844,7 @@ class CompassSession:
             linked = [
                 claims[ref] for ref in (coverage.get(identity) or RequirementCoverage()).claim_ids if ref in claims
             ]
+            previous = snapshot.state.requirement_status.get(identity)
             linked = linked[-4:]
             allowed[identity] = {ref for claim in linked for ref in claim.evidence_refs}
             items.append(
@@ -815,6 +852,11 @@ class CompassSession:
                     "id": identity,
                     "requirement": statement_excerpt(content, 300),
                     "rule_marker": _marker(coverage.get(identity)) or "none",
+                    **(
+                        {"previous_check": previous.check, "previous_evidence": list(previous.evidence_refs)}
+                        if previous and previous.check
+                        else {}
+                    ),
                     "claims": [
                         {"statement": statement_excerpt(claim.statement, 220), "evidence": claim.evidence_refs[-4:]}
                         for claim in linked
@@ -843,7 +885,11 @@ class CompassSession:
                 for ref in claim["evidence"]
                 if ref in evidence and evidence[ref]["kind"] == "test"
             ]
-            if runs and all(run["class"] == "new_test" for run in runs):
+            if (
+                runs
+                and any(run["class"] == "new_test" for run in runs)
+                and all(run["class"] in {"new_test", "other"} for run in runs)
+            ):
                 item["isolation_probe"] = True
                 probe_sources[item["id"]] = {
                     ref: evidence[ref].get("test_source_excerpts", {})
@@ -1112,6 +1158,7 @@ class CompassSession:
             self._detail_renderer,
             model=self._model(),
             call_settings=self._call_settings,
+            assessment_evidence=self._assessment_evidence,
         )
         result = await inspector.inspect_claims(list(refs))
         self.last_searches = tuple(inspector.searches)

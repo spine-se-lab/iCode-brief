@@ -4,7 +4,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from .models import WEAK_COVERAGE_LEVELS, ClaimRecord, RequirementCoverage
+from .models import WEAK_COVERAGE_LEVELS, ClaimRecord, RequirementCoverage, evidence_id
 
 
 def inspection_candidates(requirement, status, evidence):
@@ -12,6 +12,7 @@ def inspection_candidates(requirement, status, evidence):
     terms = set(re.findall(r"[\w-]{3,}", (requirement + " " + (status.check if status else "")).casefold()))
     terms -= {"the", "and", "for", "that", "with", "run", "test", "check", "git", "should", "after", "before"}
     matches = []
+    cited = set(status.evidence_refs) if status else set()
     for item in reversed(evidence):
         if item.kind == "change" and item.outcome == "ok":
             break
@@ -27,7 +28,7 @@ def inspection_candidates(requirement, status, evidence):
         elif item.kind != "test":
             continue
         words = set(re.findall(r"[\w-]{3,}", (item.target + " " + item.excerpt).casefold()))
-        if terms & words:
+        if terms & words or evidence_id(item.sequence) in cited:
             matches.append(item)
             if len(matches) == 3:
                 break

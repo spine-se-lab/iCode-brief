@@ -68,11 +68,13 @@ class ClaimInspector:
         *,
         model=None,
         call_settings: CallSettings | None = None,
+        assessment_evidence=None,
     ) -> None:
         # A question is matched by this model when there is one, by shared words otherwise.
         self._model = model
         self._call_settings = call_settings or CallSettings()
         self.searches: list[str] = []
+        self._assessment_evidence = assessment_evidence
         self._claims = claim_store
         self._evidence = evidence_tracker
         self._goal = goal_tracker
@@ -121,7 +123,7 @@ class ClaimInspector:
             elif parse_evidence_id(ref) is not None:
                 sections.append(self._evidence_text(ref))
             elif re.fullmatch(r"[RK]-?\d+", ref, re.IGNORECASE) is not None:
-                sections.append(self._requirement_text(ref))
+                sections.append(await self._requirement_text(ref))
             elif re.fullmatch(r"\S*(?:/\S*|\.\w{1,5})", ref) is not None:
                 sections.append(self._file_text(ref))
             else:
@@ -187,7 +189,7 @@ class ClaimInspector:
             return f"{head}\nNo recorded Requirement, Claim or Evidence matched."
         notes = "\n".join(f"- {ref}: {why}" for ref, why in picks)
         records = [
-            self._requirement_text(ref)
+            await self._requirement_text(ref)
             if ref[0] in "RK"
             else self._claim_text(ref)
             if ref[0] == "C"
@@ -290,7 +292,7 @@ class ClaimInspector:
         lines.append("If this is not enough, inspect the E-IDs.")
         return "\n".join(lines)
 
-    def _requirement_text(self, ref: str) -> str:
+    async def _requirement_text(self, ref: str) -> str:
         upper = ref.upper()
         prefix = upper[0]
         normalized = f"{prefix}{upper[1:].removeprefix('-')}"
@@ -315,6 +317,23 @@ class ClaimInspector:
                 lines.extend(
                     f"- {evidence_id(item.sequence)}: {item.target[:140]} → {item.excerpt[:220]}" for item in candidates
                 )
+                tests = [evidence_id(item.sequence) for item in candidates if item.kind == "test"]
+                if tests and self._assessment_evidence:
+                    question = {
+                        "requirement": content,
+                        "previous_check": status.check if status else "",
+                        "claims": [{"evidence": tests}],
+                    }
+                    evidence = await self._assessment_evidence(tests, [question])
+                    seen = set()
+                    for test_id in tests:
+                        record = evidence[test_id]
+                        for title, source in record.get("test_source_excerpts", {}).items():
+                            if title in seen or len(seen) >= 3:
+                                continue
+                            seen.add(title)
+                            lines.append(f"{test_id} ({record['tests_from']}): {title}")
+                            lines.append(source)
             if status and status.check:
                 qualifier = (
                     "Previous check (reconfirm its scope)"

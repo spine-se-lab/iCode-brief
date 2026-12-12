@@ -11,7 +11,7 @@ from typing import Any
 
 from ..briefing.failures import COMPLETION_REVIEW, failed_check_reviews
 from ..claims.coverage import inspection_candidates
-from ..claims.models import WEAK_COVERAGE_LEVELS, evidence_id
+from ..claims.models import WEAK_COVERAGE_LEVELS, evidence_id, statement_excerpt
 from ..evidence.observation import ToolObservation, record_observation
 from .maintenance import MaintenanceTriggerDecision
 from ..persistence.session_store import SessionStore
@@ -171,7 +171,7 @@ class CompassGate:
         """Reproject restored outboxes after budget or Claim format changes; no model call."""
         latest = self.latest_brief()
         if latest and (
-            latest.get("claim_projection_version") != 16
+            latest.get("claim_projection_version") != 17
             or latest.get("brief_budget_chars") != self.brief_budget_chars
             or latest.get("requirement_excerpt_chars", 80) != self.requirement_excerpt_chars
             or latest.get("claim_excerpt_chars", 160) != self.claim_excerpt_chars
@@ -214,6 +214,8 @@ class CompassGate:
         shown = delivery.get("shown_inspect_gaps", {})
         notice = ""
         gap = None
+        best = None
+        evidence = session.evidence.snapshot()
         for identity, content in requirement_entries(session.goals.snapshot()):
             coverage = snapshot.state.requirement_coverage.get(identity)
             status = snapshot.state.requirement_status.get(identity)
@@ -225,7 +227,7 @@ class CompassGate:
                 )
             ):
                 continue
-            candidates = inspection_candidates(content, status, session.evidence.snapshot())
+            candidates = inspection_candidates(content, status, evidence)
             refs = [identity, *coverage.claim_ids[-1:], *(evidence_id(item.sequence) for item in candidates[:1])]
             signature = [
                 content,
@@ -237,14 +239,25 @@ class CompassGate:
             ]
             if shown.get(identity) == signature:
                 continue
-            reason = (
-                "Previous support expired"
-                if coverage.expired_ids or (status and status.expired)
-                else "Evidence is incomplete"
+            expired = bool((status and status.expired) or (coverage.expired_ids and not coverage.assessed))
+            priority = (
+                expired,
+                bool(candidates),
+                bool(status and status.check),
+                candidates[0].sequence if candidates else 0,
             )
-            notice = f"{reason} for {identity}. Before repeating a check, call inspect_compass_brief({dump(refs)}).\n\n"
+            if best is not None and priority <= best:
+                continue
+            best = priority
+            reason = "Previous support expired" if expired else "Evidence is incomplete"
+            condition = statement_excerpt(" ".join((status.check if status and status.check else content).split()), 144)
+            support = f"Compare {refs[-1]} first." if candidates else "Check what needs fresh evidence."
+            notice = (
+                f"{reason} for {identity}. Next, call inspect_compass_brief({dump(refs)}) for this requirement. "
+                f"{support} Reuse matching results or verify only the gap, then call update_compass_brief().\n"
+                f"Condition to verify: {condition}\n\n"
+            )
             gap = [identity, signature]
-            break
         body, original_chars, actions = delivery_body(
             session,
             self.brief_budget_chars - len(notice) if self.brief_budget_chars else None,
@@ -257,7 +270,7 @@ class CompassGate:
         if (
             previous.get("body") == body
             and previous.get("inspect_gap") == gap
-            and previous.get("claim_projection_version") == 16
+            and previous.get("claim_projection_version") == 17
             and previous.get("brief_budget_chars") == self.brief_budget_chars
             and previous.get("requirement_excerpt_chars", 80) == self.requirement_excerpt_chars
             and previous.get("claim_excerpt_chars", 160) == self.claim_excerpt_chars
@@ -269,7 +282,7 @@ class CompassGate:
             "inspect_gap": gap,
             "revision": session.claims.snapshot().state.revision,
             "body": body,
-            "claim_projection_version": 16,
+            "claim_projection_version": 17,
             "brief_budget_chars": self.brief_budget_chars,
             "requirement_excerpt_chars": self.requirement_excerpt_chars,
             "claim_excerpt_chars": self.claim_excerpt_chars,
@@ -324,6 +337,10 @@ class CompassGate:
                 {
                     "evidence_seq": evidence[-1].sequence if evidence else 0,
                     "refs": len(refs),
+                    "requirements": [
+                        ref.upper().replace("-", "") for ref in refs if re.fullmatch(r"[RK]-?\d+", ref, re.IGNORECASE)
+                    ],
+                    "revision": session.claims.snapshot().state.revision,
                     "keywords": [ref for ref in refs if ref in keyed],
                     "searches": list(searches),
                     "chars": len(result),
@@ -455,7 +472,37 @@ class CompassGate:
     async def update_brief(self) -> dict[str, Any]:
         async with self.lock:
             session = await self.ready()
-            return await self._update_brief(session, flush_pending=True)
+            result = await self._update_brief(session, flush_pending=True)
+            if result["outcome"] == "unchanged" and not result["maintenance_error"]:
+                await self._recheck_inspected(session, result)
+            return result
+
+    async def _recheck_inspected(self, session: CompassSession, result: dict) -> None:
+        """An explicit update after inspection can settle an overlooked assertion without a new run."""
+        saved = self.state()[STATE]
+        state = session.current_claims().state
+        seen = saved.get("rechecked", {})
+        pending = frozenset(
+            identity
+            for lookup in saved.get("inspections", [])
+            if lookup.get("revision") == state.revision and lookup["evidence_seq"] == result["latest_evidence_seq"]
+            for identity in lookup.get("requirements", [])
+            if seen.get(identity) != state.revision
+            and (record := state.requirement_status.get(identity))
+            and record.check
+            and record.status != "met"
+            and not record.expired
+            and record.evidence_refs
+        )
+        if not pending:
+            return
+        accepted, _, _ = await session.assess_requirements(linked_only=True, recheck=pending)
+        if accepted:
+            saved["rechecked"] = {**seen, **dict.fromkeys(accepted, state.revision)}
+            self.queue_brief(session)
+            result["brief"] = session.brief_for_request()
+            result["outcome"] = "updated"
+            self.save()
 
     async def review_brief(self) -> dict[str, Any]:
         """Refresh an existing Brief, then offer a ledger-based advisory review."""

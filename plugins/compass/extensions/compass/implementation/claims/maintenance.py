@@ -1943,6 +1943,14 @@ def _build_prompt(
                         "id": identity,
                         "requirement": content,
                         "check": status.check,
+                        "prior_status": status.status,
+                        "expired": status.expired,
+                        "prior_evidence": list(status.evidence_refs),
+                        "new_checks": [
+                            evidence_id(item.sequence)
+                            for item in candidates
+                            if item.sequence > snapshot.state.processed_evidence_seq
+                        ],
                         "current_claims": payload["current_requirement_coverage"]
                         .get(identity, {})
                         .get("claim_ids", []),
@@ -1953,6 +1961,9 @@ def _build_prompt(
             payload["checks_to_reconcile"] = checks
             fold_rule += (
                 " For each checks_to_reconcile entry compare the actual command and output with the requested condition. "
+                "Separate prior_evidence from fresh results. Compare the old check with the specific actions and "
+                "assertions observed now. State what changed and what, if anything, still needs checking. "
+                "Never carry a prior conclusion forward solely because the command repeated. "
                 "When the output supplies relevant new support, record an observation describing the state shown, cite "
                 "all E-IDs needed for its separate parts (including an earlier observation for a starting condition), and link "
                 "the observation to this R/K in requirement_coverage. A read-back showing an explicitly "
