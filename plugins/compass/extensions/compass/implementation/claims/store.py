@@ -998,6 +998,19 @@ class ClaimStore:
                     if not requirement_ids or requirement_id in requirement_ids
                 }
             )
+            # Augmenting a current Claim may answer an open check without changing the Claim ID.
+            for identity, status in statuses.items():
+                if (
+                    not status.expired
+                    and status.status != "met"
+                    and any(
+                        cid in self._claims_by_id
+                        and cid in records
+                        and records[cid].evidence_refs != self._claims_by_id[cid].evidence_refs
+                        for cid in status.claim_ids
+                    )
+                ):
+                    statuses[identity] = replace(status, expired=True)
             coverage = _project_coverage(
                 coverage_ids, records, active_set, tuple(notes), expired=expired_links, statuses=statuses
             )

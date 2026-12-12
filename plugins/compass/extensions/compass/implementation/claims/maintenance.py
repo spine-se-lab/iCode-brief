@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, Final
 from uuid import uuid4
 
 from ..briefing.render import render_active_brief_with_actions
-from .coverage import CoverageRetraction, is_weak_coverage
+from .coverage import CoverageRetraction, inspection_candidates, is_weak_coverage
 from .models import (
     CLAIM_KINDS,
     MAX_CLAIM_STATEMENT_LENGTH,
@@ -434,6 +434,8 @@ Rules:
       analogous existing implementation or test expectation, quoted from the read output with its file;
   (c) the latest result of a check on the current candidate (test, build, reproduction). Supersede the previous
       result of the same check instead of adding another.
+  A successful read-only check of an explicitly requested branch, commit or file state is a repository fact.
+  Record its observed state as an observation with its Evidence ID and link the requirement.
   Never restate a command, git state, file listing, lint/format run, or tool output that carries no decision.
 - Preserve the smallest complete correctness decision: the affected operation, the condition, and the chosen
   behavior, including any negation, exception or added precondition. An error name or a feature label alone is
@@ -1927,6 +1929,37 @@ def _build_prompt(
         )
     # Stable contract first, then current state, then this window and its instructions.
     # Do not prepend per-call phase/recovery instructions: that invalidates the prefix.
+    if not fold_only and not recover_pending:
+        checks = []
+        supplied = tuple(sorted((*retrieved_evidence, *evidence_delta), key=lambda item: item.sequence))
+        for identity, content in requirements:
+            status = snapshot.state.requirement_status.get(identity)
+            if status is None or (status.status == "met" and not status.expired):
+                continue
+            candidates = inspection_candidates(content, status, supplied)
+            if candidates:
+                checks.append(
+                    {
+                        "id": identity,
+                        "requirement": content,
+                        "check": status.check,
+                        "current_claims": payload["current_requirement_coverage"]
+                        .get(identity, {})
+                        .get("claim_ids", []),
+                        "candidate_evidence": [evidence_id(item.sequence) for item in candidates],
+                    }
+                )
+        if checks:
+            payload["checks_to_reconcile"] = checks
+            fold_rule += (
+                " For each checks_to_reconcile entry compare the actual command and output with the requested condition. "
+                "When the output supplies relevant new support, record an observation describing the state shown, cite "
+                "all E-IDs needed for its separate parts (including an earlier observation for a starting condition), and link "
+                "the observation to this R/K in requirement_coverage. A read-back showing an explicitly "
+                "requested repository state is a finding even when ordinary staging or commit activity is omitted. "
+                "Do not attach repository-state output to a test-run Claim. When coverage is incomplete, describe the "
+                "verified part and the specific missing condition; never treat a candidate ID as proof."
+            )
     payload["maintenance_instructions"] = fold_rule
     return "INPUT:\n" + json.dumps(payload, ensure_ascii=True)
 

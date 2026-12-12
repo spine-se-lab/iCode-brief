@@ -90,10 +90,33 @@ _ASSESS_RULES = (
     "exists or is left untouched). Then give it one status:\n"
     "- met: a cited test run passed (kind test, exit code 0) and its 'tests' include a test whose name describes "
     "this requirement's behaviour (when 'tests' is empty, its command or output must name such a test). A passing "
-    "run with a matching test name is enough: do not ask to see the assertions or the whole output, and do not "
+    "run with a matching test name is enough only for the exact condition that name distinguishes; do not "
     "lower the status because output was shortened. A newly written test counts like an existing one. A "
+    "generic label such as independence or idempotence does not establish which object changed, when, or what stayed "
+    "untouched. Where test_source_excerpts are supplied, check their setup, order of calls and actual assertions. "
+    "For a requirement promising independence, compare both execution orders: what happens to the other object "
+    "if it has already run, and if it has never run? Check the observed side effects BEFORE the other object acts. "
+    "A final count can hide an effect that happened too early. A test expecting that effect merely selects an "
+    "interpretation. Without a contract basis allowing the effect, keep partial and name the before/after "
+    "assertion that distinguishes the readings. An explicit independent-state assertion can settle this gap. "
+    "These are source context, never additional passing runs. A self-authored assertion that chooses one of two "
+    "plausible interpretations does not settle the contract. State the unresolved alternative and a discriminating "
+    "test or repository contract to check. If a materially different observable outcome fits the same test name, use "
+    "partial, describe both readings, and ask for a discriminating assertion including the initial state, action and observable result. A "
     "requirement with several distinct parts needs a matching test for each part, in any cited passing run. Cite "
     "the run or runs in evidence_refs.\n"
+    "Fill scope_gap BEFORE choosing the status. For self-authored tests, try to falsify the inference: name an "
+    "observable side effect allowed by the assertions that a reasonable reading of the requirement forbids. "
+    "Trace the initial state, call order and intermediate observations in all supplied matching tests, including "
+    "any assertion that encodes the alternative reading. If such a side effect occurs or remains possible, write "
+    "the precise missing verification in scope_gap, even if a matching test passes and repeats the requirement "
+    "verbatim. For an independence guarantee, account explicitly for both orders in why. Return an empty "
+    "scope_gap only when no concrete unresolved condition is supported by the supplied material. In check give "
+    "an actionable observable assertion, with the expected value at the distinguishing point. If the existing "
+    "test asserts the competing outcome, explicitly contrast its expected value with the alternative before the "
+    "second operation. If the competing implementations give the same final result, a verification checking only "
+    "that final result cannot settle the gap. Name the intermediate value to assert; do not ask for another run "
+    "of a condition already present in the source.\n"
     "- met, for a repository_state item only: a cited command that just inspects the repository (git status, git "
     "log, git branch, ls) succeeded (exit code 0) and the end of its output shows that state after the last "
     "change. No test run is needed. A behaviour item is never met without a passing test run.\n"
@@ -140,6 +163,49 @@ def _defined_tests(root: str, files) -> list[str]:
     return list(dict.fromkeys(names))
 
 
+def _test_sources(root, files, names, requirements):
+    """Bounded context for interpreting self-authored test names, never independent execution evidence."""
+    if not root or not files or not names:
+        return {}
+    base = Path(root).resolve()
+    candidates = {}
+    for name in dict.fromkeys(files):
+        path = (base / name).resolve()
+        if not path.is_relative_to(base) or not re.search(r"test|spec", path.name, re.IGNORECASE):
+            continue
+        try:
+            if not path.is_file():
+                continue
+            with path.open(encoding="utf-8", errors="replace") as stream:
+                source = stream.read(200_000)
+        except OSError:
+            continue
+        found = list(_DEFINED_TEST_RE.finditer(source))
+        for index, match in enumerate(found):
+            title = match[match.lastindex]
+            if title in names:
+                end = found[index + 1].start() if index + 1 < len(found) else len(source)
+                candidates[title] = source[match.start() : end].strip()[:1250]
+
+    def tokens(text):
+        return {
+            s[:5]
+            for s in re.findall(r"[a-z]{4,}", text.lower())
+            if s not in {"with", "that", "when", "should", "test", "must", "from"}
+        }
+
+    selected = {}
+    for requirement in requirements:
+        terms = tokens(requirement)
+        ranked = sorted(candidates, key=lambda title: len(tokens(title) & terms), reverse=True)
+        for title in ranked[:3]:
+            if terms & tokens(title):
+                selected[title] = candidates[title]
+        if len(selected) >= 8:
+            break
+    return dict(list(selected.items())[:8])
+
+
 _ASSESS_SCHEMA = {
     "title": "CompassRequirementAssessment",
     "type": "object",
@@ -151,10 +217,11 @@ _ASSESS_SCHEMA = {
             "items": {
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["id", "about", "status", "why", "check", "evidence_refs"],
+                "required": ["id", "about", "scope_gap", "status", "why", "check", "evidence_refs"],
                 "properties": {
                     "id": {"type": "string"},
                     "about": {"type": "string", "enum": ["behaviour", "repository_state"]},
+                    "scope_gap": {"type": "string", "maxLength": 240},
                     "status": {"type": "string", "enum": ["met", "partial", "unverified"]},
                     "why": {"type": "string", "maxLength": 240},
                     "check": {"type": "string", "maxLength": 240},
@@ -624,7 +691,7 @@ class CompassSession:
             repeat=repeat,
         )
 
-    async def _assessment_evidence(self, refs) -> dict[str, dict]:
+    async def _assessment_evidence(self, refs, items) -> dict[str, dict]:
         """What the assessment is shown of each cited Evidence; a test run comes with the names of its tests.
 
         The names come from the run's saved output, else from the test files it ran, else, for a run that
@@ -644,6 +711,8 @@ class CompassSession:
                 "command": statement_excerpt(record.action_input or record.target, 160),
                 "output_end": " ".join(record.excerpt.split())[-300:],
             }
+            if record.kind == "observation":
+                entry["output_start"] = " ".join(record.excerpt.split())[:250]
             if record.kind == "test":
                 names = _test_names(_PASSED_TEST_RE, await self.evidence.recorded_output(record))
                 source = "its output: these passed"
@@ -653,6 +722,22 @@ class CompassSession:
                     if not names and record.action_class == "new_test":
                         source = "the test files written in this session, which it ran with the rest"
                         names = await asyncio.to_thread(_defined_tests, self._repo_path(), written)
+                if record.action_class == "new_test" and names:
+                    changed_after = {
+                        path
+                        for later in records.values()
+                        if later.sequence > record.sequence and later.kind == "change"
+                        for path in later.files
+                    }
+                    files = [path for path in record.files or written if path not in changed_after]
+                    scopes = [
+                        item["requirement"]
+                        for item in items
+                        if any(ref in claim["evidence"] for claim in item["claims"])
+                    ]
+                    excerpts = await asyncio.to_thread(_test_sources, self._repo_path(), files, names, scopes)
+                    if excerpts:
+                        entry["test_source_excerpts"] = excerpts
                 entry["tests"] = names[:_TESTS_SHOWN]
                 if names:
                     entry["tests_from"] = source
@@ -725,15 +810,15 @@ class CompassSession:
                 }
             )
         evidence = await self._assessment_evidence(
-            {ref for item in items for claim in item["claims"] for ref in claim["evidence"]}
+            {ref for item in items for claim in item["claims"] for ref in claim["evidence"]}, items
         )
 
         def parse(reply) -> dict[str, RequirementStatus]:
             return {
                 entry["id"]: RequirementStatus(
-                    status=entry["status"],
+                    status="partial" if entry["status"] == "met" and entry.get("scope_gap") else entry["status"],
                     why=" ".join(str(entry["why"]).split())[:240],
-                    check=" ".join(str(entry["check"]).split())[:240],
+                    check=" ".join(str(entry["check"] or entry.get("scope_gap", "")).split())[:240],
                     evidence_refs=tuple(str(ref) for ref in entry["evidence_refs"]),
                     about=entry["about"],
                 )

@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Any
 
 from ..briefing.failures import COMPLETION_REVIEW, failed_check_reviews
+from ..claims.coverage import inspection_candidates
+from ..claims.models import WEAK_COVERAGE_LEVELS, evidence_id
 from ..evidence.observation import ToolObservation, record_observation
 from .maintenance import MaintenanceTriggerDecision
 from ..persistence.session_store import SessionStore
@@ -169,7 +171,7 @@ class CompassGate:
         """Reproject restored outboxes after budget or Claim format changes; no model call."""
         latest = self.latest_brief()
         if latest and (
-            latest.get("claim_projection_version") != 15
+            latest.get("claim_projection_version") != 16
             or latest.get("brief_budget_chars") != self.brief_budget_chars
             or latest.get("requirement_excerpt_chars", 80) != self.requirement_excerpt_chars
             or latest.get("claim_excerpt_chars", 160) != self.claim_excerpt_chars
@@ -196,6 +198,10 @@ class CompassGate:
         if sequence > delivery.get("latest", {}).get("sequence", 0):
             raise GateError("Unknown Compass delivery sequence")
         delivery["requested_sequence"] = sequence
+        latest = delivery["latest"]
+        if latest["sequence"] == sequence and latest.get("inspect_gap"):
+            identity, signature = latest["inspect_gap"]
+            delivery.setdefault("shown_inspect_gaps", {})[identity] = signature
         # A restored outbox can reach the first request before lazy core loading.
         self.store.save(self.state()[STATE])
 
@@ -203,17 +209,55 @@ class CompassGate:
         """Publish a budgeted view; full records remain in the session and inspection API."""
         from ..briefing.budget import delivery_body
 
+        delivery = self.state()[STATE].setdefault("delivery", {})
+        snapshot = session.current_claims()
+        shown = delivery.get("shown_inspect_gaps", {})
+        notice = ""
+        gap = None
+        for identity, content in requirement_entries(session.goals.snapshot()):
+            coverage = snapshot.state.requirement_coverage.get(identity)
+            status = snapshot.state.requirement_status.get(identity)
+            if (
+                not coverage
+                or coverage.assessed == "met"
+                or not (
+                    coverage.expired_ids or status or (coverage.claim_ids and coverage.level in WEAK_COVERAGE_LEVELS)
+                )
+            ):
+                continue
+            candidates = inspection_candidates(content, status, session.evidence.snapshot())
+            refs = [identity, *coverage.claim_ids[-1:], *(evidence_id(item.sequence) for item in candidates[:1])]
+            signature = [
+                content,
+                list(coverage.claim_ids),
+                list(coverage.expired_ids),
+                coverage.assessed,
+                status.check if status else "",
+                refs,
+            ]
+            if shown.get(identity) == signature:
+                continue
+            reason = (
+                "Previous support expired"
+                if coverage.expired_ids or (status and status.expired)
+                else "Evidence is incomplete"
+            )
+            notice = f"{reason} for {identity}. Before repeating a check, call inspect_compass_brief({dump(refs)}).\n\n"
+            gap = [identity, signature]
+            break
         body, original_chars, actions = delivery_body(
             session,
-            self.brief_budget_chars,
+            self.brief_budget_chars - len(notice) if self.brief_budget_chars else None,
             requirement_excerpt_chars=self.requirement_excerpt_chars,
             claim_excerpt_chars=self.claim_excerpt_chars,
         )
-        delivery = self.state()[STATE].setdefault("delivery", {})
+        body = notice + body
+        original_chars += len(notice)
         previous = delivery.get("latest", {})
         if (
             previous.get("body") == body
-            and previous.get("claim_projection_version") == 15
+            and previous.get("inspect_gap") == gap
+            and previous.get("claim_projection_version") == 16
             and previous.get("brief_budget_chars") == self.brief_budget_chars
             and previous.get("requirement_excerpt_chars", 80) == self.requirement_excerpt_chars
             and previous.get("claim_excerpt_chars", 160) == self.claim_excerpt_chars
@@ -222,9 +266,10 @@ class CompassGate:
         sequence = previous.get("sequence", 0) + 1
         delivery["latest"] = {
             "sequence": sequence,
+            "inspect_gap": gap,
             "revision": session.claims.snapshot().state.revision,
             "body": body,
-            "claim_projection_version": 15,
+            "claim_projection_version": 16,
             "brief_budget_chars": self.brief_budget_chars,
             "requirement_excerpt_chars": self.requirement_excerpt_chars,
             "claim_excerpt_chars": self.claim_excerpt_chars,

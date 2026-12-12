@@ -18,6 +18,7 @@ from ..briefing.render import (
     render_active_brief,
     requirement_legend,
 )
+from .coverage import inspection_candidates
 from .models import RequirementCoverage, grounding_counts, parse_claim_id, parse_evidence_id
 from ..evidence.models import EvidenceRecord, evidence_id
 from ..model_calls.policy import CallSettings, ModelCallError, structured_call
@@ -307,6 +308,32 @@ class ClaimInspector:
             state = "expired: its linked Claims changed" if status.expired or not coverage.assessed else "standing"
             basis = " on a repository-state check" if status.about == "repository_state" else ""
             lines.append(f"Assessed status: {status.status} [{state}]{basis}{cited}. {status.why}".rstrip())
+        if coverage.assessed != "met" and (status or coverage.expired_ids or coverage.claim_ids):
+            candidates = inspection_candidates(content, status, self._evidence.snapshot())
+            if candidates:
+                lines.append("Recorded checks to inspect before repeating verification (compare scope and freshness):")
+                lines.extend(
+                    f"- {evidence_id(item.sequence)}: {item.target[:140]} → {item.excerpt[:220]}" for item in candidates
+                )
+            if status and status.check:
+                qualifier = (
+                    "Previous check (reconfirm its scope)"
+                    if status.expired
+                    else "Verification to compare with the recorded output"
+                )
+                lines.append(f"{qualifier}: {status.check}")
+            if candidates:
+                lines.append(
+                    "If the recorded output already answers the check, call update_compass_brief() to link it now. Do not repeat the command. If it covers only part, verify just the missing condition."
+                )
+            else:
+                lines.append(
+                    "Run the missing check on the current code, then call update_compass_brief() with the result recorded."
+                )
+            if coverage.expired_ids and not coverage.assessed:
+                lines.append(
+                    "Inspect the previous condition; only a result for the current code can replace expired support."
+                )
         lines.append("Covered by:")
         if not coverage.claim_ids:
             lines.append("- (none)")
