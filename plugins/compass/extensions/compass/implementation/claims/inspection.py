@@ -314,9 +314,6 @@ class ClaimInspector:
             candidates = inspection_candidates(content, status, self._evidence.snapshot())
             if candidates:
                 lines.append("Recorded checks to inspect before repeating verification (compare scope and freshness):")
-                lines.extend(
-                    f"- {evidence_id(item.sequence)}: {item.target[:140]} → {item.excerpt[:220]}" for item in candidates
-                )
                 tests = [evidence_id(item.sequence) for item in candidates if item.kind == "test"]
                 if tests and self._assessment_evidence:
                     question = {
@@ -333,7 +330,11 @@ class ClaimInspector:
                                 continue
                             seen.add(title)
                             lines.append(f"{test_id} ({record['tests_from']}): {title}")
+                            lines.extend(line for line in record.get("matching_output", ()) if title in line)
                             lines.append(source)
+                lines.extend(
+                    f"- {evidence_id(item.sequence)}: {item.target[:140]} → {item.excerpt[:220]}" for item in candidates
+                )
             if status and status.check:
                 qualifier = (
                     "Previous check (reconfirm its scope)"
@@ -352,6 +353,11 @@ class ClaimInspector:
             if coverage.expired_ids and not coverage.assessed:
                 lines.append(
                     "Inspect the previous condition; only a result for the current code can replace expired support."
+                )
+            if status and status.expired:
+                lines.append(
+                    "Check each old link against this requirement. A stated design choice is not a test or an extra "
+                    "acceptance condition. If no current result covers it, run the smallest relevant test and update."
                 )
         lines.append("Covered by:")
         if not coverage.claim_ids:

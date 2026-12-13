@@ -1961,6 +1961,8 @@ def _build_prompt(
             payload["checks_to_reconcile"] = checks
             fold_rule += (
                 " For each checks_to_reconcile entry compare the actual command and output with the requested condition. "
+                "Check whether each current_claims link actually addresses this requirement. Keep unrelated design "
+                "questions separate. Use coverage_retractions with fresh evidence when the link itself was wrong. "
                 "Separate prior_evidence from fresh results. Compare the old check with the specific actions and "
                 "assertions observed now. State what changed and what, if anything, still needs checking. "
                 "Never carry a prior conclusion forward solely because the command repeated. "

@@ -171,7 +171,7 @@ class CompassGate:
         """Reproject restored outboxes after budget or Claim format changes; no model call."""
         latest = self.latest_brief()
         if latest and (
-            latest.get("claim_projection_version") != 17
+            latest.get("claim_projection_version") != 18
             or latest.get("brief_budget_chars") != self.brief_budget_chars
             or latest.get("requirement_excerpt_chars", 80) != self.requirement_excerpt_chars
             or latest.get("claim_excerpt_chars", 160) != self.claim_excerpt_chars
@@ -216,6 +216,7 @@ class CompassGate:
         gap = None
         best = None
         evidence = session.evidence.snapshot()
+        claims = {claim.id: claim for claim in snapshot.claims}
         for identity, content in requirement_entries(session.goals.snapshot()):
             coverage = snapshot.state.requirement_coverage.get(identity)
             status = snapshot.state.requirement_status.get(identity)
@@ -228,7 +229,9 @@ class CompassGate:
             ):
                 continue
             candidates = inspection_candidates(content, status, evidence)
-            refs = [identity, *coverage.claim_ids[-1:], *(evidence_id(item.sequence) for item in candidates[:1])]
+            expired = bool((status and status.expired) or (coverage.expired_ids and not coverage.assessed))
+            linked = [cid for cid in coverage.claim_ids if not expired or (cid in claims and claims[cid].evidence_refs)]
+            refs = [identity, *linked[-1:], *(evidence_id(item.sequence) for item in candidates[:1])]
             signature = [
                 content,
                 list(coverage.claim_ids),
@@ -239,7 +242,6 @@ class CompassGate:
             ]
             if shown.get(identity) == signature:
                 continue
-            expired = bool((status and status.expired) or (coverage.expired_ids and not coverage.assessed))
             priority = (
                 expired,
                 bool(candidates),
@@ -252,6 +254,12 @@ class CompassGate:
             reason = "Previous support expired" if expired else "Evidence is incomplete"
             condition = statement_excerpt(" ".join((status.check if status and status.check else content).split()), 144)
             support = f"Compare {refs[-1]} first." if candidates else "Check what needs fresh evidence."
+            if expired and not candidates:
+                support = (
+                    "Run the smallest current test for this requirement."
+                    if not status or status.about == "behaviour"
+                    else "Check the current repository state."
+                )
             notice = (
                 f"{reason} for {identity}. Next, call inspect_compass_brief({dump(refs)}) for this requirement. "
                 f"{support} Reuse matching results or verify only the gap, then call update_compass_brief().\n"
@@ -270,7 +278,7 @@ class CompassGate:
         if (
             previous.get("body") == body
             and previous.get("inspect_gap") == gap
-            and previous.get("claim_projection_version") == 17
+            and previous.get("claim_projection_version") == 18
             and previous.get("brief_budget_chars") == self.brief_budget_chars
             and previous.get("requirement_excerpt_chars", 80) == self.requirement_excerpt_chars
             and previous.get("claim_excerpt_chars", 160) == self.claim_excerpt_chars
@@ -282,7 +290,7 @@ class CompassGate:
             "inspect_gap": gap,
             "revision": session.claims.snapshot().state.revision,
             "body": body,
-            "claim_projection_version": 17,
+            "claim_projection_version": 18,
             "brief_budget_chars": self.brief_budget_chars,
             "requirement_excerpt_chars": self.requirement_excerpt_chars,
             "claim_excerpt_chars": self.claim_excerpt_chars,

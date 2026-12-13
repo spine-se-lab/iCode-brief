@@ -168,7 +168,7 @@ iCode 默认提供的 Code Agent 和 Q&A Agent 可以作为主智能体，Explor
 
 ## Compass（本分支）
 
-证据过期时，brief 会优先提示 Agent 查询受影响的需求，例如 `inspect_compass_brief(["K1", "C-023", "E-099"])`。Agent 可以对照待验证的条件、已有结果和相关测试断言。若证据已覆盖该条件，Agent 可调用 `update_compass_brief()` 重新判定查过的待验证项。同一版本的记录只会这样重判一次。若仍有缺口，就针对缺失的条件补验，再用新结果更新 brief。
+证据过期时，brief 会优先提示 Agent 查询受影响的需求，例如 `inspect_compass_brief(["K1", "C-023", "E-099"])`。Agent 可以对照待验证的条件、已有结果和相关测试断言。若证据已覆盖该条件，Agent 可调用 `update_compass_brief()` 重新判定查过的待验证项。同一版本的记录只会这样重判一次。若仍有缺口，就针对缺失的条件补验，再用新结果更新 brief。查询结果会先列出相关测试断言，再列出命令摘要。若某个疑问只涉及额外的解释，不影响验收，需求可以标为已满足，同时在理由中保留该疑问。
 
 执行 `uv sync --locked` 后，在 Agent 的 **Tools → Extensions** 中开启 **compass**。它沿用界面选择的模型和原生审批、重试设置，提供三个工具：按 ID 查询、创建或更新任务要求、根据核心机制判断是否维护 Brief。`update_compass_requirements()` 无需参数，直接使用主会话回调捕获的用户原文；开始时调用一次，探索仓库后可再次调用。用户输入和仓库上下文都未变化时跳过提取。原文捕获本身不调用模型。若漏掉要求工具，`update_compass_brief()` 会先根据用户原文刷新缺失或落后于新用户消息的 Goal/Requirements，再判断维护条件；查询工具仍不调用模型。不强制交接、不拦截编辑、不追加收尾回合，也不额外限制主请求预算。子调用的普通工具仍按原生规则执行，不能借用主会话的 Compass 记录。Compass 在 Extension 会话目录内自行读写 `session.json`，不再依赖 iCode serializer 保存账本。独立评测 CLI 保留自己的严格流程。详见[三工具审核说明](../../../compass/TOOL_INTERFACE_REVIEW.md)。
 

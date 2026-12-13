@@ -29,10 +29,21 @@ def inspection_candidates(requirement, status, evidence):
             continue
         words = set(re.findall(r"[\w-]{3,}", (item.target + " " + item.excerpt).casefold()))
         if terms & words or evidence_id(item.sequence) in cited:
-            matches.append(item)
-            if len(matches) == 3:
+            # A file named only by a later git command does not scope a suite run.
+            commands = re.split(r"&&|[;|\n]", item.action_input or item.target)
+            focused = item.kind == "test" and any(
+                path in command
+                and re.search(
+                    r"(?:^|[\s/])(?:jest|vitest|pytest|test|unittest|rspec)(?:\s|$)", command.partition(path)[0]
+                )
+                for path in item.files
+                for command in commands
+            )
+            matches.append(((focused, len(terms & words) if item.kind == "test" else 0, item.sequence), item))
+            if len(matches) == 12:
                 break
-    return tuple(matches)
+    matches.sort(key=lambda pair: pair[0], reverse=True)
+    return tuple(item for _, item in matches[:3])
 
 
 def is_weak_coverage(coverage: RequirementCoverage | None, claims: Mapping[str, ClaimRecord]) -> bool:

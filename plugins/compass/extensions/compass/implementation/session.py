@@ -100,9 +100,11 @@ _ASSESS_RULES = (
     "a case already demonstrated. A previous check is a diagnostic question, not an extra requirement. "
     "Distinguish different preconditions (especially dependent versus unrelated subjects). If only intended "
     "semantics remain ambiguous, ask for that decision instead of another run of the same test. "
-    "Before choosing the status, fill scope_gap: which materially different observable outcome fits the passing "
-    "tests but conflicts with a reasonable reading of the contract? Leave it empty if none. If a self-authored "
-    "test encodes one plausible reading, keep partial until the contract or an independent observation settles it. "
+    "Classify scope_gap before deciding. Set gap_blocks=true if an observable condition required by the task "
+    "is missing, contradicted, or depends on resolving an ambiguity that changes acceptance. Name that condition "
+    "and keep partial or unverified. For an optional stronger interpretation or extra design question set "
+    "gap_blocks=false, note it in scope_gap and do not turn it into a check. If no gap, use false and an empty "
+    "scope_gap. A met verdict requires gap_blocks=false, an empty check and direct evidence for all required parts. "
     "An edge case outside the stated requirement is not by itself a scope gap. When separate tests distinguish "
     "both preconditions, judge the specified behaviour and avoid requesting an assertion already shown. "
     "Give an executable check of the missing condition, including its initial state and decisive observation.\n"
@@ -112,8 +114,9 @@ _ASSESS_RULES = (
     "Check a dependency case separately. Inspect the observable effect on that untouched "
     "subject immediately, before any later action. A test with the second subject already active does not answer "
     "this question. Copy the test title and its exact decisive assertion from the cited test_source_excerpts. "
-    "For subject quote only the noun phrase naming WHO acts independently; for other quote the subject protected "
-    "by its negative clause. Copy first_action and other_action from that test (other_action empty only if never "
+    "When isolation_roles is provided use its IDs: subject='actor' and other='protected'. Bind the actions "
+    "and observable to their respective clauses. Otherwise copy the two distinct subject phrases from the "
+    "requirement. Copy first_action and other_action from that test (other_action empty only if never "
     "executed there). For observable, copy the exact counter, spy or state expression measured in the assertion. "
     "The assertion must follow first_action and precede any other_action. Say unchanged, changed, "
     "or unknown. If the assertion "
@@ -204,7 +207,15 @@ def _test_sources(root, files, names, requirements):
     ranked_matches = []
     for requirement in requirements:
         terms = tokens(requirement)
-        ranked = sorted(candidates, key=lambda title: len(tokens(title) & terms), reverse=True)
+        negative = re.search(r"\b(?:uncalled|untouched|unchanged|never|not)\b", requirement, re.IGNORECASE)
+
+        def relevance(title, terms=terms, negative=negative):
+            overlap = len(tokens(title) & terms)
+            # Order excerpts for comparison only. Negation is not a passing observation.
+            contrast = negative and re.search(r"\b(?:not|never|untouched|unchanged)\b", title, re.IGNORECASE)
+            return bool(contrast and overlap), overlap
+
+        ranked = sorted(candidates, key=relevance, reverse=True)
         ranked_matches.append([title for title in ranked[:3] if terms & tokens(title)])
     selected = {}
     for rank in range(3):
@@ -215,6 +226,20 @@ def _test_sources(root, files, names, requirements):
                 if len(selected) == 8:
                     return selected
     return selected
+
+
+def _isolation_roles(requirement: str) -> dict[str, str]:
+    """Anchor roles only when distinct clauses identify each side unambiguously."""
+    parts = re.split(r"[;,，；。]|[.]\s+|\band\b", requirement, flags=re.IGNORECASE)  # noqa: RUF001  # Chinese clause delimiters
+    actors = [part.strip() for part in parts if re.search(_INDEPENDENT, part, re.IGNORECASE)]
+    protected = [part.strip() for part in parts if re.search(_PROTECTED, part, re.IGNORECASE)]
+    if len(actors) == len(protected) == 1 and actors != protected:
+        return {"actor": actors[0], "protected": protected[0]}
+    return {}
+
+
+_INDEPENDENT = r"\bindependen(?:t|tly|ce)\b|\bin isolation\b|独立|隔离"
+_PROTECTED = r"\b(?:not|never|without|unchanged|unaffected|untouched)\b|不|未"
 
 
 _ASSESS_SCHEMA = {
@@ -228,14 +253,23 @@ _ASSESS_SCHEMA = {
             "items": {
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["id", "about", "scope_gap", "status", "why", "check", "evidence_refs"],
+                "required": ["id", "about", "scope_gap", "gap_blocks", "status", "why", "check", "evidence_refs"],
                 "properties": {
                     "id": {"type": "string"},
                     "about": {"type": "string", "enum": ["behaviour", "repository_state"]},
                     "isolation_observation": {
                         "type": "object",
                         "additionalProperties": False,
-                        "required": ["subject", "other", "effect", "test", "first_action", "other_action", "assertion"],
+                        "required": [
+                            "subject",
+                            "other",
+                            "effect",
+                            "test",
+                            "first_action",
+                            "other_action",
+                            "assertion",
+                            "observable",
+                        ],
                         "properties": {
                             "subject": {"type": "string", "maxLength": 60},
                             "other": {"type": "string", "maxLength": 60},
@@ -247,6 +281,7 @@ _ASSESS_SCHEMA = {
                             "observable": {"type": "string", "maxLength": 60},
                         },
                     },
+                    "gap_blocks": {"type": "boolean"},
                     "scope_gap": {"type": "string", "maxLength": 240},
                     "status": {"type": "string", "enum": ["met", "partial", "unverified"]},
                     "why": {"type": "string", "maxLength": 240},
@@ -871,13 +906,9 @@ class CompassSession:
         # can conceal an order-dependent side effect. Require the observed intermediate state.
         probe_sources = {}
         for item in items:
-            if not re.search(
-                r"\bindependen(?:t|tly|ce)\b|\bin isolation\b|独立|隔离", item["requirement"], re.IGNORECASE
-            ):
+            if not re.search(_INDEPENDENT, item["requirement"], re.IGNORECASE):
                 continue
-            if not re.search(
-                r"\b(?:not|never|without|unchanged|unaffected|untouched)\b|不|未", item["requirement"], re.IGNORECASE
-            ):
+            if not re.search(_PROTECTED, item["requirement"], re.IGNORECASE):
                 continue
             runs = [
                 evidence[ref]
@@ -891,6 +922,9 @@ class CompassSession:
                 and all(run["class"] in {"new_test", "other"} for run in runs)
             ):
                 item["isolation_probe"] = True
+                roles = _isolation_roles(item["requirement"])
+                if roles:
+                    item["isolation_roles"] = roles
                 probe_sources[item["id"]] = {
                     ref: evidence[ref].get("test_source_excerpts", {})
                     for claim in item["claims"]
@@ -900,6 +934,7 @@ class CompassSession:
 
         def parse(reply) -> dict[str, RequirementStatus]:
             requirements_by_id = dict(requirements)
+            roles_by_id = {item["id"]: item["isolation_roles"] for item in items if "isolation_roles" in item}
             records = {}
             for entry in json.loads(reply.text)["assessments"]:
                 identity = entry["id"]
@@ -907,9 +942,17 @@ class CompassSession:
                     continue
                 status = entry["status"]
                 why = " ".join(str(entry["why"]).split())[:240]
-                check = " ".join(str(entry["check"] or entry.get("scope_gap", "")).split())[:240]
-                if entry["about"] == "behaviour" and status == "met" and entry.get("scope_gap"):
-                    status = "partial"
+                gap = " ".join(str(entry.get("scope_gap", "")).split())[:240]
+                check = " ".join(str(entry["check"]).split())[:240]
+                if entry["about"] == "behaviour":
+                    # An unexplained legacy gap stays open until the reviewer classifies it.
+                    blocks = entry.get("gap_blocks", bool(gap)) is not False
+                    if status == "met" and (blocks or check):
+                        status = "partial"
+                    if blocks and not check:
+                        check = gap or "Identify and verify the unmet condition in the requirement."
+                    elif gap and not blocks and status == "met":
+                        why = f"{why[:155]} Advisory: {gap[:74]}"
                 if entry["about"] == "behaviour" and identity in probe_sources:
                     probe = entry.get("isolation_observation") or {}
                     quote = " ".join(probe.get("assertion", "").split())
@@ -917,12 +960,13 @@ class CompassSession:
                     first = probe.get("subject", "")
                     other = probe.get("other", "")
                     source_text = requirements_by_id[identity].casefold()
-                    named = bool(
+                    roles = roles_by_id.get(identity)
+                    named = bool(roles and (first, other) == ("actor", "protected")) or bool(
                         first
                         and other
-                        and first != other
-                        and first.casefold() in source_text
-                        and other.casefold() in source_text
+                        and first.casefold() != other.casefold()
+                        and first.casefold() in (roles["actor"].casefold() if roles else source_text)
+                        and other.casefold() in (roles["protected"].casefold() if roles else source_text)
                     )
                     action = " ".join(probe.get("first_action", "").split())
                     later = " ".join(probe.get("other_action", "").split())
@@ -943,6 +987,7 @@ class CompassSession:
                             and quote
                             and start >= 0
                             and observed >= 0
+                            and grounded_observable
                             and (not later or code.find(later) > observed)
                         ):
                             witnessed = True
@@ -960,6 +1005,9 @@ class CompassSession:
                             f"Run only `{operation}`. Immediately assert the baseline still holds "
                             "before activating the other subject."
                         )
+                        if witnessed and not named and probe.get("effect") == "unchanged":
+                            why = "The assertion is present, but its subjects were not mapped to the requirement."
+                            check = "Match the recorded actions and assertion to the actor and protected subject before rerunning."
                 records[identity] = RequirementStatus(
                     status=status,
                     why=why,
