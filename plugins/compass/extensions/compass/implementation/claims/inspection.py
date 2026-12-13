@@ -367,7 +367,7 @@ class ClaimInspector:
                     else "Verification to compare with the recorded output"
                 )
                 lines.append(f"{qualifier}: {status.check}")
-                if "baseline" in status.check.casefold():
+                if "baseline" in status.check.casefold() or "before retesting" in status.check:
                     lines.append(
                         "Compare the initial value, required unchanged value and observed assertion immediately after the first action. "
                         "If the assertion expects a change, fix the conflict before rerunning. A later equal value proves only non-repetition."

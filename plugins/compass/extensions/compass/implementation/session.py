@@ -116,6 +116,9 @@ _ASSESS_RULES = (
     "on the other. Use the baseline assertion after the first action, before the protected subject acts. "
     "Compare the literal initial value, the expected unchanged value and the observed assertion. "
     "A change from the baseline contradicts isolation even if a later action leaves that new value unchanged. "
+    "Compare every supplied order, including sibling tests. A parent-first or already-active case "
+    "only proves non-repetition. Choose the independent-first case and report a contradictory assertion "
+    "even if another test passes. Include every prior activation of the protected subject in other_action. "
     "Report that conflict instead of asking to repeat the same test. "
     "Check a dependency case separately. Inspect the observable effect on that untouched "
     "subject immediately, before any later action. A test with the second subject already active does not answer "
@@ -203,7 +206,11 @@ def _test_sources(root, files, names, requirements):
                 body = source[match.start() : end].strip()
                 if len(body) > 1250:
                     # Long fixture setup often pushes the decisive assertions to the end.
-                    body = "\n".join(line.strip() for line in body.splitlines() if line.strip())
+                    body = "\n".join(
+                        line.strip()
+                        for line in body.splitlines()
+                        if line.strip() and not line.lstrip().startswith("//")
+                    )
                     if len(body) > 1250:
                         body = body[:485] + "\n[... omitted ...]\n" + body[-745:]
                 candidates[title] = body
@@ -215,8 +222,9 @@ def _test_sources(root, files, names, requirements):
             if s not in {"with", "that", "when", "should", "test", "must", "from"}
         }
 
-    # Give each question a first match before adding alternatives for the same question.
+    selected = {}
     ranked_matches = []
+    # Allocate excerpts for both orders before general checks consume the bounded source budget.
     for requirement in requirements:
         terms = tokens(requirement)
         negative = re.search(r"\b(?:uncalled|untouched|unchanged|never|not)\b", requirement, re.IGNORECASE)
@@ -228,8 +236,14 @@ def _test_sources(root, files, names, requirements):
             return bool(contrast and overlap), overlap
 
         ranked = sorted(candidates, key=relevance, reverse=True)
-        ranked_matches.append([title for title in ranked[:3] if terms & tokens(title)])
-    selected = {}
+        matches = [title for title in ranked[:3] if terms & tokens(title)]
+        if _isolation_roles(requirement):
+            for title in matches:
+                selected[title] = candidates[title]
+                if len(selected) == 8:
+                    return selected
+        else:
+            ranked_matches.append(matches)
     for rank in range(3):
         for matches in ranked_matches:
             if rank < len(matches):
@@ -247,9 +261,41 @@ def _baseline_conflict(before: str, assertion: str, observable: str) -> str:
         rf"(?:expect\(\s*{target}\s*\)\.to(?:Be|Equal|HaveBeenCalledTimes)\(\s*|assert\s+{target}\s*==\s*)(\d+)\b(?!\.)"
     )
     prior = re.findall(pattern, before)
+    if not prior:
+        prior = re.findall(rf"\b(?:let|var|const)\s+{target}\s*=\s*(\d+)\b(?!\.)", before)
     observed = re.search(pattern, assertion)
     if prior and observed and prior[-1] != observed[1]:
         return f"{observable} must stay at {prior[-1]}, but the test expects {observed[1]}."
+    return ""
+
+
+def _isolation_conflict(code: str, action: str, quote: str, observable: str, siblings) -> str:
+    """Check the quoted order against the source even if the model omitted the earlier activation."""
+    start = code.index(action)
+    conflict = _baseline_conflict(code[:start], quote, observable)
+    if conflict:
+        return conflict
+    call = re.search(r"(\w+)\.(\w+)\s*\(", action)
+    if not call:
+        return ""
+    receiver, method = call.groups()
+    invocation = re.compile(rf"\b(\w+)\.{re.escape(method)}\s*\(")
+    first = invocation.search(code)
+    # Compare the same counter and first operation in alternate fixtures from this passing run.
+    for body in siblings:
+        other = invocation.search(body)
+        if not other or other[1] != receiver or "[... omitted ...]" in body[: other.start()]:
+            continue
+        next_call = invocation.search(body, other.end())
+        interim = body[other.end() : next_call.start() if next_call else None]
+        conflict = _baseline_conflict(body[: other.start()], interim, observable)
+        if conflict:
+            return conflict
+    if first and first.start() < start:
+        return f"{first[1]}.{method} already ran before {action}. This does not establish the inactive baseline."
+    observed = code.index(quote, start + len(action))
+    if invocation.search(code, start + len(action), observed):
+        return "Another activation precedes the assertion. Check the protected state immediately after the first activation."
     return ""
 
 
@@ -750,6 +796,22 @@ class CompassSession:
         }
         return {identity: marker for identity, marker in markers.items() if marker}
 
+    async def reusable_checks(self) -> dict[str, list[str]]:
+        """Only offer names actually seen passing since the last edit, never infer a new verdict."""
+        for item in reversed(self.evidence.snapshot()):
+            if item.kind in {"change", "error"} or item.exit_code not in {0, None}:
+                break
+            if item.kind != "test":
+                continue
+            if item.exit_code != 0 or item.outcome != "ok":
+                break
+            output = await self.evidence.recorded_output(item)
+            names = _test_names(_PASSED_TEST_RE, output)
+            if names and not re.search(r"(?m)^\s*(?:FAIL\b|Tests:.*\bfailed\b)", output):
+                return {evidence_id(item.sequence): names[:_TESTS_SHOWN]}
+            break
+        return {}
+
     def assessment_focus(self) -> frozenset[str]:
         """A repository-test marker can disappear before an expired verdict is renewed."""
         statuses = self._current_claims().state.requirement_status
@@ -1067,7 +1129,9 @@ class CompassSession:
                             and grounded_observable in quote
                             and (not later or code.find(later) > observed)
                         ):
-                            conflict = _baseline_conflict(code[:start], quote, grounded_observable)
+                            conflict = _isolation_conflict(
+                                code, action, quote, grounded_observable, probe_sources[identity][ref].values()
+                            )
                             witnessed = not conflict
                             break
                     if not (named and witnessed and probe.get("effect") == "unchanged"):
@@ -1086,7 +1150,7 @@ class CompassSession:
                         if conflict:
                             why = conflict
                             actor = roles["actor"] if roles else first
-                            check = f"Start only the independent subject ({actor}). {conflict} Check action order, expectation and implementation before retesting."
+                            check = f"Start only the independent subject ({actor}). {conflict} A passing assertion for a changed value cannot prove isolation. Verify initial state, action order and implementation before retesting."
                         if witnessed and not named and probe.get("effect") == "unchanged":
                             why = "The assertion is present, but its subjects were not mapped to the requirement."
                             check = "Match the recorded actions and assertion to the actor and protected subject before rerunning."

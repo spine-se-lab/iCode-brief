@@ -171,7 +171,7 @@ class CompassGate:
         """Reproject restored outboxes after budget or Claim format changes; no model call."""
         latest = self.latest_brief()
         if latest and (
-            latest.get("claim_projection_version") != 18
+            latest.get("claim_projection_version") != 19
             or latest.get("brief_budget_chars") != self.brief_budget_chars
             or latest.get("requirement_excerpt_chars", 80) != self.requirement_excerpt_chars
             or latest.get("claim_excerpt_chars", 160) != self.claim_excerpt_chars
@@ -266,6 +266,18 @@ class CompassGate:
                 f"Condition to verify: {condition}\n\n"
             )
             gap = [identity, signature]
+        if (
+            not notice
+            and snapshot.state.requirement_status
+            and all(
+                (coverage := snapshot.state.requirement_coverage.get(identity)) and coverage.assessed == "met"
+                for identity, _ in requirement_entries(session.goals.snapshot())
+            )
+        ):
+            notice = (
+                "All assessed items are met. Reuse current passing evidence. Do not repeat the same checks "
+                "individually or in a loop unless code changed or a specific condition remains untested.\n\n"
+            )
         body, original_chars, actions = delivery_body(
             session,
             self.brief_budget_chars - len(notice) if self.brief_budget_chars else None,
@@ -278,7 +290,7 @@ class CompassGate:
         if (
             previous.get("body") == body
             and previous.get("inspect_gap") == gap
-            and previous.get("claim_projection_version") == 18
+            and previous.get("claim_projection_version") == 19
             and previous.get("brief_budget_chars") == self.brief_budget_chars
             and previous.get("requirement_excerpt_chars", 80) == self.requirement_excerpt_chars
             and previous.get("claim_excerpt_chars", 160) == self.claim_excerpt_chars
@@ -290,7 +302,7 @@ class CompassGate:
             "inspect_gap": gap,
             "revision": session.claims.snapshot().state.revision,
             "body": body,
-            "claim_projection_version": 18,
+            "claim_projection_version": 19,
             "brief_budget_chars": self.brief_budget_chars,
             "requirement_excerpt_chars": self.requirement_excerpt_chars,
             "claim_excerpt_chars": self.claim_excerpt_chars,
@@ -483,15 +495,61 @@ class CompassGate:
             result = await self._update_brief(session, flush_pending=True)
             if result["outcome"] == "unchanged" and not result["maintenance_error"]:
                 await self._recheck_inspected(session, result)
-            state = session.current_claims().state
-            expired = [key for key, row in state.requirement_status.items() if row.expired]
-            if expired:
-                result["still_expired"] = expired
-                result["next_check"] = (
-                    "Inspect current links. Run tests separately from writes or Git commits. "
-                    "Use a separate read-only command to verify repository state."
-                )
+            result.update(await self._verification_plan(session))
             return result
+
+    async def _verification_plan(self, session: CompassSession) -> dict:
+        """Carry the outstanding work across refreshes, including items just reassessed as partial."""
+        state = session.current_claims().state
+        pending = {}
+        expired = []
+        for identity, _ in requirement_entries(session.goals.snapshot()):
+            row = state.requirement_status.get(identity)
+            coverage = state.requirement_coverage.get(identity)
+            if (row and row.expired) or (coverage and coverage.expired_ids and not coverage.assessed):
+                expired.append(identity)
+            elif not coverage or coverage.assessed != "met":
+                pending.setdefault(coverage.assessed if coverage and coverage.assessed else "unverified", []).append(
+                    identity
+                )
+        plan = {}
+        if expired:
+            plan["still_expired"] = expired
+        if pending:
+            plan["unfinished"] = pending
+            # Group shared evidence separately from freshness. An expired citation cannot settle a check.
+            shared = {}
+            for group in pending.values():
+                for key in group:
+                    row = state.requirement_status.get(key)
+                    if row and row.about == "behaviour":
+                        for ref in row.evidence_refs:
+                            shared.setdefault(ref, []).append(key)
+            groups = {ref: keys for ref, keys in shared.items() if len(keys) > 1}
+            if groups:
+                plan["shared_checks"] = groups
+        names = await session.reusable_checks()
+        if names:
+            plan["passed_checks"] = names
+            plan["reuse"] = (
+                "Reuse these named passes for the same assertions on unchanged code. Compare each proposed "
+                "filter, including every loop iteration. Skip covered tests. A different condition needs new evidence."
+            )
+        if expired or pending:
+            gap = (self.pending_brief() or {}).get("inspect_gap")
+            candidates = expired or [key for group in pending.values() for key in group]
+            target = gap[0] if gap and gap[0] in candidates else candidates[0]
+            plan["next_check"] = (
+                f"Inspect current links with inspect_compass_brief({dump([target])}) alone first. "
+                "Resolve all remaining groups, including partial and unverified after expiry clears. "
+                "For shared_checks, inspect the common output once. If names are missing, run the relevant files "
+                "together with names visible, before trying individual filters. Run tests separately from writes or Git commits. "
+                "Use a separate read-only command to verify repository state. Update and review again after new evidence. "
+                "If blocked, report each remaining ID and reason."
+            )
+        elif names:
+            plan["next_check"] = "No outstanding requirement checks. Do not rerun passing subsets."
+        return plan
 
     async def _recheck_inspected(self, session: CompassSession, result: dict) -> None:
         """An explicit update after inspection can settle an overlooked assertion without a new run."""
@@ -649,6 +707,7 @@ class CompassGate:
                     if key not in {"key", "explanations", "checks", "statuses"}
                 },
                 "open_items": open_items,
+                **await self._verification_plan(session),
                 "assessment": assessment,
                 "review_guidance": REVIEW_GUIDANCE if first else REVIEW_GUIDANCE_AGAIN,
                 "failure_evidence_ids": [item["evidence_id"] for item in failures],
