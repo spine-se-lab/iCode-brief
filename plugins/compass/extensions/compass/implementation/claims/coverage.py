@@ -27,7 +27,9 @@ def inspection_candidates(requirement, status, evidence):
                 continue
         elif item.kind != "test":
             continue
-        words = set(re.findall(r"[\w-]{3,}", (item.target + " " + item.excerpt).casefold()))
+        # A skipped test in a filtered run supplies no positive match.
+        output = re.sub(r"(?im)^\s*(?:○\s*)?skipped\b.*$", "", item.excerpt)
+        words = set(re.findall(r"[\w-]{3,}", (item.target + " " + output).casefold()))
         if terms & words or evidence_id(item.sequence) in cited:
             # A file named only by a later git command does not scope a suite run.
             commands = re.split(r"&&|[;|\n]", item.action_input or item.target)

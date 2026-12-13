@@ -261,7 +261,7 @@ class CompassGate:
                     else "Check the current repository state."
                 )
             notice = (
-                f"{reason} for {identity}. Next, call inspect_compass_brief({dump(refs)}) for this requirement. "
+                f"{reason} for {identity}. Next, call inspect_compass_brief({dump(refs)}) alone. Wait for its result before choosing any other tool. "
                 f"{support} Reuse matching results or verify only the gap, then call update_compass_brief().\n"
                 f"Condition to verify: {condition}\n\n"
             )
@@ -483,6 +483,14 @@ class CompassGate:
             result = await self._update_brief(session, flush_pending=True)
             if result["outcome"] == "unchanged" and not result["maintenance_error"]:
                 await self._recheck_inspected(session, result)
+            state = session.current_claims().state
+            expired = [key for key, row in state.requirement_status.items() if row.expired]
+            if expired:
+                result["still_expired"] = expired
+                result["next_check"] = (
+                    "Inspect current links. Run tests separately from writes or Git commits. "
+                    "Use a separate read-only command to verify repository state."
+                )
             return result
 
     async def _recheck_inspected(self, session: CompassSession, result: dict) -> None:
@@ -497,20 +505,23 @@ class CompassGate:
             for identity in lookup.get("requirements", [])
             if seen.get(identity) != state.revision
             and (record := state.requirement_status.get(identity))
-            and record.check
-            and record.status != "met"
-            and not record.expired
-            and record.evidence_refs
+            and (record.expired or (record.check and record.status != "met" and record.evidence_refs))
         )
         if not pending:
             return
         accepted, _, _ = await session.assess_requirements(linked_only=True, recheck=pending)
+        saved["rechecked"] = {**seen, **dict.fromkeys(pending, state.revision)}
+        result["rechecked"] = {
+            identity: accepted.get(
+                identity, "No accepted status. Check current links and independently verified exit codes."
+            )
+            for identity in sorted(pending)
+        }
         if accepted:
-            saved["rechecked"] = {**seen, **dict.fromkeys(accepted, state.revision)}
             self.queue_brief(session)
             result["brief"] = session.brief_for_request()
             result["outcome"] = "updated"
-            self.save()
+        self.save()
 
     async def review_brief(self) -> dict[str, Any]:
         """Refresh an existing Brief, then offer a ledger-based advisory review."""
@@ -558,7 +569,7 @@ class CompassGate:
             checks: dict[str, str] = {}
             if previous is not None and previous.get("assessed_at") == assessed_at:
                 explanations, checks = previous["explanations"], previous["checks"]
-            elif session.open_markers():
+            elif session.assessment_focus():
                 accepted, explanations, checks = await session.assess_requirements()
                 if accepted:
                     self.queue_brief(session)  # the final Brief shows the assessed statuses
@@ -793,7 +804,7 @@ class CompassGate:
         coverage = session.current_claims().state.requirement_coverage
         if not any(
             (row := coverage.get(identity)) is not None and row.claim_ids and not row.assessed
-            for identity in session.open_markers()
+            for identity in session.assessment_focus()
         ) or key in (saved.get("assessed_at"), (saved.get("last_open") or {}).get("assessed_at")):
             return
         accepted, _, _ = await session.assess_requirements(linked_only=True)

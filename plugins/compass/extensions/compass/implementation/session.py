@@ -29,7 +29,7 @@ from .briefing.render import (
 from .claims.inspection import ClaimInspector
 from .claims.maintenance import ClaimMaintenance, closing_has_work
 from .claims.models import RequirementCoverage, RequirementStatus, evidence_id, statement_excerpt
-from .claims.store import ClaimDelta, ClaimStore
+from .claims.store import ClaimDelta, ClaimStore, status_holds
 from .conversation.statements import StatementBuffer
 from .events import BriefUpdated, ClaimsUpdated, EvidenceUpdated, GoalUpdated, MaintenanceStatusUpdated
 from .evidence.actions import is_test_attempt, is_test_command
@@ -95,6 +95,9 @@ _ASSESS_RULES = (
     "test title establishes only the condition it distinguishes. Use test_source_excerpts to compare the actual "
     "setup, actions and assertions. They describe scope and never count as additional passing runs. A "
     "requirement with several distinct parts needs a matching test for each part. Cite the runs in evidence_refs.\n"
+    "Each item has its own met_candidates for behaviour and repository_state. Cite only the item's current links. "
+    "Never copy a citation from another item or previous_evidence. A mixed command's final success does not "
+    "prove an earlier test or a read-only repository check. If no eligible proof exists, give the missing check. "
     "When previous_check is present, compare it with the cited current test bodies and matching_output. "
     "Name the decisive observation in why. Close a satisfied check and keep check empty. Do not ask to rerun "
     "a case already demonstrated. A previous check is a diagnostic question, not an extra requirement. "
@@ -111,6 +114,9 @@ _ASSESS_RULES = (
     "For items with isolation_probe, fill isolation_observation BEFORE choosing a status. Look at the test where "
     "the first subject acts while the other has NEVER acted. Prefer a case where the first does not depend "
     "on the other. Use the baseline assertion after the first action, before the protected subject acts. "
+    "Compare the literal initial value, the expected unchanged value and the observed assertion. "
+    "A change from the baseline contradicts isolation even if a later action leaves that new value unchanged. "
+    "Report that conflict instead of asking to repeat the same test. "
     "Check a dependency case separately. Inspect the observable effect on that untouched "
     "subject immediately, before any later action. A test with the second subject already active does not answer "
     "this question. Copy the test title and its exact decisive assertion from the cited test_source_excerpts. "
@@ -194,7 +200,13 @@ def _test_sources(root, files, names, requirements):
             title = " ".join(match[match.lastindex].split())[:120]
             if title in names:
                 end = found[index + 1].start() if index + 1 < len(found) else len(source)
-                candidates[title] = source[match.start() : end].strip()[:1250]
+                body = source[match.start() : end].strip()
+                if len(body) > 1250:
+                    # Long fixture setup often pushes the decisive assertions to the end.
+                    body = "\n".join(line.strip() for line in body.splitlines() if line.strip())
+                    if len(body) > 1250:
+                        body = body[:485] + "\n[... omitted ...]\n" + body[-745:]
+                candidates[title] = body
 
     def tokens(text):
         return {
@@ -226,6 +238,19 @@ def _test_sources(root, files, names, requirements):
                 if len(selected) == 8:
                     return selected
     return selected
+
+
+def _baseline_conflict(before: str, assertion: str, observable: str) -> str:
+    """A quoted assertion contradicting an explicit baseline overrides a model's unchanged label."""
+    target = re.escape(observable)
+    pattern = (
+        rf"(?:expect\(\s*{target}\s*\)\.to(?:Be|Equal|HaveBeenCalledTimes)\(\s*|assert\s+{target}\s*==\s*)(\d+)\b(?!\.)"
+    )
+    prior = re.findall(pattern, before)
+    observed = re.search(pattern, assertion)
+    if prior and observed and prior[-1] != observed[1]:
+        return f"{observable} must stay at {prior[-1]}, but the test expects {observed[1]}."
+    return ""
 
 
 def _isolation_roles(requirement: str) -> dict[str, str]:
@@ -725,6 +750,11 @@ class CompassSession:
         }
         return {identity: marker for identity, marker in markers.items() if marker}
 
+    def assessment_focus(self) -> frozenset[str]:
+        """A repository-test marker can disappear before an expired verdict is renewed."""
+        statuses = self._current_claims().state.requirement_status
+        return frozenset(self.open_markers()).union(key for key, row in statuses.items() if row.expired)
+
     def closing_focus(self) -> tuple[str, ...]:
         """Requirements and constraints the Brief still marks ! or ?."""
         return tuple(self.open_markers())
@@ -794,6 +824,7 @@ class CompassSession:
                     r"(?:^|\s)(?:-[tk]|-m(?!\s+pytest\b)|--(?:testNamePattern|test-name-pattern|grep|filter))(?:[=\s]|$)|::|\b\d+ (?:skipped|deselected)\b",
                     record.target + "\n" + output,
                 )
+                count = None
                 if record.exit_code == 0 and not filtered:
                     count = re.search(r"(?m)^Tests:\s+(\d+) passed, (\d+) total\s*$", output)
                     if not names or (count and len(names) < int(count[1])):
@@ -810,6 +841,41 @@ class CompassSession:
                             if names:
                                 source = "the full test file matched the passing count; output showed only some names"
                             names = definitions
+                if (
+                    not record.files
+                    and not names
+                    and count
+                    and count[1] == count[2]
+                    and not any(
+                        later.sequence > record.sequence and later.kind == "change" and later.opaque_write
+                        for later in records.values()
+                    )
+                    and not re.search(r"(?m)^FAIL\s", output)
+                ):
+                    # Only a current unfiltered PASS for this exact file can reuse earlier named output.
+                    passed = set(re.findall(r"(?m)^PASS\s+(\S+\.(?:[jt]sx?))\s*(?:\(.*\))?$", output))
+                    reads = 0
+                    for old in reversed(tuple(records.values())[-64:]):
+                        if not passed or reads >= 3:
+                            break
+                        if old.sequence >= record.sequence or old.kind != "test" or old.exit_code != 0:
+                            continue
+                        if len(old.files) != 1 or old.files[0] not in passed or old.files[0] in changed_after:
+                            continue
+                        reads += 1
+                        prior = await self.evidence.recorded_output(old)
+                        titles = _test_names(_PASSED_TEST_RE, prior)
+                        if not titles or not re.search(r"(?m)^PASS\s+" + re.escape(old.files[0]) + r"(?:\s|$)", prior):
+                            continue
+                        definitions = await asyncio.to_thread(_defined_tests, self._repo_path(), old.files)
+                        if set(titles) != set(definitions) or len(names) + len(titles) > int(count[1]):
+                            continue
+                        files.extend(old.files)
+                        names.extend(titles)
+                        passed.remove(old.files[0])
+                        entry.setdefault("named_runs", {})[old.files[0]] = evidence_id(old.sequence)
+                    if names:
+                        source = "current suite PASS by file; names from earlier output matched to current definitions"
                 if names and scopes and record.exit_code == 0:
                     excerpts = await asyncio.to_thread(_test_sources, self._repo_path(), files, names, scopes)
                     if excerpts:
@@ -846,7 +912,7 @@ class CompassSession:
         """
         snapshot = self.claims.snapshot_for_review(frozenset(), repo_path=self._repo_path())
         coverage = snapshot.state.requirement_coverage
-        open_now = self.open_markers()
+        open_now = self.assessment_focus()
         requirements = [
             row
             for row in requirement_entries(self.goals.snapshot())
@@ -905,7 +971,15 @@ class CompassSession:
         # For explicit independence claims supported only by self-authored runs, a name
         # can conceal an order-dependent side effect. Require the observed intermediate state.
         probe_sources = {}
+        records_by_id = {evidence_id(row.sequence): row for row in self.evidence.snapshot()}
         for item in items:
+            refs = {ref for claim in item["claims"] for ref in claim["evidence"]}
+            if not refs:
+                continue
+            item["met_candidates"] = {
+                about: sorted(ref for ref in refs if status_holds("met", (ref,), refs, records_by_id.get, about))
+                for about in ("behaviour", "repository_state")
+            }
             if not re.search(_INDEPENDENT, item["requirement"], re.IGNORECASE):
                 continue
             if not re.search(_PROTECTED, item["requirement"], re.IGNORECASE):
@@ -973,6 +1047,7 @@ class CompassSession:
                     grounded_action = ""
                     grounded_observable = ""
                     witnessed = False
+                    conflict = ""
                     for ref in entry["evidence_refs"]:
                         code = " ".join(probe_sources[identity].get(ref, {}).get(title, "").split())
                         start = code.find(action)
@@ -987,10 +1062,13 @@ class CompassSession:
                             and quote
                             and start >= 0
                             and observed >= 0
+                            and "[... omitted ...]" not in code[:observed]
                             and grounded_observable
+                            and grounded_observable in quote
                             and (not later or code.find(later) > observed)
                         ):
-                            witnessed = True
+                            conflict = _baseline_conflict(code[:start], quote, grounded_observable)
+                            witnessed = not conflict
                             break
                     if not (named and witnessed and probe.get("effect") == "unchanged"):
                         if status == "met":
@@ -1005,6 +1083,10 @@ class CompassSession:
                             f"Run only `{operation}`. Immediately assert the baseline still holds "
                             "before activating the other subject."
                         )
+                        if conflict:
+                            why = conflict
+                            actor = roles["actor"] if roles else first
+                            check = f"Start only the independent subject ({actor}). {conflict} Check action order, expectation and implementation before retesting."
                         if witnessed and not named and probe.get("effect") == "unchanged":
                             why = "The assertion is present, but its subjects were not mapped to the requirement."
                             check = "Match the recorded actions and assertion to the actor and protected subject before rerunning."

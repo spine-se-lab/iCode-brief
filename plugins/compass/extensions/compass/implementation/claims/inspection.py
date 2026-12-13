@@ -312,6 +312,27 @@ class ClaimInspector:
             lines.append(f"Assessed status: {status.status} [{state}]{basis}{cited}. {status.why}".rstrip())
         if coverage.assessed != "met" and (status or coverage.expired_ids or coverage.claim_ids):
             candidates = inspection_candidates(content, status, self._evidence.snapshot())
+            if status and status.expired:
+                lines.append(
+                    "Only current linked evidence is eligible. Verify tests separately from Git writes and use a read-only repository check."
+                )
+            linked = {
+                ref for cid in coverage.claim_ids if (claim := self._claims.get(cid)) for ref in claim.evidence_refs
+            }
+            for item in reversed(self._evidence.snapshot()):
+                if item.kind == "change":
+                    break
+                ref = evidence_id(item.sequence)
+                if (
+                    ref in linked
+                    and item.kind == "observation"
+                    and item.action_class == "other"
+                    and re.search(r"(?m)^Tests:\s+\d+.*passed", item.excerpt)
+                ):
+                    lines.append(
+                        f"{ref} contains a test summary inside a mixed command. The final exit code proves neither the test stage nor a read-only Git check. If missing, request one standalone named test run for all affected checks, then a separate read-only Git status and log."
+                    )
+                    break
             if candidates:
                 lines.append("Recorded checks to inspect before repeating verification (compare scope and freshness):")
                 tests = [evidence_id(item.sequence) for item in candidates if item.kind == "test"]
@@ -325,6 +346,10 @@ class ClaimInspector:
                     seen = set()
                     for test_id in tests:
                         record = evidence[test_id]
+                        for file, earlier in record.get("named_runs", {}).items():
+                            lines.append(
+                                f"{test_id} passed {file}. Reuse its current result with names from {earlier}. Call update_compass_brief() before considering another run."
+                            )
                         for title, source in record.get("test_source_excerpts", {}).items():
                             if title in seen or len(seen) >= 3:
                                 continue
@@ -342,6 +367,11 @@ class ClaimInspector:
                     else "Verification to compare with the recorded output"
                 )
                 lines.append(f"{qualifier}: {status.check}")
+                if "baseline" in status.check.casefold():
+                    lines.append(
+                        "Compare the initial value, required unchanged value and observed assertion immediately after the first action. "
+                        "If the assertion expects a change, fix the conflict before rerunning. A later equal value proves only non-repetition."
+                    )
             if candidates:
                 lines.append(
                     "If the recorded output already answers the check, call update_compass_brief() to link it now. Do not repeat the command. If it covers only part, verify just the missing condition."
