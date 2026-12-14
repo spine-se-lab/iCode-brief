@@ -18,7 +18,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -60,6 +60,7 @@ from chrys.foundation.i18n import MessageRef, msg
 from chrys.foundation.models.workspace import Workspace
 from chrys.foundation.tool_kinds import KIND_SUB_AGENT
 from chrys.foundation.trajectory.context import TrajectoryContext
+from chrys.foundation.util.once_close import finish_close
 from chrys.orchestration.engine import trajectory as trajectory_recorder
 from chrys.orchestration.engine.loader import AgentLoader
 from chrys.orchestration.engine.rollback import RollbackController
@@ -72,16 +73,19 @@ from chrys.orchestration.engine.state.current_agent import CurrentAgent
 from chrys.orchestration.engine.state.lifecycle_permits import LifecyclePermits
 from chrys.orchestration.engine.state.machine import EngineState, EngineStateMachine
 from chrys.orchestration.engine.state.session_writer import SessionWriter
+from chrys.orchestration.engine.transitions import (
+    Transition,
+    current_transition,
+    transition_complete,
+    transition_exception,
+)
 from chrys.orchestration.engine.usage import UsagePublisher
 from chrys.orchestration.workflows.coordinator import WorkflowCoordinator
 from chrys.service.approval.policy import ApprovalMode
 from chrys.service.mutations.coordination import MutationCoordinator
 from chrys.service.mutations.tracker import MutationTracker
 from chrys.service.session.history import SessionHistoryManager
-from chrys.service.state.store import (
-    SESSION_WRITE_LOCK_TIMEOUT_SECONDS,
-    atomic_copy_file,
-)
+from chrys.service.state.store import SESSION_WRITE_LOCK_TIMEOUT_SECONDS
 from chrys.service.todos.tracker import TodoTracker
 from chrys.service.trajectory.state import TurnRecord, turn_records
 
@@ -93,6 +97,7 @@ if TYPE_CHECKING:
     from chrys.service.profiles.agents.schema import AgentProfile
     from chrys.service.profiles.models.registry import ModelProfileRegistry
     from chrys.service.profiles.models.schema import ModelProfile
+    from chrys.service.sandbox.runtime_hold import RuntimeHold
     from chrys.service.workspaces.registry import RegistrySnapshot
 
 
@@ -103,6 +108,14 @@ logger = logging.getLogger(__name__)
 _WORKFLOW_ROLLBACK_ACTIVE = msg(
     "engine.rollback.workflow_active",
     fallback="Cannot discard while a workflow run is active. Cancel the workflow run first.",
+)
+_TRANSITION_CANCELLED = msg(
+    "engine.transition.cancelled",
+    fallback="Session transition was cancelled.",
+)
+_TRANSITION_NO_OUTCOME = msg(
+    "engine.transition.no_outcome",
+    fallback="Session transition did not return an outcome.",
 )
 
 
@@ -176,6 +189,7 @@ class AgentEngine:
         trajectory_recorder: trajectory_recorder.TrajectoryRecorder,
         workflows: WorkflowCoordinator,
         side_questions: SideQuestions,
+        sandbox_hold: RuntimeHold,
         hook_runs: HookRunLog | None = None,
         hook_confirmations: HookConfirmationService | None = None,
     ) -> None:
@@ -199,8 +213,10 @@ class AgentEngine:
         self._side_questions = side_questions
         self._hook_runs = hook_runs
         self._hook_confirmations = hook_confirmations
+        self._sandbox_hold = sandbox_hold
         self._subscribed = False
         self._release_task: asyncio.Task[None] | None = None
+        self._inflight_transitions: set[int] = set()
 
     @property
     def turns(self) -> TurnCoordinator:
@@ -294,6 +310,10 @@ class AgentEngine:
     def execution_busy(self) -> bool:
         """Existing lifecycle busy predicate, including preparation and final save."""
         return self._turns.execution_busy()
+
+    @property
+    def side_questions_block_takeover(self) -> bool:
+        return self._side_questions.blocks_takeover
 
     def execution(self) -> ExecutionSnapshot:
         """What the execution lease is running right now: nothing, a turn, or a workflow run."""
@@ -538,6 +558,8 @@ class AgentEngine:
         if self._subscribed:
             return
         self._subscribed = True
+        # Paired with the release at shutdown; an engine that never takes events holds nothing.
+        self._sandbox_hold.acquire()
         await self._bus.subscribe(UserMessage, self._on_user_message)
         await self._bus.subscribe(UserInterrupt, self._on_user_interrupt)
         await self._bus.subscribe(UserRetry, self._on_user_retry)
@@ -572,16 +594,22 @@ class AgentEngine:
     async def shutdown(self) -> None:
         # Closing is declared before the active workflow run is drained: a requester queued behind that
         # run is refused as shutting down instead of being admitted into a session that is going away.
-        self._session.mark_closing()
+        self._lifecycle.begin_shutdown()
         # An input still being admitted ends now, and whatever it waits on with it (a hook's
         # confirmation, a prompt shortcut's commands), whoever is driving the admission.
         self._turns.turn_state.input_operations.invalidate_all("shutdown")
         try:
             await self._workflows.shutdown()
         except BaseException:
-            # The release, which closes the hook confirmations, never started: they close all the same.
-            if self._release_task is None and self._hook_confirmations is not None:
-                await self._hook_confirmations.close()
+            # The release never started. What it would close closes all the same: the hook
+            # confirmations, and this runtime's claim on the bundled sandbox server, which a caller
+            # that drops this engine (ACP removes the session first) would otherwise never return.
+            if self._release_task is None:
+                try:
+                    if self._hook_confirmations is not None:
+                        await self._hook_confirmations.close()
+                finally:
+                    await finish_close(asyncio.create_task(self._sandbox_hold.release()))
             raise
         await self._release()
 
@@ -606,13 +634,20 @@ class AgentEngine:
     async def _release_resources(self) -> None:
         try:
             try:
-                await self._side_questions.close()
+                try:
+                    await self._turns.turn_state.baseline_learner.close()
+                finally:
+                    await self._side_questions.close()
             finally:
                 await self._lifecycle.shutdown()
         finally:
-            if self._hook_confirmations is not None:
-                # After the release: what still waits on a question ends unavailable, and no answer is taken after.
-                await self._hook_confirmations.close()
+            try:
+                if self._hook_confirmations is not None:
+                    # After the release: what still waits on a question ends unavailable, and no answer is taken after.
+                    await self._hook_confirmations.close()
+            finally:
+                # The last runtime to release stops the bundled sandbox server.
+                await self._sandbox_hold.release()
 
     async def _session_operation(
         self,
@@ -645,6 +680,82 @@ class AgentEngine:
             return
         with lease.session_operation():
             await run()
+
+    async def _transition(
+        self,
+        event: UserRollback | SessionRestore | SessionNew | SessionClear | WorkspaceChange,
+        operation: str,
+        run: Callable[[], Awaitable[None]],
+        *,
+        workflow_active_display: MessageRef | None = None,
+    ) -> None:
+        """Settle the original request even when EventBus would swallow a failure."""
+        command_id = id(event)
+        if event.result is not None or command_id in self._inflight_transitions:
+            logger.error("A session transition command was reused: %s", event.event_id)
+            return
+        self._inflight_transitions.add(command_id)
+        transition = Transition(request_id=event.event_id, session_id=event.session_id or self._session.session_id)
+        token = current_transition.set(transition)
+        code = (
+            "workspace_change_failed"
+            if isinstance(event, WorkspaceChange)
+            else "session_new_failed"
+            if isinstance(event, SessionNew)
+            else "session_clear_failed"
+            if isinstance(event, SessionClear)
+            else "rollback_failed"
+            if isinstance(event, UserRollback)
+            else "session_restore_failed"
+        )
+        try:
+            lease = self._turns.turn_state.lease
+            if lease.workflow is not None:
+                transition_complete(
+                    Error(
+                        code="workflow_active",
+                        message=f"Cannot {operation} while a workflow run is active. Cancel the workflow run first.",
+                        display_message=workflow_active_display,
+                        session_id=transition.session_id,
+                    )
+                )
+                return
+            with lease.session_operation():
+                await run()
+        except asyncio.CancelledError:
+            if transition.error is None and (not transition.completed or not transition.committed):
+                transition_complete(
+                    Error(
+                        code="workspace_change_cancelled"
+                        if isinstance(event, WorkspaceChange)
+                        else "session_transition_cancelled",
+                        message="Session transition was cancelled.",
+                        display_message=_TRANSITION_CANCELLED.bind(),
+                        session_id=transition.session_id,
+                    )
+                )
+            raise
+        except Exception as exc:
+            logger.exception("Session transition failed: %s", event.event_id)
+            if transition.error is None:
+                transition_complete(transition_exception(exc, code=code, session_id=transition.session_id))
+            else:
+                transition.completed = True
+        finally:
+            if not transition.completed:
+                logger.error("Session transition did not return an outcome: %s", event.event_id)
+                transition_complete(
+                    Error(
+                        code=code,
+                        message="Session transition did not return an outcome.",
+                        display_message=_TRANSITION_NO_OUTCOME.bind(),
+                        session_id=transition.session_id,
+                    )
+                )
+            runtime_session_id = self._session.session_id if self._current.loaded is not None else None
+            event.result = transition.freeze(runtime_session_id=runtime_session_id)
+            current_transition.reset(token)
+            self._inflight_transitions.remove(command_id)
 
     # --- Event handlers ---
 
@@ -719,11 +830,11 @@ class AgentEngine:
 
     async def _on_user_rollback(self, event: UserRollback) -> None:
         """Handle a rollback request."""
-        await self._session_operation(
+        await self._transition(
+            event,
             "roll back",
             lambda: self._rollback.on_user_rollback(
                 event,
-                atomic_copy_file=atomic_copy_file,
                 lock_timeout_seconds=SESSION_WRITE_LOCK_TIMEOUT_SECONDS,
             ),
             workflow_active_display=_WORKFLOW_ROLLBACK_ACTIVE.bind(),
@@ -853,6 +964,16 @@ class AgentEngine:
         """
         self._session.ask_user_timeout_pinned = True
 
+    def reserve_slash_names(self, names: Iterable[str]) -> None:
+        """Keep *names*, the frontend's own slash commands, from naming a same-named skill.
+
+        The TUI runs its commands itself; a message it sends with one of these
+        names in front (a multi-line draft is never a command) stays a message.
+        The names live on this engine's session for its lifetime: a frontend sets
+        them once when it mounts, and again for any engine it builds later.
+        """
+        self._session.reserved_slash_names = frozenset(names)
+
     def pin_model_profile(self) -> None:
         """Mark the model selection as caller-owned across reloads.
 
@@ -869,37 +990,26 @@ class AgentEngine:
 
     async def _on_workspace_change(self, event: WorkspaceChange) -> None:
         """Handle workspace/cwd change — rebuild agent with new workspace."""
-        await self._controls.on_workspace_change(event)
+        await self._transition(event, "change workspace", lambda: self._controls.on_workspace_change(event))
 
     async def _on_new_session(self, _event: SessionNew) -> None:
         """Handle new session request — save current, then start fresh."""
-        await self._session_operation("start a new session", lambda: self._lifecycle.on_new_session(_event))
+        await self._transition(_event, "start a new session", lambda: self._lifecycle.on_new_session(_event))
 
     async def on_session_restore(self, event: SessionRestore) -> None:
         """Load saved state, or select a workspace for the already active conversation."""
-        if (
-            event.workspace_operation is not WorkspaceOperation.NONE
-            and event.session_id is not None
-            and self._session.owns_runtime_id(event.session_id)
-        ):
-            await self._on_workspace_change(
-                WorkspaceChange(
-                    event_id=event.event_id,
-                    session_id=event.session_id,
-                    primary_cwd=event.primary_cwd,
-                    workspace_id=event.workspace_id,
-                    workspace_operation=event.workspace_operation,
-                    require_leave_confirmation=event.require_leave_confirmation,
-                    confirmation=event.confirmation,
-                    workspace_snapshot=event.workspace_snapshot,
-                )
-            )
-            return
-        await self._session_operation(
-            "restore a session",
-            lambda: self._lifecycle.on_session_restore(event),
-            target_session_id=event.session_id,
-        )
+
+        async def restore() -> None:
+            if (
+                event.workspace_operation is not WorkspaceOperation.NONE
+                and event.session_id is not None
+                and self._session.owns_runtime_id(event.session_id)
+            ):
+                await self._controls.on_workspace_change(event)
+            else:
+                await self._lifecycle.on_session_restore(event)
+
+        await self._transition(event, "restore a session", restore)
 
     async def _on_session_delete(self, event: SessionDelete) -> None:
         """Handle session deletion; the active session is the one whose lock we hold, by its full or short id."""
@@ -912,7 +1022,7 @@ class AgentEngine:
 
     async def _on_session_clear(self, event: SessionClear) -> None:
         """Handle clear: delete the active session and start fresh as one fenced transition."""
-        await self._session_operation("clear the session", lambda: self._lifecycle.on_session_clear(event))
+        await self._transition(event, "clear the session", lambda: self._lifecycle.on_session_clear(event))
 
     async def _on_session_fork(self, event: SessionFork) -> None:
         await self._session_operation("fork the session", lambda: self._lifecycle.on_session_fork(event))

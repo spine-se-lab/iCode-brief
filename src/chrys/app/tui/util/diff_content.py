@@ -4,16 +4,14 @@
 
 from __future__ import annotations
 
-import asyncio
-import contextlib
 import re
-import threading
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from chrys.app.tui.util.diff_entries import MAX_COUNTED_LINES, DiffFileEntry
+from chrys.app.tui.util.diff_entries import CONTENT_OMITTED_BACKUP_REMOVED, MAX_COUNTED_LINES, DiffFileEntry
 from chrys.foundation.text.encoding import EncodingDetector, decode_bytes
+from chrys.foundation.util.abandonable import run_abandonable
 from chrys.service.mutations.store import SnapshotStore
 
 if TYPE_CHECKING:
@@ -27,13 +25,16 @@ class DiffContent:
     is_binary: bool = False
     encoding: str = "utf-8"
     available: bool = True
+    before_available: bool = True
 
 
 def read_diff_content(store: SnapshotStore, before_hash: str | None, after_hash: str | None) -> DiffContent:
     """Decode exactly the same endpoints on every file-change surface."""
     before = store.read_blob(before_hash) if before_hash else None
     after = store.read_blob(after_hash) if after_hash else None
-    available = (before_hash is None or before is not None) and (after_hash is None or after is not None)
+    before_available = before_hash is None or before is not None
+    after_available = after_hash is None or after is not None
+    available = before_available and after_available
     binary = bool(
         (before and EncodingDetector.looks_binary(before)) or (after and EncodingDetector.looks_binary(after))
     )
@@ -47,6 +48,7 @@ def read_diff_content(store: SnapshotStore, before_hash: str | None, after_hash:
         is_binary=binary,
         encoding=encoding,
         available=available,
+        before_available=before_available and not binary,
     )
 
 
@@ -86,7 +88,9 @@ def compute_preview_counts(entry: DiffFileEntry, directory: Path | None) -> Diff
         if directory is None:
             return result
         content = read_diff_content(SnapshotStore(directory), entry.before_hash, entry.after_hash)
-        if not content.available or content.is_binary:
+        if not content.available:
+            return replace(result, content_omitted=CONTENT_OMITTED_BACKUP_REMOVED)
+        if content.is_binary:
             return result
         before = content.before_text if entry.before_hash is not None else entry.before_text
         after = content.after_text if entry.after_hash is not None else entry.after_text
@@ -100,34 +104,8 @@ def compute_preview_counts(entry: DiffFileEntry, directory: Path | None) -> Diff
 
 
 async def count_preview_entry(entry: DiffFileEntry, directory: Path | None) -> DiffFileEntry:
-    """Let cancellation/exit abandon a count without joining difflib's thread.
-
-    Neither asyncio's default executor nor ThreadPoolExecutor(wait=False)
-    suffices: both join running work at shutdown. This daemon only reads
-    snapshots; the event loop alone owns cache and widget updates.
-    """
-    loop = asyncio.get_running_loop()
-    answer: asyncio.Future[DiffFileEntry] = loop.create_future()
-
-    def deliver(result: DiffFileEntry | Exception) -> None:
-        if answer.done():
-            return
-        if isinstance(result, Exception):
-            answer.set_exception(result)
-        else:
-            answer.set_result(result)
-
-    def work() -> None:
-        result: DiffFileEntry | Exception
-        try:
-            result = compute_preview_counts(entry, directory)
-        except Exception as exc:
-            result = exc
-        with contextlib.suppress(RuntimeError):  # The app may already have closed its loop.
-            loop.call_soon_threadsafe(deliver, result)
-
-    threading.Thread(target=work, name="icode-preview-count", daemon=True).start()
-    return await answer
+    """Count off the loop; cancellation or exit abandons difflib's thread instead of joining it."""
+    return await run_abandonable("icode-preview-count", compute_preview_counts, entry, directory)
 
 
 class PreviewCountCache:
@@ -149,7 +127,9 @@ class PreviewCountCache:
                 result.append(replace(entry, line_count_result="unavailable"))
             elif cached is not None:
                 retained[key] = cached
-                result.append(replace(entry, line_count_result=cached.line_count_result))
+                result.append(
+                    replace(entry, line_count_result=cached.line_count_result, content_omitted=cached.content_omitted)
+                )
             else:
                 result.append(replace(entry, line_count_result="pending"))
         self._counts = retained
@@ -170,11 +150,13 @@ class PreviewCountCache:
         updated: list[DiffFileEntry] = []
         for entry in self.entries:
             if entry.line_count_result == "pending" and _count_key(entry, directory) == key:
-                entry = replace(entry, line_count_result=result.line_count_result)
+                entry = replace(
+                    entry, line_count_result=result.line_count_result, content_omitted=result.content_omitted
+                )
                 changed = True
             updated.append(entry)
         if changed:
-            if remember:
+            if remember and result.line_count_result != "unavailable":
                 self._counts[key] = result
             self.entries = tuple(updated)
         return changed

@@ -1,4 +1,4 @@
-"""Session point: attach one Compass runtime to a main build (host wiring); the host supplies its existing resources."""
+"""Bridge the main build model and middleware to the conversation-owned extension runtime."""
 
 from __future__ import annotations
 
@@ -7,9 +7,9 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from chrys.extensions import TurnContext
     from chrys.foundation.models.invocations import InvocationOrigin
     from chrys.kernel import ContextProvider
-    from chrys.orchestration.invoker.resources import PreparedAgent
     from chrys.service.profiles.models.schema import ModelProfile
     from chrys.service.tools.packs import ExtensionParts
 
@@ -17,7 +17,6 @@ if TYPE_CHECKING:
 async def prepare(
     model: ModelProfile,
     extensions: ExtensionParts,
-    prepared: PreparedAgent,
     report_usage: Callable[[Mapping[str, Any]], None] | None,
     origin: Callable[[], InvocationOrigin],
     *,
@@ -26,33 +25,51 @@ async def prepare(
     delivery_factory: Callable[..., Any] | None = None,
     capture_factory: Callable[..., ContextProvider] | None = None,
 ) -> ContextProvider:
-    """Attach Compass to one main build; the host calls this only when the profile enables it.
+    """Bind build-local dependencies without opening a session during assembly."""
+    from chrys.kernel import ContextProvider
 
-    Workspace, session and storage come from the public TurnContext. Cleanup stays
-    owned by PreparedAgent, including rollback when any later host-build step fails.
-    Child builds do not call this function. The plugin entry passes the model and
-    middleware classes the manifest names; omitted ones keep the defaults below.
-    """
-    from ..middleware.capture import CompassLLMResponseCaptureMiddleware
+    from ..context import capture_user_input
+    from ..middleware.capture import CompassTurnProvider
     from ..middleware.delivery import CompassBriefDeliveryMiddleware
     from ..model import SelectedModel
     from .tool_session import ToolCompass
 
     if extension_id not in extensions.details:
         raise ValueError("Compass was selected but its extension failed to assemble")
-    context = next(context for context in extensions.contexts if context.extension_id == extension_id)
-    where = context.turn_context("")
-    compass = ToolCompass(
-        model, where.cwd, where.session_data_dir, report_usage,
-        session_id=where.session_id, extension_id=extension_id,
-        model_factory=model_factory or SelectedModel,
-        delivery_factory=delivery_factory or CompassBriefDeliveryMiddleware,
-    )
-    await prepared.own_or_release(compass.aclose)
+    context = next(c for c in extensions.contexts if c.extension_id == extension_id)
+    bound = next(r for r in extensions.runtimes if r.extension_id == extension_id)
+    capture = capture_factory or CompassTurnProvider
+
+    async def attach(runtime: ToolCompass) -> None:
+        await runtime.attach(
+            model,
+            report_usage,
+            extension_id=extension_id,
+            model_factory=model_factory or SelectedModel,
+            delivery_factory=delivery_factory or CompassBriefDeliveryMiddleware,
+        )
+
+    async def capture_input(ctx: TurnContext) -> str | None:
+        await attach(ctx.runtime)
+        capture_user_input(ctx.runtime.information, ctx.prompt, origin(), ctx)
+        return await context.declaration.func(ctx)
+
     extensions.contexts[extensions.contexts.index(context)] = replace(
-        context,
-        declaration=replace(context.declaration, func=compass.context_callback(context.declaration.func, origin)),
+        context, declaration=replace(context.declaration, func=capture_input)
     )
-    compass.bind()
-    capture = capture_factory or CompassLLMResponseCaptureMiddleware
-    return capture(compass.information, origin, delivery=compass.delivery)
+
+    class CaptureProvider(ContextProvider):
+        async def before_run(self, **kwargs) -> None:
+            # A retained reminder on retry can skip the turn-context callback.
+            runtime: ToolCompass = bound.instance()
+            await attach(runtime)
+            if runtime.capture is None:
+                runtime.capture = capture(runtime.information, origin, delivery=runtime.delivery)
+            await runtime.capture.before_run(**kwargs)
+
+        async def after_run(self, **kwargs) -> None:
+            runtime: ToolCompass = bound.instance()
+            if runtime.capture is not None:
+                await runtime.capture.after_run(**kwargs)
+
+    return CaptureProvider("compass-llm-response-capture")

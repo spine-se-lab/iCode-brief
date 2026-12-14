@@ -28,7 +28,9 @@ from chrys.app.tui.widgets.sidebar.context import ContextUsageState
 from chrys.app.tui.widgets.sidebar.tasks import TodoListState
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import (
+    Error,
     RollbackResult,
+    SessionTransitionResult,
     UserRollback,
     WorkspaceUpdated,
 )
@@ -199,6 +201,7 @@ def test_show_rollback_uses_workspace_cwd(monkeypatch) -> None:
     monkeypatch.setattr(diff_pkg, "RollbackModal", _FakeRollbackModal)
     engine = _FakeEngine()
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=main_screen_state_at("/repo/workspace"),
         _services=MainScreenServices(bus=EventBus(), engine_provider=lambda: engine),
         _set_has_messages=lambda _value: None,
@@ -254,6 +257,7 @@ def test_rollback_commands_preserve_relative_and_absolute_selectors(
             return {}
 
     screen = SimpleNamespace(
+        is_mounted=True,
         app=SimpleNamespace(push_screen=lambda modal, _callback=None: pushed.append(modal)),
         notify=lambda *_args, **_kwargs: None,
     )
@@ -283,6 +287,7 @@ def test_rollback_direct_command_normalizes_empty_chat_session_id() -> None:
 
     asyncio.run(bus.subscribe(UserRollback, record_rollback))
     screen = SimpleNamespace(
+        is_mounted=True,
         app=SimpleNamespace(push_screen=lambda modal, _callback=None: pushed.append(modal)),
         notify=lambda *_args, **_kwargs: None,
     )
@@ -335,6 +340,7 @@ async def test_rollback_direct_command_waits_for_captured_lifecycle_and_preserve
             return {}
 
     screen = SimpleNamespace(
+        is_mounted=True,
         app=SimpleNamespace(push_screen=lambda modal, _callback=None: pushed.append(modal)),
         notify=lambda *_args, **_kwargs: None,
     )
@@ -368,7 +374,7 @@ async def test_rollback_direct_command_waits_for_captured_lifecycle_and_preserve
 
 
 @pytest.mark.parametrize("use_picker", [False, True])
-async def test_rollback_publication_propagates_handler_failure_to_progress_modal(
+async def test_rollback_publication_reports_command_failure_once(
     monkeypatch: pytest.MonkeyPatch,
     use_picker: bool,
 ) -> None:
@@ -382,7 +388,9 @@ async def test_rollback_publication_propagates_handler_failure_to_progress_modal
 
     async def fail_rollback(event: UserRollback) -> None:
         handled.append(event)
-        raise RuntimeError("rollback handler failed")
+        event.result = SessionTransitionResult(
+            request_id=event.event_id, error=Error(code="session_restore_failed", message="rollback failed")
+        )
 
     await bus.subscribe(UserRollback, fail_rollback)
 
@@ -409,10 +417,17 @@ async def test_rollback_publication_propagates_handler_failure_to_progress_modal
 
     monkeypatch.setattr(diff_pkg, "RollbackModal", _FakeRollbackModal)
     screen = SimpleNamespace(
+        is_mounted=True,
         app=SimpleNamespace(push_screen=push_screen),
         notify=lambda *_args, **_kwargs: None,
     )
     controller = _make_rollback_controller(view=_adapter_for(screen), bus=bus, engine_provider=_FakeEngine)
+    failures = []
+
+    async def finish(result):
+        failures.append(result.error)
+
+    controller._finish_transition = finish
 
     controller.show_rollback("" if use_picker else "1")
     if use_picker:
@@ -422,9 +437,9 @@ async def test_rollback_publication_propagates_handler_failure_to_progress_modal
 
     progress = pushed[-1]
     assert isinstance(progress, RollbackProgressModal)
-    with pytest.raises(RuntimeError, match="rollback handler failed"):
-        await progress._operation()
+    await progress._operation()
     assert len(handled) == 1
+    assert len(failures) == 1 and failures[0].message == "rollback failed"
 
 
 @pytest.mark.parametrize("confirmed", [False, True])
@@ -474,7 +489,9 @@ async def test_rollback_asks_before_stopping_the_background_tasks_of_later_turns
             callbacks.append(callback)
 
     monkeypatch.setattr(diff_pkg, "RollbackModal", _FakeRollbackModal)
-    screen = SimpleNamespace(app=SimpleNamespace(push_screen=push_screen), notify=lambda *_args, **_kwargs: None)
+    screen = SimpleNamespace(
+        is_mounted=True, app=SimpleNamespace(push_screen=push_screen), notify=lambda *_args, **_kwargs: None
+    )
     controller = _make_rollback_controller(
         view=_adapter_for(screen), bus=bus, engine_provider=_FakeEngine, confirm_stopping_background_tasks=confirm
     )
@@ -529,6 +546,7 @@ async def test_rollback_picker_loader_revalidates_owner_after_lifecycle_wait(
 
     monkeypatch.setattr(diff_pkg, "RollbackModal", _FakeRollbackModal)
     screen = SimpleNamespace(
+        is_mounted=True,
         notify=lambda message, **_kwargs: notifications.append(message),
         app=SimpleNamespace(push_screen=lambda modal, _callback=None: pushed.append(modal)),
     )
@@ -591,6 +609,7 @@ async def test_rollback_picker_loader_waits_for_exact_captured_lifecycle(
 
     monkeypatch.setattr(diff_pkg, "RollbackModal", _FakeRollbackModal)
     screen = SimpleNamespace(
+        is_mounted=True,
         notify=lambda *_args, **_kwargs: None,
         app=SimpleNamespace(push_screen=lambda modal, _callback=None: pushed.append(modal)),
     )
@@ -651,6 +670,7 @@ async def test_rollback_picker_loader_discards_projection_if_run_revision_change
 
     monkeypatch.setattr(diff_pkg, "RollbackModal", _FakeRollbackModal)
     screen = SimpleNamespace(
+        is_mounted=True,
         notify=lambda message, **_kwargs: notifications.append(message),
         app=SimpleNamespace(push_screen=lambda *_args, **_kwargs: None),
     )
@@ -706,6 +726,7 @@ async def test_rollback_picker_loader_keeps_projection_fenced_until_cancelled_sc
     engine = _FakeEngine()
     monkeypatch.setattr(diff_pkg, "RollbackModal", _FakeRollbackModal)
     screen = SimpleNamespace(
+        is_mounted=True,
         notify=lambda *_args, **_kwargs: None,
         app=SimpleNamespace(push_screen=lambda *_args, **_kwargs: None),
     )
@@ -758,6 +779,7 @@ async def test_rollback_picker_preview_rejects_runtime_rebuild_drift(
     engine = _FakeEngine()
     monkeypatch.setattr(diff_pkg, "RollbackModal", _FakeRollbackModal)
     screen = SimpleNamespace(
+        is_mounted=True,
         notify=lambda message, **_kwargs: notifications.append(message),
         app=SimpleNamespace(push_screen=lambda *_args, **_kwargs: None),
     )
@@ -789,6 +811,7 @@ def test_rollback_command_rejects_removed_revert_suffix() -> None:
         current_turn_number = 3
 
     screen = SimpleNamespace(
+        is_mounted=True,
         app=SimpleNamespace(push_screen=lambda modal, _callback=None: pushed.append(modal)),
         notify=lambda message, **_kwargs: notifications.append(message),
     )
@@ -845,6 +868,7 @@ def test_rollback_confirmation_binds_picker_projection_before_default_file_rever
 
     monkeypatch.setattr(diff_pkg, "RollbackModal", _FakeRollbackModal)
     screen = SimpleNamespace(
+        is_mounted=True,
         app=SimpleNamespace(push_screen=push_screen),
         notify=lambda *_args, **_kwargs: None,
     )
@@ -927,6 +951,7 @@ async def test_rollback_picker_confirmation_rechecks_owner_after_projection(
 
     monkeypatch.setattr(diff_pkg, "RollbackModal", _FakeRollbackModal)
     screen = SimpleNamespace(
+        is_mounted=True,
         app=SimpleNamespace(push_screen=push_screen),
         notify=lambda message, **_kwargs: notifications.append(message),
     )
@@ -1024,6 +1049,7 @@ def test_rollback_direct_command_cancels_when_ownership_changes_before_dispatch(
             return {}
 
     screen = SimpleNamespace(
+        is_mounted=True,
         notify=lambda message, **_kwargs: notifications.append(message),
         app=SimpleNamespace(push_screen=lambda modal, _callback=None: pushed.append(modal)),
     )
@@ -1182,6 +1208,7 @@ def test_rollback_result_surfaces_exclusions_and_warnings() -> None:
     state = main_screen_state_at("/repo/workspace")
     state.runtime.profile = "Code"
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=state,
         notify=lambda msg, **kwargs: notifications.append((msg, kwargs)),
         _debug=lambda _title, detail: debug_details.append(detail),
@@ -1251,6 +1278,7 @@ def test_show_rollback_defers_attribution_refresh_to_modal(monkeypatch) -> None:
 
     monkeypatch.setattr(diff_pkg, "RollbackModal", _FakeRollbackModal)
     screen = SimpleNamespace(
+        is_mounted=True,
         app=SimpleNamespace(push_screen=lambda modal, _callback=None: None),
         notify=lambda *_args, **_kwargs: None,
     )
@@ -1278,12 +1306,14 @@ def test_welcome_rollback_keeps_logo_metadata_and_suppresses_chdir_marker() -> N
     terminal_title_cwds: list[str] = []
 
     class _FakePanel:
+        session_id = ""
         border_subtitle = None
 
         async def clear(self) -> None:
             calls.append(("clear", None))
 
         def set_session_id(self, session_id: str) -> None:
+            self.session_id = session_id
             calls.append(("session_id", session_id))
 
         def set_workspace_cwd(self, cwd: str) -> None:
@@ -1344,6 +1374,7 @@ def test_welcome_rollback_keeps_logo_metadata_and_suppresses_chdir_marker() -> N
     state.run.has_messages = True
     state.workspace_marker.original_cwd = "/repo/original"
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=state,
         _gc_messages=[],
         context_usage_state=ContextUsageState.with_window(
@@ -1354,6 +1385,7 @@ def test_welcome_rollback_keeps_logo_metadata_and_suppresses_chdir_marker() -> N
         _suggestions=SimpleNamespace(discard_file_index=lambda: None),
         query_one=query_one,
         _update_toc=lambda: calls.append(("toc", None)),
+        _workspace_sessions_changed=lambda: calls.append(("workspace_sessions_changed", None)),
         _session_title=fake_session_title(
             set_terminal_title_for_cwd=terminal_title_cwds.append,
             reset_session_title_state=lambda: calls.append(("reset_title_state", None)),
@@ -1371,6 +1403,7 @@ def test_welcome_rollback_keeps_logo_metadata_and_suppresses_chdir_marker() -> N
         _make_rollback_controller_for_test(screen).on_result(RollbackResult(session_id="session-1", target_turn=0))
     )
     assert ("reset_title_state", None) in calls
+    assert calls.count(("workspace_sessions_changed", None)) == 1
     asyncio.run(make_session_handler(screen).on_workspace_updated(WorkspaceUpdated(primary_cwd="/repo/next")))
 
     assert state.run.has_messages is False
@@ -1399,12 +1432,14 @@ def test_welcome_rollback_clears_todo_state() -> None:
     """Rolling back to turn 0 clears the Tasks panel alongside the welcome reset."""
 
     class _FakePanel:
+        session_id = ""
         border_subtitle = None
 
         async def clear(self) -> None:
             return
 
         def set_session_id(self, session_id: str) -> None:
+            self.session_id = session_id
             return
 
         def set_workspace_cwd(self, cwd: str) -> None:
@@ -1448,12 +1483,14 @@ def test_welcome_rollback_clears_todo_state() -> None:
     state.run.has_messages = True
     state.workspace_marker.original_cwd = "/repo/original"
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=state,
         _set_has_messages=lambda _value: None,
         context_usage_state=None,
         todo_state=TodoListState(items=(TodoItem(content="obsolete", status="in_progress"),)),
         query_one=query_one,
         _update_toc=lambda: None,
+        _workspace_sessions_changed=lambda: None,
         _session_title=fake_session_title(),
         notify=lambda *_args, **_kwargs: None,
         _debug=lambda *_args: None,
@@ -1473,6 +1510,7 @@ async def test_result_wording_uses_removed_history_turn_count(locale: str, remov
 
     notices: list[str] = []
     screen = SimpleNamespace(
+        is_mounted=True,
         notify=lambda text, **_kwargs: notices.append(text),
         app=SimpleNamespace(push_screen=lambda _modal, _callback=None: None),
     )

@@ -11,10 +11,12 @@ approval (or a remembered grant) never covers a different place.
 from __future__ import annotations
 
 import os
+import stat
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from pathlib import Path
 
 from chrys.foundation.platform.paths import resolve_workspace_path
 
@@ -29,6 +31,29 @@ class FileWriteTarget:
     link_target: str | None = None
     referent: str | None = None
 
+    def is_within(self, roots: list[str]) -> bool:
+        """Check both the entry being replaced and any referent read for that write."""
+
+        def under_root(path: str, root: str) -> bool:
+            try:
+                if os.path.commonpath((path, root)) == root:
+                    return True
+                # realpath can preserve the caller's casing, including before
+                # a parent that doesn't exist yet. Compare the candidate's
+                # existing workspace prefix by identity on this slow path:
+                # folding alone could accept a sibling on a case-sensitive volume.
+                root_depth = len(Path(root).parts)
+                prefix = os.fspath(Path(*Path(path).parts[:root_depth]))
+                return os.path.normcase(prefix).casefold() == os.path.normcase(root).casefold() and os.path.samefile(
+                    prefix, root
+                )
+            except OSError, ValueError:
+                return False  # Different drives, or an unresolved path.
+
+        return all(
+            any(under_root(path, root) for root in roots) for path in (self.path, self.referent) if path is not None
+        )
+
 
 @dataclass(frozen=True)
 class ApprovedTargets:
@@ -36,6 +61,7 @@ class ApprovedTargets:
 
     files: tuple[FileWriteTarget, ...] | None = None
     cwd: str | None = None
+    existed: bool | None = None
 
 
 _approved: ContextVar[ApprovedTargets | None] = ContextVar("approved_targets", default=None)
@@ -75,15 +101,45 @@ def approved_targets(targets: ApprovedTargets | None) -> Generator[None]:
         _approved.reset(token)
 
 
+def baseline_file_exists(path: str | os.PathLike[str]) -> bool | None:
+    """True for a single-link regular file, False for a missing name, None if unsafe or unknown."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        return None
+    # On Windows an alternate short name can bypass a spelling-based veto.
+    # Only reuse an existing entry under the spelling returned by the OS.
+    if os.name == "nt":
+        try:
+            if os.path.realpath(path, strict=True) != os.fspath(path):
+                return None
+        except OSError:
+            return None
+    return True
+
+
 def approved_write_path(path: str, *, base_cwd: str | None = None) -> str:
     """Check a write against its approval and pin the path the whole operation uses."""
     approved = _approved.get()
     if approved is None or approved.files is None:
         return path
     target = file_write_target(path, base_cwd=base_cwd)
+    if approved.existed is not None and (
+        baseline_file_exists(target.path) is not approved.existed or not os.path.isdir(os.path.dirname(target.path))
+    ):
+        raise ValueError(CHANGED_AFTER_APPROVAL.format(target="File destination"))
     if target not in approved.files:
         raise ValueError(CHANGED_AFTER_APPROVAL.format(target="File destination"))
     return target.path
+
+
+def approved_create_only() -> bool:
+    approved = _approved.get()
+    return approved is not None and approved.existed is False
 
 
 def approved_cwd() -> str | None:

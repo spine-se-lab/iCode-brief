@@ -41,6 +41,11 @@ class ModelProfileRegistry:
     def directory(self) -> Path:
         return self._user_dir or _default_user_dir()
 
+    @property
+    def user_directory(self) -> Path | None:
+        """The directory this registry actually loaded from, never a host default."""
+        return self._user_dir
+
     def reload_base(self) -> ModelProfileRegistry:
         view = ModelProfileRegistry()
         view._user_dir = self._user_dir
@@ -91,7 +96,21 @@ class ModelProfileRegistry:
         # (avoids the user creating two profiles that only differ in
         # case and then being unable to tell them apart in listings).
         seen_names: dict[str, str] = {}
+        # Duplicate ids collapse into a single registry entry (the later file
+        # wins), silently hiding the earlier profile.  Warn so the user knows a
+        # file is shadowed instead of losing it on the next delete.
+        seen_ids: dict[str, Path] = {}
         for path, profile in profiles.loaded:
+            if profile.id in seen_ids:
+                logger.warning(
+                    "Duplicate model profile id %r found (files: %s, %s) — "
+                    "the later file overrides the earlier one; rename or delete one to avoid losing it.",
+                    profile.id,
+                    seen_ids[profile.id],
+                    path,
+                )
+            else:
+                seen_ids[profile.id] = path
             key = profile.name.casefold()
             if key in seen_names:
                 logger.warning(
@@ -126,6 +145,28 @@ class ModelProfileRegistry:
         self.sources = {path: p for path, p in self.sources.items() if p.id != profile_id}
         self.revision += 1
         return True
+
+    def source_paths(self, profile_id: str) -> list[Path]:
+        """Return every on-disk source file recorded for *profile_id*.
+
+        A single id may be recorded from several files — for example after an
+        edit-save that writes the canonical ``<id>.yaml`` alongside the original
+        ``.yml`` the profile was loaded from.  Callers that delete a profile must
+        remove all of them, or a reload will resurrect the entry from the file
+        that was left behind.  A profile registered without a disk source has no
+        paths here.
+        """
+        return [path for path, profile in self.sources.items() if profile.id == profile_id]
+
+    def source_path(self, profile_id: str) -> Path | None:
+        """Return the first on-disk source file recorded for *profile_id*, if any.
+
+        The recorded path is the real file the profile was loaded from (which
+        may be a ``.yml`` file or a filename that does not match the id).  Use
+        :meth:`source_paths` when every recorded file matters (e.g. deletion).
+        """
+        paths = self.source_paths(profile_id)
+        return paths[0] if paths else None
 
     def load_all(self, user_dir: Path | None = None) -> int:
         """Load all user profiles. Returns total loaded."""

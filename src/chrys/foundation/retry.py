@@ -20,11 +20,12 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping, Sequence
 
+    from chrys.foundation.models.approval_evidence import ServicePrefixState
     from chrys.foundation.models.failures import FailureFacts
 
 logger = logging.getLogger(__name__)
@@ -60,6 +61,12 @@ class StreamStallExhausted(Exception):
     The original stall is chained via ``__cause__``. Callers typically
     fall back to a non-streaming request when they see this.
     """
+
+
+class ContextDeliverySnapshot(Protocol):
+    """Each rollback materializes its own editable copy of the captured context."""
+
+    def save(self, state: dict[str, Any]) -> None: ...
 
 
 class HistorySnapshot(NamedTuple):
@@ -100,6 +107,8 @@ class HistorySnapshot(NamedTuple):
     message_properties: tuple[dict[str, Any], ...] = ()
     pre_output_history_len: int | None = None
     caller_state: object | None = None
+    service_prefix: ServicePrefixState | None = None
+    context_delivery: ContextDeliverySnapshot | None = None
 
 
 def snapshot_message_properties(messages: Sequence[Any]) -> tuple[dict[str, Any], ...]:

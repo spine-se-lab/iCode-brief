@@ -35,6 +35,7 @@ from contextlib import AsyncExitStack, suppress
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol, cast
 
+from chrys.foundation.models.workspace import control_chars_as_spaces
 from chrys.foundation.platform.output_capture import BoundedCapture
 from chrys.foundation.platform.paths import resolve_workspace_path
 from chrys.foundation.platform.process import (
@@ -51,6 +52,7 @@ from chrys.foundation.platform.process import (
 from chrys.foundation.platform.pty_output import PtyOutputProtocol
 from chrys.foundation.platform.runtime_paths import build_shell_subprocess_env
 from chrys.foundation.platform.win_console import preserve_console_mode
+from chrys.foundation.text.model_json import model_path
 from chrys.foundation.text.tool_output import (
     process_carriage_returns as _process_carriage_returns,
 )
@@ -67,8 +69,10 @@ from chrys.foundation.tool_result_metadata import (
     result_text_exit_code,
     result_text_without_exit_code,
 )
+from chrys.foundation.util.abandonable import run_abandonable
 from chrys.foundation.util.once_close import OnceClose
 from chrys.kernel.tools import SyncToolCancelledAfterCompletion
+from chrys.service.approval.prejudge_v2.execution import ApprovalInvalidatedError, isolated_shell_call
 from chrys.service.mutations.trace import discard_trace_file, prefix_trace_file, shell_trace_argv
 from chrys.service.tools.approval_targets import (
     CHANGED_AFTER_APPROVAL,
@@ -78,7 +82,12 @@ from chrys.service.tools.approval_targets import (
 )
 from chrys.service.tools.background import MAX_RUNNING_TASKS, current_scope, stop_command
 from chrys.service.tools.kinds import KIND_SHELL, set_tool_kind, tool
-from chrys.service.tools.result_metadata import record_tool_success, tool_error
+from chrys.service.tools.result_metadata import (
+    mark_process_effects_completed,
+    process_effects_completed,
+    record_tool_success,
+    tool_error,
+)
 from chrys.service.tools.spill import bound_process_output
 from chrys.service.tools.workspace_paths import missing_base_cwd_error, working_dir_missing_error
 
@@ -93,6 +102,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
     from pathlib import Path
 
+    from chrys.foundation.config.settings import Settings
     from chrys.foundation.models.session_env import SessionEnvironment
     from chrys.foundation.platform import ShellInfo
     from chrys.foundation.platform.output_capture import CapturedOutput
@@ -167,7 +177,7 @@ def _workdir_not_found(resolved: str, workdir: str) -> str:
     # does, not the argument: they stay what clients and saved sessions already read.
     return tool_error(
         "working_dir_not_found",
-        f"workdir not found — {resolved}",
+        f"workdir not found — {model_path(resolved)}",
         details={"working_dir": workdir, "resolved_path": resolved},
     )
 
@@ -284,7 +294,14 @@ def _pipefail_args(shell: ShellInfo) -> tuple[str, ...]:
     return ("-o", "pipefail") if shell.name in _PIPEFAIL_SHELLS else ()
 
 
-def _shell_argv_variants(shell: ShellInfo, command: str) -> list[tuple[str, ...]]:
+def _bare_shell_argv(shell: ShellInfo, command: str, *, startup_args: tuple[str, ...] = ()) -> tuple[str, ...]:
+    """Shell path, pipefail args, shell args, and *command*, with no tracer prefix."""
+    return (shell.path, *startup_args, *_pipefail_args(shell), *shell.args, command)
+
+
+def _shell_argv_variants(
+    shell: ShellInfo, command: str, *, startup_args: tuple[str, ...] = ()
+) -> list[tuple[str, ...]]:
     """Launch argvs to try in order: traced first (when armed), then bare.
 
     The mutation pipeline hands an fsatrace wrapper prefix over via
@@ -293,7 +310,7 @@ def _shell_argv_variants(shell: ShellInfo, command: str) -> list[tuple[str, ...]
     variant must degrade to the bare one: tracing may never change
     user-visible shell behavior.
     """
-    base = (shell.path, *_pipefail_args(shell), *shell.args, command)
+    base = _bare_shell_argv(shell, command, startup_args=startup_args)
     prefix = shell_trace_argv.get()
     if prefix:
         return [(*prefix, *base), base]
@@ -317,6 +334,17 @@ def _prepare_pipe_command(command: str, shell: ShellInfo) -> str:
     if shell.name not in ("pwsh", "powershell"):
         return command
     return f"{_POWERSHELL_UTF8_PREAMBLE}\n{command}"
+
+
+def _shell_launch(
+    shell: ShellInfo, command: str, *, pipe: bool = False
+) -> tuple[list[tuple[str, ...]], dict[str, str]]:
+    approved = isolated_shell_call.get()
+    if approved is None:
+        payload = _prepare_pipe_command(command, shell) if pipe else command
+        return _shell_argv_variants(shell, payload), build_shell_subprocess_env()
+    approved.require_launch(shell, command)
+    return _shell_argv_variants(shell, command, startup_args=("--noprofile", "--norc")), approved.environment
 
 
 _READ_CHUNK_BYTES = 64 * 1024
@@ -414,7 +442,9 @@ class _Command:
             loop.create_task(self._read(index, stream), context=contextvars.Context())
             for index, stream in enumerate(streams)
         ]
-        self.finished = loop.create_task(self._run_out(after_exit), context=contextvars.Context())
+        self.finished = loop.create_task(
+            self._run_out(after_exit, process_effects_completed.get()), context=contextvars.Context()
+        )
         """Done once the shell exited, no process of the command is left and its output was read."""
         # Closing cancels it, which ends it with an error nobody reads.
         self.finished.add_done_callback(lambda finished: finished.cancelled() or finished.exception())
@@ -518,9 +548,13 @@ class _Command:
         finally:
             await self._cleanup.aclose()
 
-    async def _run_out(self, after_exit: Callable[[], Awaitable[None]] | None) -> None:
+    async def _run_out(
+        self, after_exit: Callable[[], Awaitable[None]] | None, completion: asyncio.Event | None
+    ) -> None:
         await self.proc.wait()
         await self._settle()
+        if completion is not None:
+            completion.set()
         if after_exit is not None:
             await after_exit()
         # A process that left the session or Job may hold the output open: stop reading for it.
@@ -611,8 +645,6 @@ async def _spawn_pty(command: str, shell: ShellInfo, cwd: str) -> _Command:
         flags = fcntl.fcntl(master, fcntl.F_GETFL)
         fcntl.fcntl(master, fcntl.F_SETFL, flags | posix_os.O_NONBLOCK)
 
-        env = build_shell_subprocess_env()
-
         def _setup_pty() -> None:
             posix_os.setsid()
 
@@ -620,7 +652,7 @@ async def _spawn_pty(command: str, shell: ShellInfo, cwd: str) -> _Command:
         # stdio fds are inherited, ``setsid`` applies to fsatrace, and
         # the shell inherits its process group — draining and
         # group-kill behave exactly as untraced.
-        argv_variants = _shell_argv_variants(shell, command)
+        argv_variants, env = _shell_launch(shell, command)
         proc: asyncio.subprocess.Process | None = None
         for index, argv in enumerate(argv_variants):
             try:
@@ -710,8 +742,7 @@ async def _spawn_pipe(command: str, shell: ShellInfo, cwd: str) -> _Command:
     of its own elsewhere: every process the command starts can be listed and
     stopped with it.
     """
-    env = build_shell_subprocess_env()
-    argv_variants = _shell_argv_variants(shell, _prepare_pipe_command(command, shell))
+    argv_variants, env = _shell_launch(shell, command, pipe=True)
     proc: ManagedStdioProcess | None = None
     for index, argv in enumerate(argv_variants):
         try:
@@ -746,6 +777,13 @@ async def _spawn_pipe(command: str, shell: ShellInfo, cwd: str) -> _Command:
         stop=stop,
         trace_file=_trace_file(argv),
     )
+
+
+def _captured_text(text: str) -> CapturedOutput:
+    """The pipe path's capture of *text*, as UTF-8 bytes kept by ``BoundedCapture``."""
+    capture = BoundedCapture()
+    capture.feed(text.encode("utf-8"))
+    return capture.snapshot()
 
 
 def _output_parts(captures: Sequence[CapturedOutput], *, partial: bool = False) -> list[str]:
@@ -809,19 +847,31 @@ class ShellTools:
         background_tasks: BackgroundTasks | None = None,
         *,
         session_wide_background: bool = False,
+        settings: Settings | None = None,
     ) -> None:
-        """*session_wide_background*: the agent's background commands run until the session ends, not until it finishes."""
+        """*session_wide_background*: the agent's background commands run until the session ends, not until it finishes.
+
+        *settings*: sandbox configuration injected at tool assembly. None leaves the host shell path.
+        """
         self._runtime = runtime
         self._filter = command_filter
         self._shell = shell or runtime.platform.shell
         self._session_dir = session_dir
         self._tasks = background_tasks
         self._session_wide_background = session_wide_background
+        self._settings = settings
 
     @property
     def shell(self) -> ShellInfo:
         """Return the shell configuration used by this tool instance."""
         return self._shell
+
+    @property
+    def uses_host_shell(self) -> bool:
+        """Whether the configured execution path can reach the host shell."""
+        return self._settings is None or not (
+            self._settings.sandbox_enabled or self._settings.sandbox_enabled_was_rejected()
+        )
 
     def approval_targets(self, arguments: dict[str, object]) -> ApprovedTargets:
         """The directory a command will run in; an unresolvable one is left to ``execute``."""
@@ -957,10 +1007,16 @@ class ShellTools:
         """Execute a shell command on the current platform."""
         budget = max(100, max_output_tokens)
         tasks = self._tasks
+        approved_shell = isolated_shell_call.get()
+        if approved_shell is not None and not approved_shell.claim(self._shell, command):
+            _record_shell_error()
+            return tool_error(
+                "approval_invalidated", "Shell command or launch configuration changed after structured approval."
+            )
         # Validate command against filter policy (if configured); the command
         # this shell is given to stop a background task always passes.
         if self._filter is not None and not (tasks is not None and tasks.is_stop_command(command, self._shell.name)):
-            result = self._filter.validate(command)
+            result = self._filter.validate(command, shell_name=self._shell.name)
             if not result.allowed:
                 _record_shell_error()
                 return tool_error(
@@ -1004,6 +1060,20 @@ class ShellTools:
 
     async def _run(self, command: str, reason: str, cwd: str, timeout: int, budget: int, workdir: str | None) -> str:
         shell = self._shell
+        if self._settings is not None and self._settings.sandbox_enabled:
+            if isolated_shell_call.get() is not None:
+                _record_shell_error()
+                return tool_error("approval_invalidated", "Shell execution path changed after structured approval.")
+            return await self._run_sandboxed(command, shell, cwd, timeout, budget)
+        # A rejected sandbox.enabled is sealed to False, which is the host path below.
+        if self._settings is not None and self._settings.sandbox_enabled_was_rejected():
+            _record_shell_error()
+            return tool_error("sandbox_unavailable", "sandbox.enabled is invalid, so the command was not run.")
+        if self._settings is not None:
+            # A session that turned the sandbox off stops the bundled server it used.
+            from chrys.service.sandbox.runtime_hold import retire_bundled_server
+
+            await retire_bundled_server()
         try:
             if sys.platform == "win32":
                 # Windows: snapshot outer TUI's console mode so a child TUI
@@ -1044,6 +1114,9 @@ class ShellTools:
         except SubprocessStoppedError:
             _record_shell_error()
             return tool_error("process_stopped", "command entered stopped state and was terminated.")
+        except ApprovalInvalidatedError as exc:
+            _record_shell_error()
+            return tool_error("approval_invalidated", str(exc))
         except MissingWorkingDirectoryError as exc:
             _record_shell_error()
             if workdir:
@@ -1057,6 +1130,75 @@ class ShellTools:
             return tool_error(
                 "command_execution_failed", f"failed to execute command — {e}", details={"command": command}
             )
+
+    async def _run_sandboxed(self, command: str, shell: ShellInfo, cwd: str, timeout: int, budget: int) -> str:
+        """Run *command* in the sandbox and return it in the pipe path's result shape.
+
+        Compromises versus the host shell: there is no PTY, no streamed output, and
+        no Ctrl+T move to the background. *timeout* is the remote exec timeout; when
+        it fires, the remote exec ends and the command does not become an iCode
+        background task. The argv is the pipe path's bare shell argv (a Linux shell
+        argv, not a Windows PowerShell launch): shell path, pipefail args, shell
+        args, and the command, with no fsatrace prefix. Non-Linux does not execute
+        the command.
+        """
+        # Imported here so a disabled shell never loads the sandbox package.
+        from chrys.service.sandbox.backend import SandboxError, run_shell
+
+        settings = self._settings
+        if settings is None:
+            raise RuntimeError("sandbox shell path requires settings")
+        prepared = _prepare_pipe_command(command, shell)
+        # The host may try an fsatrace prefix and fall back to the bare argv.
+        # That prefix is not in the sandbox image, so sending it fails the
+        # command and adds an error line to stderr.
+        argv = _bare_shell_argv(shell, prepared)
+        # The writable mount is the session workspace. ``cwd`` stays the command's
+        # exec directory, including when that directory is outside the workspace.
+        workspace_dirs = tuple(
+            working_dir.path
+            for working_dir in self._runtime.working_dirs
+            if not working_dir.is_primary and working_dir.path != self._runtime.cwd
+        )
+        try:
+            completed = await run_shell(
+                settings,
+                argv=argv,
+                cwd=cwd,
+                timeout_seconds=timeout,
+                linux=sys.platform == "linux",
+                workspace_root=self._runtime.cwd,
+                workspace_dirs=workspace_dirs,
+            )
+        except SandboxError as exc:
+            _record_shell_error()
+            message = str(exc)
+            if "supported only on Linux" in message:
+                return tool_error("sandbox_unsupported", message)
+            return tool_error("sandbox_unavailable", message)
+        except UnicodeEncodeError:
+            _record_shell_error()
+            return tool_error(
+                "sandbox_unavailable",
+                "Sandbox path could not be encoded for the sandbox request.",
+            )
+        captures = (_captured_text(completed.stdout), _captured_text(completed.stderr))
+        if completed.timed_out:
+            _record_shell_timeout(timeout)
+            message = f"Error: command timed out after {timeout} seconds."
+            if self._tasks is not None and self._tasks.full:
+                message += (
+                    " The session already runs as many background commands as it can, so it was stopped"
+                    " instead of moving to the background; stop one first."
+                )
+            partial = "\n".join(_output_parts(captures, partial=True))
+            if not partial:
+                return message
+            return await self._bound_result(partial, budget, captures, lead=f"{message}\n")
+        mark_process_effects_completed()
+        _record_shell_exit_code(completed.exit_code)
+        parts = [*_output_parts(captures), f"[exit_code: {completed.exit_code}]"]
+        return await self._bound_result("\n".join(parts), budget, captures)
 
     async def _output_then(
         self, captures: tuple[CapturedOutput, ...], budget: int, *lines: str, partial: bool = False
@@ -1192,21 +1334,30 @@ class ShellTools:
     # ------------------------------------------------------------------
 
     @tool
-    def list_workspace_dirs(self) -> str:
+    async def list_workspace_dirs(self) -> str:
         """List all working directories in the current workspace.
 
         Returns directory paths with their labels and primary status.
         Useful for understanding the project structure across multiple repositories.
         """
+        cwd = model_path(self._runtime.cwd)
         if not (self._runtime.working_dirs or self._runtime.missing_working_dirs):
-            return f"No workspace active. Current directory: {self._runtime.cwd}"
-        lines = [f"Workspace directories (cwd: {self._runtime.cwd}):"]
-        for wd in self._runtime.working_dirs:
+            return f"No workspace active. Current directory: {cwd}"
+        lines = [f"Workspace directories (cwd: {cwd}):"]
+        dirs = self._runtime.working_dirs
+        available = await run_abandonable(
+            "icode-workspace-folders",
+            lambda: tuple(wd.exists for wd in dirs),
+        )
+        for wd, present in zip(dirs, available, strict=True):
             marker = " (primary)" if wd.is_primary else ""
-            label = f" [{wd.label}]" if wd.label else ""
-            exists = " ok" if wd.exists else " MISSING"
-            lines.append(f"  {wd.path}{label}{marker}{exists}")
-        lines.extend(f"  {path} MISSING" for path in self._runtime.missing_working_dirs)
+            label = f" [{control_chars_as_spaces(wd.label)}]" if wd.label else ""
+            exists = " ok" if present else " MISSING"
+            lines.append(f"  {model_path(wd.path)}{label}{marker}{exists}")
+        lines.extend(
+            f"  {model_path(path)} UNAVAILABLE (skipped when this session opened; reopen the session to use it)"
+            for path in self._runtime.missing_working_dirs
+        )
         return "\n".join(lines)
 
 

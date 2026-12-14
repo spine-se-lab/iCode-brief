@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from chrys.foundation.errors import format_exception_log_summary, redact_single_line_log_text
 from chrys.foundation.events.types import (
     InvocationPaused,
 )
@@ -119,6 +120,7 @@ class AcpSubAgentPolicy:
             backoff_schedule=backoff_schedule,
             trajectory_context=trajectory_context,
             trajectory_boundary_operation_id=trajectory_boundary_operation_id,
+            parent_validity=shell.validity,
         )
 
     def _persist_path(self) -> Path | None:
@@ -147,7 +149,7 @@ class AcpSubAgentPolicy:
             "created_at": now,
             "paused_at": now,
             "failure_reason": SubAgentFailureReason.ACP_TRANSPORT,
-            "last_error": self.backend.last_error,
+            "last_error": redact_single_line_log_text(self.backend.last_error),
             "retry_attempts_total": self.backend.retry_attempts,
         }
         try:
@@ -159,7 +161,9 @@ class AcpSubAgentPolicy:
             # Kernel parity: a failed pause-record write must degrade the
             # restore experience, not crash the pause flow (and an OSError
             # here may embed a filesystem path the model must never see).
-            logger.warning("Failed to persist paused ACP sub-agent %s: %s", self._invocation_id, exc)
+            logger.warning(
+                "Failed to persist paused ACP sub-agent %s: %s", self._invocation_id, format_exception_log_summary(exc)
+            )
 
     def _project_terminal(self, result: AcpExecutionResult) -> None:
         self._shell.set_status(SubAgentStatus.COMPLETED)
@@ -194,9 +198,11 @@ class AcpSubAgentPolicy:
         if self._pause_callback is not None:
             try:
                 await self._pause_callback()
-            except Exception:
+            except Exception as exc:
                 logger.warning(
-                    "Failed to record paused status for ACP sub-agent %s", self._invocation_id, exc_info=True
+                    "Failed to record paused status for ACP sub-agent %s: %s",
+                    self._invocation_id,
+                    format_exception_log_summary(exc),
                 )
 
     def pause_event(self) -> InvocationPaused:
@@ -212,11 +218,11 @@ class AcpSubAgentPolicy:
         )
 
     def resolve_late_cascade(self, decision: asyncio.Future[str]) -> None:
-        if self._shell.cascade_requested and not decision.done():
+        if (self._shell.cascade_requested or not self._shell.validity.is_valid) and not decision.done():
             decision.set_result("cascade_abort")
 
     def check_terminal_race(self) -> None:
-        if self._shell.cascade_requested:
+        if self._shell.cascade_requested or not self._shell.validity.is_valid:
             raise asyncio.CancelledError
 
     def prepare_retry(self) -> tuple[str, ...]:

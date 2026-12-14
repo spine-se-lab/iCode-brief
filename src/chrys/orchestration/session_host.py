@@ -40,6 +40,7 @@ from chrys.foundation.events.types import (
     InvocationContentDelta,
     InvocationContentFinished,
     InvocationContextPressure,
+    InvocationContextUpdate,
     InvocationEvent,
     InvocationMessage,
     InvocationPaused,
@@ -77,6 +78,7 @@ from chrys.foundation.events.types import (
 )
 from chrys.foundation.events.workflow import WORKFLOW_RUN_EVENTS
 from chrys.foundation.i18n import DisplayBlock, DisplaySequence, MessageRef, msg
+from chrys.foundation.i18n.formatting import format_message
 from chrys.foundation.models.session_surface import SessionSurface
 from chrys.foundation.models.workflow_session import (
     WorkflowDraft,
@@ -90,12 +92,15 @@ from chrys.foundation.platform import get_platform
 from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.orchestration.engine.assembly import assemble_agent_engine
 from chrys.orchestration.engine.engine import AgentEngine
+from chrys.orchestration.engine.workspaces import WORKSPACE_REFERENCE_MISSING
 from chrys.orchestration.workflows.catalog import WorkflowCatalog
 from chrys.orchestration.workflows.preview import PreparedWorkflow
 from chrys.orchestration.workflows.runner import WorkflowRunResult
 from chrys.service.approval.policy import ApprovalMode
+from chrys.service.profiles.agents.loader import read_profile_dir
 from chrys.service.profiles.agents.registry import AgentProfileRegistry
 from chrys.service.profiles.agents.schema import AgentProfile, MCPServerConfig
+from chrys.service.profiles.file_scan import unreadable_notes
 from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.state.store import AmbiguousSessionIdError as AmbiguousSessionIdError
 from chrys.service.state.store import JsonFileStateStore, StartupSessionInUseError, StateStore
@@ -110,6 +115,15 @@ _AGENT_PROFILE_NOT_FOUND = msg(
 _AGENT_PROFILE_NOT_FOUND_WITH_AVAILABLE = msg(
     "session_host.agent_profile_not_found_with_available",
     fallback="Agent profile not found: {name}. Available profiles: {available}",
+)
+_AGENT_PROFILE_UNREADABLE = msg(
+    "session_host.agent_profile_unreadable",
+    fallback="Agent profile not found: {name}. Could not read these profile files: {files}",
+)
+_AGENT_PROFILE_NOT_FOUND_WITH_AVAILABLE_AND_UNREADABLE = msg(
+    "session_host.agent_profile_not_found_with_available_and_unreadable",
+    fallback="Agent profile not found: {name}. Available profiles: {available}. "
+    "Could not read these profile files: {files}",
 )
 _SESSION_NOT_FOUND = msg(
     "session_host.session_not_found",
@@ -146,6 +160,7 @@ _HEADLESS_RUN_EVENT_TYPES = (
     CompactionStarted,
     ContextCompressed,
     InvocationContextPressure,
+    InvocationContextUpdate,
     Error,
     QuestionToUser,
     InvocationRetryAttempt,
@@ -187,7 +202,13 @@ _InvocationProse = (
 """Model output a sub-agent keeps private: only its own invocation's stream shows it."""
 
 WORKSPACE_WARNING_CODES: frozenset[str] = frozenset(
-    {"workspace_registry_unreadable", "workspace_membership_write_failed", "workspace_selected"}
+    {
+        "workspace_registry_unreadable",
+        "workspace_membership_write_failed",
+        "workspace_membership_saved_open_failed",
+        "workspace_selected",
+        WORKSPACE_REFERENCE_MISSING,
+    }
 )
 """Workspace notices a frontend reports before its prompt event stream exists."""
 
@@ -325,6 +346,39 @@ def _normalize_cwd(cwd: str | None) -> str:
     return str(Path(os.path.expanduser(cwd)).absolute())
 
 
+def agent_profile_not_found(name: str, registry: AgentProfileRegistry) -> AgentProfileNotFoundError:
+    """The error for a selector nothing resolved, naming any profile file that could not be read.
+
+    A file with a YAML error and a name nobody registered both read as "not found",
+    so the user rebuilds a profile that was never the problem.  The files are read
+    afresh rather than remembered: the registry drops them once it has loaded what
+    it could, and a stale list would name a file the user has already fixed.
+
+    The list and the unreadable files answer different questions — "which name did
+    you mean" and "why was my name not there" — so both are said when both apply.
+    """
+    # Only re-read a directory this registry actually loaded from. A pure in-memory
+    # registry has no user directory; scanning a host default would blame files that
+    # have nothing to do with the selector that missed.
+    user_dir = registry.user_directory
+    notes = unreadable_notes(read_profile_dir(user_dir)) if user_dir is not None else None
+    available_names = sorted(registry.list_names())
+    if available_names and notes is not None:
+        display_message = _AGENT_PROFILE_NOT_FOUND_WITH_AVAILABLE_AND_UNREADABLE.bind(
+            name=name, available=DisplaySequence(available_names), files=notes
+        )
+    elif notes is not None:
+        display_message = _AGENT_PROFILE_UNREADABLE.bind(name=name, files=notes)
+    elif available_names:
+        display_message = _AGENT_PROFILE_NOT_FOUND_WITH_AVAILABLE.bind(
+            name=name, available=DisplaySequence(available_names)
+        )
+    else:
+        display_message = _AGENT_PROFILE_NOT_FOUND.bind(name=name)
+    # The raw text is what --json, ACP and the logs carry; the display text is for people.
+    return AgentProfileNotFoundError(format_message(display_message), display_message=display_message)
+
+
 class ChrysSessionHost:
     """Owns one event bus, one engine, and one session for non-TUI callers.
 
@@ -403,6 +457,16 @@ class ChrysSessionHost:
     def event_bus(self) -> EventBus:
         """Event bus used by this host."""
         return self._bus
+
+    @property
+    def sessions_root(self) -> Path:
+        """Directory of the store this host opened."""
+        return self._state_store.sessions_root
+
+    @property
+    def sessions_root_identity(self) -> tuple[int, int] | None:
+        """Physical ``(st_dev, st_ino)`` identity of the store root this host opened."""
+        return self._state_store.sessions_root_identity
 
     @property
     def engine(self) -> AgentEngine:
@@ -494,17 +558,6 @@ class ChrysSessionHost:
         await self._engine.prepare()
         # Promote a requested short id to the canonical id used by restore events and future idempotent starts.
         self._restore_session_id = target_session_id
-        loop = asyncio.get_running_loop()
-        restored: asyncio.Future[SessionRestored] = loop.create_future()
-
-        async def _on_restored(event: SessionRestored) -> None:
-            if event.session_id == target_session_id and not restored.done():
-                restored.set_result(event)
-
-        async def _on_error(event: Error) -> None:
-            if event.session_id == target_session_id and not restored.done():
-                restored.set_exception(HeadlessRunError(event))
-
         request = SessionRestore(
             session_id=target_session_id,
             require_leave_confirmation=False,
@@ -520,24 +573,39 @@ class ChrysSessionHost:
             ),
         )
 
-        await self._bus.subscribe(SessionRestored, _on_restored)
-        await self._bus.subscribe(Error, _on_error)
         try:
-            await self._bus.publish(request, raise_handler_errors=True)
-            await restored
-        except BaseException:
-            if self._engine.session_id is None:
-                # The failed restore left no session; let start() try it again.
-                self._started = False
-            raise
+            await self._bus.publish(request)
         finally:
-            await self._bus.unsubscribe(SessionRestored, _on_restored)
-            await self._bus.unsubscribe(Error, _on_error)
-            if restored.done() and not restored.cancelled():
-                # A failing restore publishes its Error *and* re-raises out of
-                # the publish above, so the future's copy of the failure goes
-                # unawaited; retrieve it or asyncio logs it as never-retrieved.
-                restored.exception()
+            result = request.result
+            if result is None or result.runtime_session_id is None:
+                self._started = False
+        if result is None:
+            raise HeadlessRunError(
+                Error(
+                    code="session_restore_failed",
+                    message="Session restore returned no result.",
+                    session_id=target_session_id,
+                )
+            )
+        if result.error is not None:
+            error = result.error
+            raise HeadlessRunError(
+                Error(
+                    code=error.code,
+                    message=error.message,
+                    display_message=error.display_message,
+                    display_hint=error.display_hint,
+                    session_id=target_session_id,
+                )
+            )
+        if result.runtime_session_id is None:
+            raise HeadlessRunError(
+                Error(
+                    code="session_restore_failed",
+                    message="Session history was restored, but no live runtime is available.",
+                    session_id=target_session_id,
+                )
+            )
         self._finish_startup()
 
     def _finish_startup(self) -> None:
@@ -986,26 +1054,19 @@ class ChrysSessionHost:
             if self._workspace_id is not None:
                 self._agent_registry.load_all_readonly()
             else:
-                self._agent_registry.load_all()
+                # Pass the directory the registry was built with: `load_all()` falls
+                # back to the default directory, which would hide every file of a
+                # registry that was given another one. The argument is read before
+                # the call overwrites it, so this keeps the directory it started with.
+                self._agent_registry.load_all(self._agent_registry.user_directory)
         if not self._model_registry.list_ids():
-            self._model_registry.load_all()
+            self._model_registry.load_all(self._model_registry.user_directory)
 
     def _resolve_profile(self, name: str) -> AgentProfile:
         profile = self._agent_registry.resolve_selector(name)
         if profile is not None:
             return profile
-        available_names = sorted(self._agent_registry.list_names())
-        available = ", ".join(available_names)
-        error_message = f"Agent profile not found: {name}"
-        if available_names:
-            error_message = f"{error_message}. Available profiles: {available}"
-            display_message = _AGENT_PROFILE_NOT_FOUND_WITH_AVAILABLE.bind(
-                name=name,
-                available=DisplaySequence(available_names),
-            )
-        else:
-            display_message = _AGENT_PROFILE_NOT_FOUND.bind(name=name)
-        raise AgentProfileNotFoundError(error_message, display_message=display_message)
+        raise agent_profile_not_found(name, self._agent_registry)
 
     async def _resolve_restore_session_id(self, session_id: str) -> str:
         raw = (session_id or "").strip()

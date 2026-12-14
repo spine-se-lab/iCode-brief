@@ -1,16 +1,18 @@
-"""Switchable Brief transport: native injection or appended tool results.
-
-Both share the Gate outbox and acknowledge only a complete actual request payload.
-"""
+"""Native keyed Brief updates and the optional, separate tool-result transport."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import Awaitable, Callable, Sequence
 
-from chrys.foundation.models.history_markers import HistoryMarkerKind
+from chrys.extensions import ContextState, ContextUpdate, ModelRequest, withdraw
 from chrys.foundation.models.invocations import InvocationOrigin
+from chrys.foundation.text.tokenizer import (
+    TOKEN_UNITS_PER_TOKEN,
+    MixedLanguageTokenizer,
+)
 from chrys.foundation.trajectory.metadata import (
     ANALYTICS_ITEM_ID_KEY,
     TOOL_RESULT_ITEM_ID_METADATA_KEY,
@@ -21,13 +23,61 @@ from chrys.kernel.middleware import (
     ChatMiddleware,
     FunctionInvocationContext,
     FunctionMiddleware,
-    split_middleware,
 )
 from chrys.service.agent_middleware.events.hook_dispatch import get_call_id
-from chrys.service.agent_middleware.injection import InjectionMiddleware
+
 from ...implementation.gate.controller import CompassGate
 
 logger = logging.getLogger(__name__)
+
+
+BRIEF_KEY = "brief"
+_TOKENIZER = MixedLanguageTokenizer()
+_LIMIT = 4000
+
+
+def context_text(brief: dict) -> str:
+    """Keep a receipt distinct even when two published versions have identical excerpts."""
+    body = brief["text"]
+    reference = f"\n[Brief ref {brief['sequence']}]"
+    if _TOKENIZER.count_tokens(body + reference) <= _LIMIT:
+        return body + reference
+
+    # Keep the gate's inspect instruction and check condition together. Prefer
+    # unresolved items and evidence links to long excerpts from earlier claims.
+    suffix = "\nBrief shortened. Use inspect_compass_brief by R/K/C/E ID for details." + reference
+    remaining = _LIMIT * TOKEN_UNITS_PER_TOKEN - _TOKENIZER.count_token_units(suffix)
+    selected = {}
+    lines = body.splitlines()
+
+    def priority(line: str) -> int:
+        if line.startswith(("Previous support expired", "Evidence is incomplete", "Condition to verify:", "Goal:")):
+            return 0
+        if re.match(r"^\s*[!?]\s*[RK]\d+:", line) or "inspect_compass_brief(" in line:
+            return 1
+        if re.search(r"\bE-\d+\b", line):
+            return 2
+        return 3
+
+    for i in sorted(range(len(lines)), key=lambda index: priority(lines[index])):
+        line = lines[i]
+        if len(line) > 600:
+            line = line[:420] + "…" + line[-179:]
+        cost = _TOKENIZER.count_token_units(line + "\n")
+        if cost <= remaining:
+            selected[i] = line
+            remaining -= cost
+    return "\n".join(selected[i] for i in sorted(selected)) + suffix
+
+
+async def before_model(event: ModelRequest) -> ContextUpdate | None:
+    if event.context.invocation_type != "turn":
+        return None
+    from ..session.tool_session import tool_session
+
+    runtime = tool_session(event.context)
+    state = next((item for item in event.states if item.key == BRIEF_KEY), None)
+    return await runtime.delivery.context_update(state)
 
 
 class CompassToolDeliveryIdentity(FunctionMiddleware):
@@ -49,18 +99,12 @@ class CompassToolDeliveryIdentity(FunctionMiddleware):
 
 
 class CompassBriefDeliveryMiddleware(ChatMiddleware):
-    """One delivery path for native interactive and headless main sessions.
-
-    Each published version is offered once until a request confirms delivery. The host retains consumed messages
-    in the live loop, durable history and retry checkpoints; Compass only owns
-    the outbox and observes the actual provider request before acknowledging it.
-    """
+    """Only tool mode participates in the middleware chain."""
 
     def __init__(
         self,
         gate: CompassGate,
         origin: Callable[[], InvocationOrigin],
-        injection: InjectionMiddleware | None = None,
         *,
         mode: str = "injection",
     ) -> None:
@@ -69,26 +113,38 @@ class CompassBriefDeliveryMiddleware(ChatMiddleware):
         self.mode = mode
         self.gate = gate
         self.origin = origin
-        self.injection = injection
         self._queued_sequence = None
         self._queued_invocation = None
         self.tool_identity = CompassToolDeliveryIdentity()
 
-    def bind(self, agent) -> None:
-        """Resolve transport dependencies once per build; tool mode needs no injection."""
-        if self.mode == "injection":
-            injections = [
-                item for item in split_middleware(agent.middleware).chat if isinstance(item, InjectionMiddleware)
-            ]
-            if len(injections) != 1:
-                raise RuntimeError("Compass requires exactly one host-owned InjectionMiddleware")
-            self.injection = injections[0]
+    async def context_update(self, state: ContextState | None) -> ContextUpdate | None:
+        """An accepted placement is observable only on a subsequent model request."""
+        if not self._active():
+            return None
+        # A receipt can arrive on the same turn that switches to tool delivery.
+        # Check it before retiring the old target. Already delivered tool results
+        # and legacy injections must never be offered again after a mode switch.
+        pending = self.gate.pending_brief()
+        if pending is None and (state is None or state.text is None):
+            return None
+        brief = await self.gate.prepare_brief_for_request() if pending else self.gate.latest_brief()
+        if not brief:
+            return withdraw(BRIEF_KEY) if state and state.text is not None else None
+        text = context_text(brief)
+        if state is not None and state.text == text:
+            if pending and state.confirmed and state.visible_version == state.version:
+                self.gate.acknowledge_request(brief["sequence"])
+            # iCode owns replay and deferral of an already staged target.
+            return withdraw(BRIEF_KEY) if self.mode == "tool" else None
+        if self.mode == "tool" or not pending:
+            return withdraw(BRIEF_KEY) if state and state.text is not None else None
+        return ContextUpdate(BRIEF_KEY, text)
 
     def _active(self) -> bool:
         origin = self.origin()
         if self.gate.closed or origin is None or origin.kind != "turn" or origin.session_id != self.gate.session_id:
             return False
-        invocation = getattr(origin, "invocation_id", None)
+        invocation = origin.invocation_id
         if invocation != self._queued_invocation:
             self._queued_sequence = None
             self._queued_invocation = invocation
@@ -120,12 +176,8 @@ class CompassBriefDeliveryMiddleware(ChatMiddleware):
 
     def _contains(self, messages: Sequence[Message], brief: dict) -> bool:
         """Match internal identity AND complete content; old same-text Briefs are not receipts."""
-        injection_id = f"compass:{self.gate.session_id}:{brief['sequence']}"
         for message in messages:
-            injected = message.additional_properties.get(HistoryMarkerKind.INJECTION_ID_KEY) == injection_id
             for content in message.contents:
-                if injected and content.type == "text" and content.text == brief["text"]:
-                    return True
                 if (
                     content.type == "function_result"
                     and content.additional_properties.get(ANALYTICS_ITEM_ID_KEY) in brief.get("tool_result_ids", ())
@@ -136,21 +188,10 @@ class CompassBriefDeliveryMiddleware(ChatMiddleware):
         return False
 
     async def process(self, context: ChatContext, call_next: Callable[[], Awaitable[None]]) -> None:
-        if not self._active() or (context.options or {}).get("continuation_token") is not None:
+        if self.mode != "tool" or not self._active() or (context.options or {}).get("continuation_token") is not None:
             await call_next()
             return
         brief = await self.gate.prepare_brief_for_request() if self.gate.pending_brief() else None
-        if brief and self.mode == "injection":
-            if self.injection is None:
-                raise RuntimeError("Compass delivery requires the host-owned InjectionMiddleware")
-            injection_id = f"compass:{self.gate.session_id}:{brief['sequence']}"
-            # On failed attempts the host replays its original consumed batch.
-            # Do not enqueue that same version again while acknowledgement waits.
-            if self._queued_sequence != brief["sequence"]:
-                if not self._contains(context.messages, brief) and self.injection.pending_by_id(injection_id) is None:
-                    self.injection.queue(brief["text"], injection_id=injection_id)
-                self._queued_sequence = brief["sequence"]
-
         if brief:
             acknowledged = False
 
@@ -167,16 +208,8 @@ class CompassBriefDeliveryMiddleware(ChatMiddleware):
                     )
 
             context.request_message_observers.append(acknowledge)
-        if brief and self.mode == "injection":
-            # Provider middleware runs after the host's normal queue drain.
-            # Drain only newly queued Briefs through the SAME host instance, so
-            # its existing loop probe and persistence callbacks see them too.
-            await self.injection.process(context, call_next)
-        else:
-            # Tool hooks may be rewritten/truncated downstream. Keep the outbox
-            # pending and permit the next tool opportunity to retry if not observed.
-            try:
-                await call_next()
-            finally:
-                if brief and self.gate.pending_brief():
-                    self._queued_sequence = None
+        try:
+            await call_next()
+        finally:
+            if brief and self.gate.pending_brief():
+                self._queued_sequence = None

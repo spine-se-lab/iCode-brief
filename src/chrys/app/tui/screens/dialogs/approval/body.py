@@ -20,28 +20,20 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
-class ApprovalBypass:
-    """Immediate approval response for requests that should not show a dialog."""
-
-    approved: bool = True
-    reason: str = ""
-    debug_reason: str = ""
-
-
-@dataclass(slots=True)
 class ApprovalBody:
     """Custom body content for an approval dialog."""
 
     detail: MessageRef | str | None = None
     widgets: list[Widget] = field(default_factory=list)
     hidden_arg_keys: frozenset[str] = field(default_factory=frozenset)
-    bypass: ApprovalBypass | None = None
+    no_preview: str = ""
+    """Why there is nothing to show: the kind of error the call would end in right now."""
     modified_args: Callable[[], dict[str, Any] | None] | None = None
 
 
 type ApprovalBodyResult = ApprovalBody | None
 type ApprovalBodyBuilder = Callable[
-    [str, dict[str, Any], str | None], ApprovalBodyResult | Awaitable[ApprovalBodyResult]
+    [str, dict[str, Any], str | None, str | None], ApprovalBodyResult | Awaitable[ApprovalBodyResult]
 ]
 
 _REGISTRY: dict[str, ApprovalBodyBuilder] = {}
@@ -72,6 +64,7 @@ async def create_approval_body(
     args: dict[str, Any],
     *,
     workspace_cwd: str | None = None,
+    file_referent: str | None = None,
 ) -> ApprovalBody | None:
     """Return a custom approval body for *tool_name*, if one is registered."""
     _ensure_loaded()
@@ -84,7 +77,7 @@ async def create_approval_body(
 
     for builder in builders:
         try:
-            candidate = builder(tool_kind, args, workspace_cwd)
+            candidate = builder(tool_kind, args, workspace_cwd, file_referent)
             if _is_approval_body_awaitable(candidate):
                 result: object = await candidate
             else:

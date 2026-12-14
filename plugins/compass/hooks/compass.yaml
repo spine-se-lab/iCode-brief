@@ -1,8 +1,7 @@
-# Compass extension-point definition (in-process Python hooks), not an iCode native hook file.
-# Hook point: what runs after every tool call. The list order is the run order:
-# record the result, then maintain when due, then (tool delivery mode) append the Brief.
+# Stage identity and digests only. Optional delivery uses an already queued Brief.
 after_tool:
   - call: adapters.hooks:observe_execution
-  - call: adapters.hooks:maintain_after_execution
-    timeout: 250
   - call: adapters.hooks:deliver_after_execution
+# Commit verified results once. Maintenance runs before the next model request.
+on_tool_result:
+  call: adapters.hooks:confirm_tool_result

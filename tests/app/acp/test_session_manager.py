@@ -381,7 +381,7 @@ async def test_load_session_returns_existing_active_session(tmp_path, monkeypatc
         primary_cwd=str(project),
     )
     manager = _manager(str(project), store)
-    existing_host = _CloseHost()
+    existing_host = _CloseHost("project-session")
     existing = ManagedSession(  # type: ignore[arg-type]
         session_id="project-session",
         cwd=str(project),
@@ -414,7 +414,7 @@ async def test_load_session_checks_active_sessions_before_persisted_list(tmp_pat
     active_lock = FileLock(store.active_lock_path("project-session"), timeout=1.0)
     active_lock.acquire()
     manager = _manager(str(project), store)
-    existing_host = _CloseHost()
+    existing_host = _CloseHost("project-session")
     existing_host.engine.recovered_from_sidecar = True
     existing = ManagedSession(  # type: ignore[arg-type]
         session_id="project-session",
@@ -478,7 +478,7 @@ async def test_session_history_uses_active_recovery_source(tmp_path) -> None:
     active_lock = FileLock(store.active_lock_path("project-session"), timeout=1.0)
     active_lock.acquire()
     manager = _manager(str(project), store)
-    existing_host = _CloseHost()
+    existing_host = _CloseHost("project-session")
     existing_host.engine.recovered_from_sidecar = True
     manager._sessions["project-session"] = ManagedSession(  # type: ignore[assignment]
         session_id="project-session",
@@ -557,7 +557,7 @@ async def test_session_history_ignores_external_active_recovery_sidecar(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_begin_delete_session_canonicalizes_short_ids_and_scopes_by_cwd(tmp_path) -> None:
+async def test_delete_session_canonicalizes_short_ids_and_scopes_by_cwd(tmp_path) -> None:
     from chrys.foundation.util.session_ids import session_short_id
 
     project = tmp_path / "project"
@@ -573,15 +573,14 @@ async def test_begin_delete_session_canonicalizes_short_ids_and_scopes_by_cwd(tm
     )
     manager = _manager(str(project), store)
 
-    canonical = await manager.begin_delete_session(cwd=str(project), session_id="saved-session")
-    from_short = await manager.begin_delete_session(cwd=str(project), session_id=session_short_id("saved-session"))
-
-    assert canonical == "saved-session"
-    assert from_short == canonical
     with pytest.raises(AcpSessionError):
-        await manager.begin_delete_session(cwd=str(other), session_id="saved-session")
+        await manager.delete_session(cwd=str(other), session_id="saved-session")
+    assert await store.load_session("saved-session") is not None
+    await manager.delete_session(cwd=str(project), session_id=session_short_id("saved-session"))
+    assert await store.load_session("saved-session") is None
+    assert manager._delete_claims == {}
     with pytest.raises(AcpSessionError):
-        await manager.begin_delete_session(cwd=str(project), session_id="missing-session")
+        await manager.delete_session(cwd=str(project), session_id="missing-session")
 
 
 async def test_delete_session_rejects_an_ambiguous_short_id_before_touching_active_host(tmp_path) -> None:
@@ -599,7 +598,7 @@ async def test_delete_session_rejects_an_ambiguous_short_id_before_touching_acti
     saved = store.session_dir(active_id) / "session.json"
     before = (saved.read_bytes(), legacy.read_bytes())
     manager = _manager(str(tmp_path), store)
-    host = _CloseHost()
+    host = _CloseHost(active_id)
     managed = ManagedSession(  # type: ignore[arg-type]
         session_id=active_id,
         cwd=str(tmp_path),
@@ -619,7 +618,7 @@ async def test_delete_session_rejects_an_ambiguous_short_id_before_touching_acti
 
 
 @pytest.mark.asyncio
-async def test_begin_delete_session_marks_an_active_target_closing_but_not_on_rejection(tmp_path) -> None:
+async def test_delete_session_marks_an_active_target_closing_but_not_on_rejection(tmp_path) -> None:
     project = tmp_path / "project"
     other = tmp_path / "other"
     project.mkdir()
@@ -632,7 +631,7 @@ async def test_begin_delete_session_marks_an_active_target_closing_but_not_on_re
         primary_cwd=str(project),
     )
     manager = _manager(str(project), store)
-    host = _CloseHost()
+    host = _CloseHost("saved-session")
     managed = ManagedSession(  # type: ignore[arg-type]
         session_id="saved-session",
         cwd=str(project),
@@ -642,20 +641,16 @@ async def test_begin_delete_session_marks_an_active_target_closing_but_not_on_re
     manager._sessions["saved-session"] = managed
 
     with pytest.raises(AcpSessionError):
-        await manager.begin_delete_session(cwd=str(other), session_id="saved-session")
+        await manager.delete_session(cwd=str(other), session_id="saved-session")
     assert managed.closing is False
 
-    canonical = await manager.begin_delete_session(cwd=str(project), session_id="saved-session")
-
-    assert canonical == "saved-session"
+    await manager.delete_session(cwd=str(project), session_id="saved-session")
     assert managed.closing is True
+    assert managed.close_task is not None and managed.close_task.done()
     with pytest.raises(AcpSessionError, match="not active"):
         manager.get("saved-session")
-
-    await manager.finish_delete_session(canonical)
     assert host.shutdown_called is True
     assert "saved-session" not in manager._sessions
-    assert all(meta.session_id != "saved-session" for meta in await store.list_sessions())
 
 
 @pytest.mark.asyncio
@@ -683,26 +678,32 @@ async def test_load_session_rejects_a_closing_session_instead_of_reusing_or_relo
         session_id="project-session",
         cwd=str(project),
         profile_name="Code",
-        host=_CloseHost(),
+        host=_CloseHost("project-session"),
     )
     manager._sessions["project-session"] = existing  # type: ignore[assignment]
-    await manager.begin_close("project-session")
-    _FailingStartHost.instances = []
-    monkeypatch.setattr(session_manager_module, "ChrysSessionHost", _FailingStartHost)
+    await existing.mutation_lock.acquire()
+    closing = asyncio.create_task(manager.close("project-session"))
+    await wait_for(lambda: existing.closing, description="close stops admission before shutdown")
+    try:
+        _FailingStartHost.instances = []
+        monkeypatch.setattr(session_manager_module, "ChrysSessionHost", _FailingStartHost)
 
-    with pytest.raises(AcpSessionError, match="closing"):
-        await manager.load_session(cwd=str(project), session_id="project-session", mcp_servers=None)
-    with pytest.raises(AcpSessionError, match="closing"):
-        await manager.load_session(
-            cwd=str(project),
-            session_id=session_short_id("project-session"),
-            mcp_servers=None,
-        )
-    with pytest.raises(AcpSessionError, match="closing"):
-        await manager.session_history(cwd=str(project), session_id="project-session")
+        with pytest.raises(AcpSessionError, match="closing"):
+            await manager.load_session(cwd=str(project), session_id="project-session", mcp_servers=None)
+        with pytest.raises(AcpSessionError, match="closing"):
+            await manager.load_session(
+                cwd=str(project),
+                session_id=session_short_id("project-session"),
+                mcp_servers=None,
+            )
+        with pytest.raises(AcpSessionError, match="closing"):
+            await manager.session_history(cwd=str(project), session_id="project-session")
 
-    assert _FailingStartHost.instances == []
-    assert manager._sessions["project-session"] is existing
+        assert _FailingStartHost.instances == []
+        assert manager._sessions["project-session"] is existing
+    finally:
+        existing.mutation_lock.release()
+        await closing
 
 
 @pytest.mark.asyncio
@@ -746,7 +747,7 @@ async def test_delete_session_removes_saved_session_and_shuts_down_active_host(t
         primary_cwd=str(project),
     )
     manager = _manager(str(project), store)
-    host = _CloseHost()
+    host = _CloseHost("project-session")
     manager._sessions["project-session"] = ManagedSession(  # type: ignore[assignment]
         session_id="project-session",
         cwd=str(project),
@@ -989,7 +990,7 @@ async def test_load_session_rejects_additional_directories_for_active_session(tm
         session_id="project-session",
         cwd=str(project),
         profile_name="Code",
-        host=_CloseHost(),
+        host=_CloseHost("project-session"),
     )
 
     with pytest.raises(AcpSessionError, match="additional directories"):
@@ -1023,3 +1024,24 @@ def test_session_info_prefers_title_overlays() -> None:
 
     meta.custom_title = "My session"
     assert session_manager_module._session_info(meta, meta.primary_cwd, False).title == "My session"
+
+
+async def test_cold_load_settings_failure_is_invalid_params(tmp_path, monkeypatch):
+    from acp import RequestError
+
+    from chrys.app.acp.server import ChrysAcpServer
+
+    store = JsonFileStateStore(tmp_path / "sessions")
+    await store.save_session("target", {"messages": [Message("user", ["saved"])]}, primary_cwd=str(tmp_path))
+    manager = _manager(str(tmp_path), store)
+    server = ChrysAcpServer(manager, initial_vision=False)
+
+    def invalid_settings(_cwd):
+        raise ValueError("Saved settings could not be read.")
+
+    monkeypatch.setattr(manager, "_session_loaded_settings", invalid_settings)
+    with pytest.raises(RequestError) as caught:
+        await server.load_session("target", cwd=str(tmp_path))
+    assert caught.value.code == -32602
+    assert caught.value.data["details"] == "Saved settings could not be read."
+    assert manager._sessions == {}

@@ -29,12 +29,15 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from chrys.foundation.models.approval_evidence import stamp_message_source
 from chrys.foundation.models.history_markers import HistoryMarkerKind, copy_reminder_record
 from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.foundation.trajectory.metadata import ensure_analytics_item_id
 from chrys.kernel import Content, Message
 from chrys.kernel.identity import ContentList
 from chrys.kernel.middleware import ChatMiddleware
+from chrys.kernel.observation import current_observer, deliver_accepted
+from chrys.service.extension_runtime import current_extension_scope
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -475,6 +478,7 @@ class InjectionMiddleware(ChatMiddleware):
                     msg = Message("user", [injection.text])
                     msg.additional_properties[HistoryMarkerKind.INJECTED_KEY] = True
                     msg.additional_properties[HistoryMarkerKind.INJECTION_ID_KEY] = consumption_id
+                    stamp_message_source(msg.additional_properties, "human_user")
                     ensure_analytics_item_id(
                         msg.additional_properties,
                         item_id=injection.analytics_item_id,
@@ -514,10 +518,24 @@ class InjectionMiddleware(ChatMiddleware):
                         _InjectionBatch(stable_injections, batch.anchor, tuple(batch_properties))
                     )
             context.messages = mutable
-            if self._on_consumed_batch is not None:
-                await self._on_consumed_batch(tuple(consumed_transaction))
-            elif self._on_consumed is not None:
-                for consumed in consumed_transaction:
-                    await self._on_consumed(consumed)
+            try:
+                if self._on_consumed_batch is not None:
+                    await self._on_consumed_batch(tuple(consumed_transaction))
+                elif self._on_consumed is not None:
+                    for consumed in consumed_transaction:
+                        await self._on_consumed(consumed)
+            finally:
+                # The entire batch is already consumed, even if stopped during the checkpoint flush.
+                scope = current_extension_scope.get()
+                binding = current_observer.get()
+                events = scope.events if scope is not None else None
+                if events is not None and binding is not None and binding[1] is events:
+
+                    async def notify_inputs() -> None:
+                        for consumed in consumed_transaction:
+                            key = consumed.analytics_item_id or consumed.consumption_id or new_analytics_id()
+                            await events.input(key, consumed.text, "user", injected=True)
+
+                    await deliver_accepted(notify_inputs())
 
         await call_next()

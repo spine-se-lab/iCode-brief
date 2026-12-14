@@ -15,15 +15,16 @@ from typing import TYPE_CHECKING
 
 from PIL import Image
 from rich.console import Console
+from rich.style import Style
 from rich.text import Text
 from textual import on
 from textual.app import App, ComposeResult
 from textual.errors import NoWidget
-from textual.events import Click, MouseScrollDown, MouseScrollUp
+from textual.events import Click, MouseEvent, MouseScrollDown, MouseScrollUp
 from textual.message import Message
-from textual.messages import Prune
+from textual.messages import Prune, UpdateScroll
 from textual.widget import Widget
-from textual.widgets import Button, Static
+from textual.widgets import Button, Static, Tab, TabbedContent, Tabs, Tree
 
 from chrys.app.tui.i18n import LocaleController
 from chrys.app.tui.screens.main.commands import SlashCommandActions
@@ -35,26 +36,30 @@ from chrys.app.tui.screens.main.state import MainScreenServices, MainScreenState
 from chrys.app.tui.screens.main.suggestions import SuggestionCallbacks, SuggestionHandler
 from chrys.app.tui.screens.main.view_adapter import MainScreenViewAdapter
 from chrys.app.tui.support.gc_freeze import GcAbsorbRequested, GcReclaimRequested
+from chrys.app.tui.util.visibility import is_widget_shown_on_active_screen
 from chrys.app.tui.widgets.chat.agent_transcript_surface import AgentTranscriptSurface
 from chrys.app.tui.widgets.chat.live_process_row import LiveProcessRow
-from chrys.app.tui.widgets.chat.panel import ChatPanel, _ChatBottomSpacer, _ScrollToBottomButton
+from chrys.app.tui.widgets.chat.panel import ChatPanel
 from chrys.app.tui.widgets.chat.ports import TranscriptLocalizationPort
 from chrys.app.tui.widgets.chat.process_block import ProcessBlock
 from chrys.app.tui.widgets.chat.process_visibility import ProcessMember
 from chrys.app.tui.widgets.chat.renderers.sub_agent import SubAgentToolCall
 from chrys.app.tui.widgets.chat.tool_call import BaseToolCard, ToolCardHeader, ToolGroup
-from chrys.app.tui.widgets.chat.waiting_row import WaitingRow
 from chrys.app.tui.widgets.chrome import input_bar as input_bar_module
 from chrys.app.tui.widgets.chrome.file_scanner import WorkdirPathScanResult, WorkdirPathSuggestion
 from chrys.app.tui.widgets.chrome.status_bar import StatusTrail, TrailCount
 from chrys.app.tui.widgets.chrome.suggestion_list import SuggestionItem
 from chrys.app.tui.widgets.loading import RunningTitle
+from chrys.app.tui.widgets.sidebar.panel import SidebarPanel
+from chrys.app.tui.widgets.tab_overflow import TabOverflowMark
+from chrys.app.tui.widgets.welcome import WelcomeWidget
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.events.bus import EventBus
+from chrys.foundation.events.types import ApprovalResponse
 from chrys.foundation.i18n import MessageRef
 from chrys.foundation.i18n.formatting import format_message
-from chrys.foundation.models.approval_reuse import ReuseChoice
 from chrys.service.approval.policy import ApprovalMode
+from tests.support.pilot_barrier import screen_is_settled
 from tests.support.waiting import wait_for
 
 if TYPE_CHECKING:
@@ -63,6 +68,94 @@ if TYPE_CHECKING:
     from rich.segment import Segment
     from textual.pilot import Pilot
     from textual.screen import Screen
+    from textual.strip import Strip
+    from textual.widgets.tree import TreeNode
+
+    from chrys.app.tui.widgets.sidebar.workspaces import SavedWorkspaceSession, WorkspacePanel
+    from chrys.foundation.models.workspace import Workspace
+
+
+def visible_widget_rows(widget: Widget) -> list[Strip]:
+    """Screen cells in the visible portion of a widget, in reading order."""
+    try:
+        geometry = widget.screen._compositor.find_widget(widget)
+    except NoWidget:
+        return []
+    region = geometry.region.intersection(geometry.clip)
+    return [
+        row.crop(region.x, region.right) for row in widget.screen._compositor.render_strips()[region.y : region.bottom]
+    ]
+
+
+def cache_workspace_page(
+    panel: WorkspacePanel,
+    workspaces: tuple[Workspace, ...],
+    saved: dict[str, list[SavedWorkspaceSession]],
+    *,
+    render: bool = False,
+) -> None:
+    """Install one completed sidebar read; optionally paint it immediately."""
+    from chrys.service.workspaces.registry import RegistrySnapshot
+
+    panel._queued = None
+    panel._loaded_snapshot = RegistrySnapshot(workspaces=workspaces)
+    panel._workspaces = workspaces
+    panel._saved = {key: list(rows) for key, rows in saved.items()}
+    if render:
+        panel._render_rows()
+
+
+def current_row_label(panel: WorkspacePanel) -> str:
+    """The current session's own row as it reads: its title one cell in, then its time."""
+    for node in panel.query_one(Tree).root.children:
+        if node.data == panel._current_id:
+            return str(node.label)
+    raise AssertionError("the current session is not listed")
+
+
+def workspace_tree_line(tree: Tree[str], row: str | TreeNode[str]) -> int:
+    """Find a drawn node by identity, or the first row with the given data."""
+    for line in range(tree.last_line + 1):
+        node = tree.get_node_at_line(line)
+        if node is not None and (node is row or (isinstance(row, str) and str(node.data) == row)):
+            return line
+    raise AssertionError(f"{row!r} is not drawn")
+
+
+def workspace_tree_cell(tree: Tree[str], column: int, line: int) -> tuple[int, int]:
+    """A pilot offset for a content cell, accounting for the tree's padding and scroll."""
+    region, content = tree.region, tree.content_region
+    return content.x - region.x + column, content.y - region.y + line - tree.scroll_offset.y
+
+
+async def wait_for_workspace_tree(pilot: Pilot, tree: Tree[str]) -> None:
+    """Wait until the workspace tree has rows and a width to paint them."""
+    await wait_for(
+        lambda: tree.display and tree.size.width > 0 and bool(tree.root.children) and tree.last_line >= 0,
+        pilot=pilot,
+    )
+
+
+def workspace_session_rows(panel: WorkspacePanel) -> list[tuple[str, str, bool]]:
+    """Read session ids, visible titles and current-row emphasis from the real tree."""
+    return [
+        (str(node.data), node.label.plain.strip().split("  ", 1)[0].rstrip(), bool(node.label.style.bold))
+        for node in panel.query_one(Tree).root.children
+        if node.data and not str(node.data).startswith("__")
+    ]
+
+
+def workspace_session_titles(panel: WorkspacePanel) -> dict[str, str]:
+    """Read the displayed sessions without their style information."""
+    return {session_id: title for session_id, title, _bold in workspace_session_rows(panel)}
+
+
+def workspace_row_style(tree: Tree[str], data: str) -> Style:
+    """Resolve the style at the first non-blank character of a workspace row."""
+    label = next(node.label for node in tree.root.children if node.data == data)
+    start = len(label.plain) - len(label.plain.lstrip())
+    styles = [label.style, *(span.style for span in label.spans if span.start <= start < span.end)]
+    return Style.combine(style if isinstance(style, Style) else Style.parse(style) for style in styles)
 
 
 def install_trajectory_dashboard_query(screen: object) -> None:
@@ -243,6 +336,15 @@ def main_screen_parts(screen: object) -> tuple[MainScreenState, MainScreenServic
     if removed:
         raise _removed_main_screen_field_error(removed)
     install_trajectory_dashboard_query(screen)
+    for name, default in (("is_mounted", True), ("is_attached", True), ("_pruning", False), ("_closing", False)):
+        if not hasattr(screen, name):
+            setattr(screen, name, default)
+    if not hasattr(screen, "app"):
+        screen.app = SimpleNamespace(is_running=True)
+    elif not hasattr(screen.app, "is_running"):
+        screen.app.is_running = True
+    if not hasattr(screen, "_session_title"):
+        screen._session_title = fake_session_title()
     if not hasattr(screen, "context_usage_state"):
         screen.context_usage_state = None
     return (
@@ -258,6 +360,37 @@ def main_screen_state_at(cwd: str) -> MainScreenState:
     state.workspace.current_cwd = cwd
     state.workspace_marker.current_cwd = cwd
     return state
+
+
+async def show_sidebar_tab(pilot: Pilot, main: Widget, tab_id: str) -> None:
+    """Select *tab_id* in the main screen's sidebar and wait until its pane is shown.
+
+    The sidebar opens on the Workspace page, so a test that watches another panel
+    (Chat's preview, for one) must say so; a hidden panel deliberately defers
+    its work until it is shown.
+    """
+    sidebar = main.query_one(SidebarPanel)
+    sidebar.focus_tab(tab_id)
+    tabs = sidebar.query_one(TabbedContent)
+    await wait_for(
+        lambda: is_widget_shown_on_active_screen(tabs.get_pane(tab_id)),
+        pilot=pilot,
+        description=f"sidebar {tab_id} shown",
+    )
+
+
+async def hide_sidebar_tab_before_layout(pilot: Pilot, sidebar: SidebarPanel, away_tab: str) -> None:
+    """Switch to *away_tab* and run a pending scroll frame before hide layout commits.
+
+    Delivers Textual's ``UpdateScroll`` handler synchronously with no intervening
+    yield before hiding and flushing the scroll frame, leaving the previously active
+    tab absent from the compositor's visible/full map while still present in the
+    last full reflowed map so switching straight back omits both ``Show`` and ``Resize``.
+    """
+    screen = pilot.app.screen
+    await screen._on_update_scroll(UpdateScroll())
+    sidebar.focus_tab(away_tab)
+    screen._on_timer_update()
 
 
 def _call_screen_hook(screen: object, name: str, *args: object) -> object | None:
@@ -337,21 +470,11 @@ def make_backend_handler(
         if sessions is not None:
             sessions.on_session_fork_error(event, message=message, severity=severity)
 
-    def on_session_clear_error(event: object, message: str) -> None:
-        sessions = getattr(screen, "_sessions", None)
-        if sessions is not None:
-            sessions.on_session_clear_error(event, message=message)
+    def handle_approval_response(response: ApprovalResponse) -> object | None:
+        return _call_screen_hook(screen, "_handle_approval_response", response)
 
-    def handle_approval_response(
-        request_id: str,
-        approved: bool,
-        reason: str,
-        modified_args: dict[str, object] | None,
-        remember_choice: ReuseChoice,
-    ) -> object | None:
-        return _call_screen_hook(
-            screen, "_handle_approval_response", request_id, approved, reason, modified_args, remember_choice
-        )
+    async def save_approval_default(_mode: str) -> None:
+        pass
 
     def post_gc_message(message: object) -> None:
         messages = getattr(screen, "_gc_messages", None)
@@ -381,7 +504,6 @@ def make_backend_handler(
             update_subtitle=lambda: _call_screen_hook(screen, "_update_subtitle"),
             update_toc=lambda: _call_screen_hook(screen, "_update_toc"),
             on_session_fork_error=on_session_fork_error,
-            on_session_clear_error=on_session_clear_error,
             handle_approval_response=handle_approval_response,
             handle_ask_user_response=lambda request_id, answers: _call_screen_hook(
                 screen, "_handle_ask_user_response", request_id, answers
@@ -398,6 +520,8 @@ def make_backend_handler(
             refresh_notification_settings=lambda: _call_screen_hook(screen, "_refresh_notification_settings"),
             refresh_trajectory_verify_commands=lambda: _call_screen_hook(screen, "_refresh_trajectory_verify_commands"),
             settings_reloaded=lambda: None,
+            approval_default_saved=lambda _mode: None,
+            save_approval_default=save_approval_default,
         ),
         live_diff=live_diff,
     )
@@ -467,6 +591,7 @@ def make_session_handler(
             post_gc_message=post_gc_message,
             debug=lambda key, message="": _call_screen_hook(screen, "_debug", key, message),
             refresh_model_indicator=lambda: None,
+            finish_transition=make_backend_handler(screen, locale_controller=locale_controller).finish_transition,
         ),
         agent_load=_AgentLoadPort(),
         locale_controller=locale_controller,
@@ -548,6 +673,18 @@ async def interrupt_removal(busy: BusyWidget, begin: Callable[[], object], inter
         interrupt()
     finally:
         busy.release.set()
+
+
+async def settle_workspace_page_reads(panel: WorkspacePanel) -> None:
+    """Wait only for this page; hidden requests are deferred until it becomes readable."""
+    await wait_for(
+        lambda: (
+            panel._refresh_running is None
+            and not panel._refresh_pending
+            and (panel._queued is None or not panel._page_readable())
+        ),
+        description="the workspace page settles its executable requests",
+    )
 
 
 async def assert_app_handles_messages(app: App) -> None:
@@ -706,12 +843,8 @@ def open_process_for(member: ProcessMember) -> None:
 
 
 def chat_content_children(panel: ChatPanel) -> list[object]:
-    """Return transcript children, excluding persistent chat-panel infrastructure."""
-    return [
-        child
-        for child in panel.children
-        if not isinstance(child, (WaitingRow, _ChatBottomSpacer, _ScrollToBottomButton))
-    ]
+    """Return transcript children and the welcome panel, excluding other chrome."""
+    return [child for child in panel.children if isinstance(child, WelcomeWidget) or not panel.is_infrastructure(child)]
 
 
 def inline_diff_mount_state(card: Widget) -> str:
@@ -826,6 +959,17 @@ def hold_prompt_fields_confirm_window(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(input_bar_module, "monotonic", lambda: 0.0)
 
 
+def wheel_step(event_type: type[MouseEvent], widget: Widget) -> MouseEvent:
+    """A wheel step over *widget* as the terminal sends it: screen coordinates, no widget named."""
+    visible = widget.screen.find_widget(widget).visible_region
+    if not visible:
+        raise AssertionError(f"{widget!r} is out of sight, so the pointer cannot be over it")
+    x, y = visible.x + min(1, visible.width - 1), visible.y
+    return event_type(
+        None, x=x, y=y, delta_x=0, delta_y=1, button=0, shift=False, meta=False, ctrl=False, screen_x=x, screen_y=y
+    )
+
+
 async def click_when_settled(
     pilot: Pilot, target: Widget | str, *, offset: tuple[int, int] = (0, 0), **modifiers: bool
 ) -> None:
@@ -872,6 +1016,38 @@ async def click_when_settled(
     await pilot.pause()
     await wait_for(takes_the_click, pilot=pilot, description=f"{target!r} can take a click")
     assert await pilot.click(found[0], offset=offset, **modifiers)
+
+
+async def click_sidebar_tab(pilot: Pilot, sidebar: Widget, tab: Tab) -> None:
+    """Click *tab*'s label, first bringing it into view through the overflow mark on its side.
+
+    Show the whole label when it fits, or click the visible part when the label fills
+    the strip. Activating a tab scrolls with an animation, so wait until it stops.
+    """
+    tabs = sidebar.query_one(TabbedContent).query_one(Tabs)
+    strip = tabs.query_one("#tabs-scroll")
+    animator = pilot.app.animator
+
+    def at_rest() -> bool:
+        return not animator.is_being_animated(strip, "scroll_x") and screen_is_settled(pilot.app, pilot.app.screen)
+
+    await wait_for(at_rest, pilot=pilot, description="tab strip at rest")
+    while True:
+        view, label = strip.content_region, tab.content_region
+        visible = view.intersection(label)
+        if visible.width and visible.width == min(view.width, label.width):
+            await click_when_settled(pilot, tab, offset=(visible.x - tab.region.x, 0))
+            return
+        side = "left" if label.x < view.x else "right"
+        mark = sidebar.query_one(f".-{side}", TabOverflowMark)
+        assert mark.shown, f"{tab.label_text} is cut on the {side} but that mark is not lit"
+        before = strip.scroll_x
+        await click_when_settled(pilot, mark)
+        await wait_for(
+            lambda before=before: strip.scroll_x != before and at_rest(),
+            pilot=pilot,
+            description=f"the {side} mark slides the strip",
+        )
 
 
 def delay_resize_dispatch(app: App[None], monkeypatch: pytest.MonkeyPatch, delay: float) -> None:
@@ -1069,9 +1245,9 @@ class DismissInputBarStub:
         self.suggestions_active = False
         self.suggestion_mode: str | None = None
         self.submitted_drafts: list[str] = []
-        """The drafts handed to the input bar's own submit path (``InputBar.submit_input``)."""
+        """The drafts handed to the input bar's own submit path (``InputBar.submit_from_input``)."""
 
-    def submit_input(self) -> None:
+    def submit_from_input(self) -> None:
         self.submitted_drafts.append(self.value)
 
     def set_suggestions_active(self, active: bool, *, mode: str | None = None) -> None:
@@ -1110,6 +1286,7 @@ class SuggestionScreen:
         )()
         self.state = MainScreenState()
         self.state.runtime.profile = "Code"
+        self.state.runtime.profile_name = "Code"
         self._set_workspace_cwd("")
         self.services = MainScreenServices(bus=EventBus(), state_store=object())
         self.is_attached = True
@@ -1140,7 +1317,7 @@ class SuggestionScreen:
     def action_pick_theme(self) -> None:
         return
 
-    def _resume_last_session(self) -> None:
+    def _resume_session(self, selector: str) -> None:
         return
 
     def _fork_current_session(self) -> None:
@@ -1239,7 +1416,7 @@ def make_slash_actions(screen: SuggestionScreen) -> SlashCommandActions:
         new_session=screen._create_new_session,
         clear_session=screen._clear_current_session,
         quit_app=screen.action_quit,
-        resume_session=screen._resume_last_session,
+        resume_session=screen._resume_session,
         fork_session=screen._fork_current_session,
         ask_side_question=lambda _question: None,
         workflow_selection=lambda: None,
@@ -1248,6 +1425,7 @@ def make_slash_actions(screen: SuggestionScreen) -> SlashCommandActions:
         edit_session_title=screen.open_title_editor,
         apply_session_title=screen.apply_custom_title,
         change_directory=screen.start_chdir,
+        is_workspace_assigned=lambda: screen.state.workspace.membership is not None,
         copy_conversation=screen._copy_agent_responses,
         fold_tools=screen._toggle_fold,
         open_diff=screen.action_show_diff,

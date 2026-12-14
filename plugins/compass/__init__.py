@@ -1,0 +1,237 @@
+"""Compass requirements, evidence and Brief for the stock iCode extension loader."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+
+from chrys.extensions import (
+    Extension,
+    ModelReply,
+    ModelRequest,
+    ToolCall,
+    ToolContext,
+    ToolResult,
+    TurnContext,
+    UserInput,
+)
+from chrys.foundation.config.settings_store import load_settings
+from chrys.foundation.platform import get_platform
+from chrys.orchestration.invoker.origin import current_invocation_origin
+from chrys.service.profiles.models.loader import load_profile_from_yaml
+from chrys.service.profiles.models.registry import ModelProfileRegistry
+from chrys.service.profiles.models.resolver import resolve_selectable_profile
+from chrys.service.profiles.models.schema import ModelProfile
+
+from .extensions.compass import extension as declarations
+from .extensions.compass.adapters.context import compass_tools, task_input
+from .extensions.compass.adapters.hooks import confirm_tool_result, observe_execution
+from .extensions.compass.adapters.middleware.capture import after_model
+from .extensions.compass.adapters.middleware.delivery import before_model
+from .extensions.compass.adapters.middleware.prompts import BRIEF_READING_GUIDE
+from .extensions.compass.adapters.model import SelectedModel
+from .extensions.compass.adapters.session.tool_session import ToolCompass, open_runtime, tool_session
+from .extensions.compass.implementation.gate.controller import STATE
+from .extensions.compass.implementation.model_calls.policy import ModelCallError
+
+logger = logging.getLogger(__name__)
+extension = Extension()
+for declaration in declarations.tools:
+    extension.tool(
+        name=declaration.name,
+        requires_approval=declaration.requires_approval,
+        max_result_tokens=declaration.max_result_tokens,
+    )(declaration.func)
+
+# Leave room for the other observers in the shared five-second step budget.
+_OBSERVER_SECONDS = 1.5
+_DEFERRED = "standalone_pending_maintenance"
+
+
+class CallbackModel(SelectedModel):
+    """Use the current callback for larger requests too. Never open a provider implicitly."""
+
+    async def _profile_complete(self, instructions, user_prompt, response_schema, max_output_tokens, timeout_seconds):
+        host = self._host.get()
+        if host is None:
+            raise ModelCallError("model_unavailable")
+        return await self._host_complete(
+            host,
+            instructions,
+            user_prompt,
+            response_schema,
+            min(max_output_tokens, host.info.max_output_tokens),
+            min(timeout_seconds, 30),
+        )
+
+
+class ProfileModel(SelectedModel):
+    """Use the 0076 profile transport for every request, including short checks."""
+
+    async def complete(self, **request):
+        with self.bind(None):
+            return await super().complete(**request)
+
+
+class ActiveProfileModel(ProfileModel):
+    """A session override may differ from the user's saved selection."""
+
+    async def complete(self, **request):
+        host = self._host.get()
+        if host is None or (host.info.provider, host.info.model_id) != (self.profile.provider, self.profile.model_id):
+            raise ModelCallError("maintenance_profile_mismatch")
+        return await super().complete(**request)
+
+
+def maintenance_model(ctx: ToolContext):
+    # Only the extension's private user directory may select a separate profile.
+    path = ctx.data_dir / "maintenance-profile.txt"
+    if path.is_symlink():
+        raise ValueError("Expected a model profile ID in maintenance-profile.txt")
+    try:
+        name = path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        selector = load_settings().settings.model_profile
+        if selector:
+            registry = ModelProfileRegistry()
+            registry.load_profiles(get_platform().config_dir / "models")
+            active = resolve_selectable_profile(registry, selector)
+            if active is not None:
+                return active, ActiveProfileModel
+        return ModelProfile(id="callback", name="iCode callback", provider="unavailable"), CallbackModel
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", name):
+        raise ValueError("Expected a model profile ID in maintenance-profile.txt")
+    models = get_platform().config_dir / "models"
+    profile = models / (name + ".yaml")
+    if profile.is_symlink() or not profile.is_file():
+        raise ValueError("The configured Compass maintenance profile is unavailable")
+    selected = load_profile_from_yaml(profile)
+    if selected.id != name:
+        raise ValueError("Compass maintenance profile ID does not match its file")
+    return selected, ProfileModel
+
+
+@extension.runtime
+async def start(ctx: ToolContext):
+    runtime = await open_runtime(ctx)
+    if isinstance(runtime, ToolCompass):
+        profile, factory = maintenance_model(ctx)
+        await runtime.attach(profile, model_factory=factory)
+        # Only native keyed updates have a reliable receipt on the stock host.
+        runtime.delivery.mode = "injection"
+    return runtime
+
+
+@extension.on_user_input
+async def capture(event: UserInput) -> None:
+    if event.context.invocation_type != "turn":
+        return
+    runtime = tool_session(event.context)
+    info = runtime.information
+    origin = info.check_origin(current_invocation_origin.get(), event.context)
+    text = task_input(event.text)
+    if text is not None:
+        runtime.gate.capture_user_input(event.event_id, text)
+    host = event.context.model
+    identity = dict(info.model_identity)
+    if isinstance(runtime.model, CallbackModel) and host is not None:
+        identity.update(provider=host.info.provider, model_id=host.info.model_id)
+    info.record(
+        "turn_context",
+        origin,
+        context=info.context_facts(event.context),
+        message_id=event.event_id,
+        prompt=event.text,
+        model=identity,
+    )
+
+
+def _defer(runtime: ToolCompass, operation: str | None) -> None:
+    saved = runtime.gate.state().get(STATE)
+    if saved is None or saved.get(_DEFERRED) == operation:
+        return
+    if operation is None:
+        saved.pop(_DEFERRED, None)
+    else:
+        saved[_DEFERRED] = operation
+    runtime.gate.store.save(saved)
+
+
+async def maintain(ctx: ToolContext, operation: str, seconds: float) -> None:
+    """No callback model survives this await. A slow check resumes from the ledger."""
+    runtime = tool_session(ctx)
+    gate = runtime.gate
+    try:
+        # A final reply can follow a slow automatic check without any intervening
+        # tool. Finish must not erase the still-uninitialized automatic window.
+        previous = gate.state().get(STATE, {}).get(_DEFERRED)
+        if previous and previous != operation:
+            operation = "automatic+finish"
+        _defer(runtime, operation)
+        if gate.lock.locked() or (ctx.model is None and isinstance(runtime.model, CallbackModel)):
+            return
+        with runtime.model.bind(ctx.model):
+            async with asyncio.timeout(seconds):
+                if operation in ("automatic", "automatic+finish"):
+                    await gate.automatic_brief()
+                    if operation == "automatic+finish":
+                        _defer(runtime, "finish")
+                if operation in ("finish", "automatic+finish"):
+                    await gate.finish_turn()
+        _defer(runtime, None)
+    except TimeoutError:
+        logger.info("Compass %s deferred until a longer callback", operation)
+    except Exception as exc:  # noqa: BLE001 - Maintenance must not suppress a host tool or response.
+        logger.warning("Compass %s pending (%s)", operation, type(exc).__name__)
+
+
+@extension.context(name="compass_tools", timeout=250)
+async def instructions(ctx: TurnContext) -> str | None:
+    if not isinstance(ctx.runtime, ToolCompass):
+        return None
+    runtime = tool_session(ctx)
+    pending = runtime.gate.state().get(STATE, {}).get(_DEFERRED)
+    if pending:
+        await maintain(ctx, pending, 240)
+    note = await compass_tools(ctx)
+    return f"{note}\n{BRIEF_READING_GUIDE}" if note else None
+
+
+@extension.after_tool(timeout=250)
+async def stage(call: ToolCall, result: ToolResult) -> None:
+    if not isinstance(call.context.runtime, ToolCompass):
+        return
+    await observe_execution(call, result)
+    runtime = tool_session(call.context)
+    # Only drain earlier, already confirmed results. This call is still filterable.
+    pending = runtime.gate.state().get(STATE, {}).get(_DEFERRED)
+    if pending and not result.rejected and call.kind != "extension.compass":
+        await maintain(call.context, pending, 240)
+
+
+extension.on_tool_result(confirm_tool_result)
+
+
+@extension.before_model
+async def offer(event: ModelRequest):
+    if event.context.invocation_type != "turn":
+        return None
+    runtime = tool_session(event.context)
+    if event.context.invocation_id and runtime.information.maintenance_invocation == event.context.invocation_id:
+        runtime.information.maintenance_invocation = None
+        await maintain(event.context, "automatic", _OBSERVER_SECONDS)
+    return await before_model(event)
+
+
+@extension.after_model
+async def reply(event: ModelReply) -> None:
+    if event.context.invocation_type != "turn":
+        return
+    await after_model(event)
+    # A text-only reply is a closing opportunity, not an authoritative turn-end event.
+    if not event.text.strip() or event.fallback or any(not c.hosted and not c.discarded for c in event.calls):
+        return
+    runtime = tool_session(event.context)
+    runtime.information.comparison.flush()
+    await maintain(event.context, "finish", _OBSERVER_SECONDS)

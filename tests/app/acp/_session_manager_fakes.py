@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import ClassVar
 
@@ -36,7 +37,10 @@ class _PinnableEngine:
 
     def __init__(self) -> None:
         self.workspace = None
-        self.session = SimpleNamespace(workspace_plan=None)
+        self.build_generation = 0
+        self.session = SimpleNamespace(workspace_plan=None, shutting_down=False)
+        self.current = SimpleNamespace(loaded=object())
+        self.permits = SimpleNamespace(gate_lock=asyncio.Lock())
         self.timeout_pinned = False
         self.snapshot: ProfileSwitched | None = None
         self.recovered_from_sidecar = False
@@ -50,9 +54,13 @@ class _PinnableEngine:
 
 
 class _CloseHost:
-    def __init__(self) -> None:
+    def __init__(self, session_id: str = "s1") -> None:
+        self.session_id = session_id
         self.shutdown_called = False
         self.engine = _PinnableEngine()
+
+    async def cancel_current_turn(self) -> None:
+        return
 
     async def shutdown(self) -> None:
         self.shutdown_called = True
@@ -72,6 +80,9 @@ class _FailingStartHost:
     async def start(self) -> None:
         raise RuntimeError("boom")
 
+    async def cancel_current_turn(self) -> None:
+        return
+
     async def shutdown(self) -> None:
         self.shutdown_called = True
 
@@ -80,7 +91,7 @@ class _StartedHost:
     instances: ClassVar[list[_StartedHost]] = []
 
     def __init__(self, **kwargs) -> None:
-        self.session_id = f"started-session-{len(self.instances) + 1}"
+        self.session_id = kwargs.get("session_id") or f"started-session-{len(self.instances) + 1}"
         self.shutdown_called = False
         self.engine = _PinnableEngine()
         if "loaded_settings" in kwargs:
@@ -91,6 +102,9 @@ class _StartedHost:
 
     async def start(self) -> None:
         return None
+
+    async def cancel_current_turn(self) -> None:
+        return
 
     async def shutdown(self) -> None:
         self.shutdown_called = True
@@ -240,10 +254,13 @@ def _stored_setting(config_dir, dotted: str) -> object | None:
 class _SettingsScopeEngine:
     def __init__(self, loaded: LoadedSettings) -> None:
         self.loaded_settings = loaded
+        self.session = SimpleNamespace(shutting_down=False)
+        self.current = SimpleNamespace(loaded=object())
 
 
 class _SettingsScopeHost:
     def __init__(self, loaded: LoadedSettings) -> None:
+        self.session_id = "s1"
         self.engine = _SettingsScopeEngine(loaded)
 
 
@@ -251,6 +268,15 @@ class _EngineStub:
     def __init__(self, *, is_turn_active: bool) -> None:
         self.workspace = None
         self.is_turn_active = is_turn_active
+        self.current_turn_number = 3
+        self.conversation_revision = 0
+        self.build_generation = 0
+        self.session = SimpleNamespace(shutting_down=False, workspace_cwd=lambda: "")
+        self.current = SimpleNamespace(loaded=object())
+        self.permits = SimpleNamespace(gate_lock=asyncio.Lock())
+
+    def execution_busy(self) -> bool:
+        return self.is_turn_active
 
 
 class _InjectHost:

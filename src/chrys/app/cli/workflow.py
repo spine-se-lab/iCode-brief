@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import math
 import sys
 import time
@@ -15,11 +16,10 @@ from pathlib import Path
 from typing import Any, Final
 
 from rich.cells import cell_len
-from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
-from chrys.app.cli import headless
+from chrys.app.cli import display, headless
 from chrys.app.cli.display import counted, one_line, shown_path
 from chrys.app.cli.headless import EXIT_INTERRUPTED, PreparedRuntime
 from chrys.app.cli.launch_cwd import LAUNCH_CWD_MISSING_CODE, launch_cwd_missing_message
@@ -41,6 +41,7 @@ from chrys.orchestration.session_host import (
     WorkflowRunRejectedError,
     WorkflowRunTimeoutError,
 )
+from chrys.orchestration.startup import start_idle_mutation_cleanup
 from chrys.orchestration.workflows.catalog import WorkflowCatalog, WorkflowNotFoundError
 from chrys.orchestration.workflows.coordinator import REJECT_NOT_CONFIRMED
 from chrys.orchestration.workflows.preview import WorkflowPreviewError
@@ -54,6 +55,8 @@ from chrys.service.workflows.discovery import (
 from chrys.service.workflows.layout import run_dir
 from chrys.service.workflows.outcomes import REASON_DEADLINE_EXCEEDED, RunOutcome
 from chrys.service.workflows.store import read_run_output
+
+logger = logging.getLogger(__name__)
 
 EXIT_TIMEOUT: Final = 124
 
@@ -186,7 +189,7 @@ def _list_command(args: argparse.Namespace) -> int:
 
 
 def _print_workflows(rows: list[_WorkflowRow]) -> None:
-    console = Console(file=sys.stdout, highlight=False)
+    console = display.stdout_console()
     if not rows:
         console.print(Text("No workflows found."))
         return
@@ -382,6 +385,19 @@ async def _run_command(args: argparse.Namespace) -> int:
         approval_mode=ApprovalMode.BYPASS,
         surface=SessionSurface.CLI,
     )
+    cleanup_scheduled = False
+
+    async def on_accepted(event: WorkflowRunAccepted) -> None:
+        nonlocal cleanup_scheduled
+        if cleanup_scheduled:
+            return
+        cleanup_scheduled = True
+        try:
+            start_idle_mutation_cleanup(loaded, host.sessions_root, opened_identity=host.sessions_root_identity)
+        except Exception:
+            logger.warning("Could not schedule idle mutation cleanup", exc_info=True)
+
+    await host.event_bus.subscribe(WorkflowRunAccepted, on_accepted)
     started = time.monotonic()
     try:
         if session_id:

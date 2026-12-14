@@ -34,7 +34,6 @@ from chrys.foundation.events.types import (
     SessionRestored,
     UserMessage,
     WorkspaceChange,
-    WorkspaceChangeFinished,
     WorkspaceUpdated,
 )
 from chrys.foundation.i18n import MessageRef
@@ -84,7 +83,7 @@ class _Engine(SessionGenerationEngine):
         )
         self.turn_lifecycle_task: asyncio.Task[None] | None = None
 
-    async def start(self, _profile: AgentProfile) -> None:
+    async def start(self, _profile: AgentProfile, *, workspace_id: str | None = None) -> None:
         await self._bus.publish(
             SessionReady(
                 agent_profile=_PROFILE.name,
@@ -110,7 +109,7 @@ def _make_app(tmp_path: Path, bus: EventBus, engine: _Engine) -> ChrysApp:
 
 def _folders(tmp_path: Path) -> tuple[Path, Path, Path]:
     """The workspace that will be deleted, its parent, and another folder beside it."""
-    parent = tmp_path / "projects"
+    parent = tmp_path / "workspaces"
     workspace = parent / "doomed"
     replacement = parent / "replacement"
     workspace.mkdir(parents=True)
@@ -225,7 +224,13 @@ async def test_refused_submit_keeps_the_draft_and_continues_in_the_chosen_folder
 
 
 @pytest.mark.parametrize("ending", ["answer", "error"])
-async def test_a_turn_that_outlived_its_folder_asks_for_another_when_it_ends(tmp_path: Path, ending: str) -> None:
+async def test_a_turn_that_outlived_its_folder_asks_for_another_when_it_ends(
+    tmp_path: Path, ending: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Folder recovery is event-driven; native branch watching has dedicated coverage.
+    monkeypatch.setattr(
+        "chrys.app.tui.util.git_branch.GitBranchMonitor._start_observer", lambda _monitor, _target: None
+    )
     workspace, parent, replacement = _folders(tmp_path)
     bus = EventBus()
     engine = _Engine(bus, workspace)
@@ -397,13 +402,13 @@ async def test_resume_current_session_after_its_folder_moves(
             AgentLoadFinished,
             SessionRestored,
             WorkspaceUpdated,
-            WorkspaceChangeFinished,
+            SessionRestore,
         ) as events:
             await _submit(pilot, screen, "/resume")
             dialog = await _top_screen(pilot, ConfirmDialog)
             await _choose_folder(pilot, dialog, parent, replacement)
             await wait_for(
-                lambda: any(isinstance(event, SessionRestored | WorkspaceChangeFinished) for event in events),
+                lambda: any(isinstance(event, SessionRestore) and event.result is not None for event in events),
                 pilot=pilot,
                 description="resume reaches a terminal event",
             )

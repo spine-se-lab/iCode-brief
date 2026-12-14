@@ -9,15 +9,24 @@ import itertools
 import os
 import threading
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
+from acp import RequestError
 
 from chrys.app.acp import session_manager as session_manager_module
+from chrys.app.acp.server import ChrysAcpServer
 from chrys.app.acp.session_manager import AcpSessionError, ManagedSession
 from chrys.foundation.config.process_env import freeze_process_env
 from chrys.foundation.config.runtime_pointer import MODEL_POINTER_ENV, get_model_pointer
 from chrys.foundation.config.settings import Settings
-from chrys.foundation.config.settings_store import LoadedSettings, PersistResult, load_settings, persist
+from chrys.foundation.config.settings_store import (
+    LoadedSettings,
+    PersistResult,
+    load_settings,
+    persist,
+    trusted_idle_cleanup_days,
+)
 from chrys.foundation.config.spec import Source, specs_by_key
 from chrys.foundation.events.types import Warning
 from chrys.kernel import Message
@@ -66,6 +75,56 @@ def test_set_config_option_maps_empty_value_to_removal(monkeypatch: pytest.Monke
     assert _stored_setting(tmp_path, "ui.theme") is None
     # Legacy files are left untouched.
     assert env_path.read_text(encoding="utf-8") == env_original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", ["nord", None], ids=["write", "remove"])
+async def test_config_option_rejected_by_idle_cleanup_reports_the_blocking_setting(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, value: str | None
+) -> None:
+    _redirect_config_dir(monkeypatch, tmp_path)
+    freeze_process_env()
+    path = tmp_path / "settings.yaml"
+    original = b"ui: {theme: dark}\nmutations: {snapshot: {max_idle_days: 0, max_idle_days: 1}}\n"
+    path.write_bytes(original)
+    manager = _manager(str(tmp_path), _StaticListStore([]))
+    monkeypatch.setattr(session_manager_module, "ChrysSessionHost", _StartedHost)
+    session = await manager.new_session(cwd=str(tmp_path), mcp_servers=None)
+    server = ChrysAcpServer(manager, initial_vision=False)
+    reload_settings = AsyncMock()
+    send_runtime_update = AsyncMock()
+    monkeypatch.setattr(manager, "_reload_settings_locked", reload_settings)
+    monkeypatch.setattr(server, "_send_runtime_update", send_runtime_update)
+    settings_before = manager._loaded_settings
+    session_settings_before = session.host.engine.loaded_settings
+
+    rejected = persist({"mutations.snapshot.max_idle_days": 7})
+    assert not rejected.ok
+    request = {"sessionId": session.session_id, "key": "theme", "value": value}
+    with monkeypatch.context() as patch:
+        patch.setattr(session_manager_module, "persist", lambda *_args, **_kwargs: rejected)
+        with pytest.raises(RequestError) as error:
+            await server.ext_method("session/set_config_option", request)
+
+    assert error.value.code == -32602
+    detail = error.value.data["details"]
+    assert "theme" in detail
+    assert "mutations.snapshot.max_idle_days" in detail
+    assert "requires confirmation for idle backup cleanup" in detail
+    assert path.read_bytes() == original
+    assert manager._loaded_settings is settings_before
+    assert session.host.engine.loaded_settings is session_settings_before
+    reload_settings.assert_not_awaited()
+    send_runtime_update.assert_not_awaited()
+
+    # A real unrelated write can preserve the conflict rather than enabling cleanup.
+    result = await server.ext_method("session/set_config_option", request)
+    assert result["value"] == (value or "")
+    assert _stored_setting(tmp_path, "ui.theme") == value
+    assert trusted_idle_cleanup_days(load_settings()) == 0
+    assert path.read_text(encoding="utf-8").count("max_idle_days:") == 2
+    reload_settings.assert_awaited_once()
+    send_runtime_update.assert_awaited_once()
 
 
 def test_two_concurrent_config_writes_both_reach_the_base_settings(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
@@ -309,14 +368,14 @@ def test_a_config_read_cannot_land_between_a_write_and_its_republish(monkeypatch
     assert (options["theme"]["value"], options["theme"]["baseValue"]) == ("dark", "dark")
 
 
-def test_set_config_option_downgrades_bypass_approval_mode(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+def test_set_config_option_keeps_bypass_approval_mode(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     manager = _manager(None, _StaticListStore([]))
     _redirect_config_dir(monkeypatch, tmp_path)
 
     result = manager.set_config_option("default_approval_mode", "bypass")
 
-    assert _stored_setting(tmp_path, "approval.default_mode") == "auto"
-    assert result["value"] == "auto"
+    assert _stored_setting(tmp_path, "approval.default_mode") == "bypass"
+    assert result["value"] == "bypass"
     # No mirror: an environment copy would come back as the ENV layer and
     # outrank the document this just wrote.
     assert "CHRYS_DEFAULT_APPROVAL_MODE" not in os.environ
@@ -339,6 +398,16 @@ def test_auto_review_option_writes_user_setting(monkeypatch, tmp_path, key):
     assert _stored_setting(tmp_path, "approval.auto_review") == "formal"
     assert result["settingKey"] == "approval.auto_review"
     assert result["envKey"] == "CHRYS_APPROVAL_AUTO_REVIEW"
+
+
+@pytest.mark.parametrize("key", ["approval_allow_git_writes", "CHRYS_APPROVAL_ALLOW_GIT_WRITES"])
+def test_allow_git_writes_option_writes_user_setting(monkeypatch, tmp_path, key):
+    manager = _manager(None, _StaticListStore([]))
+    _redirect_config_dir(monkeypatch, tmp_path)
+    result = manager.set_config_option(key, False)
+    assert _stored_setting(tmp_path, "approval.allow_git_writes") is False
+    assert result["settingKey"] == "approval.allow_git_writes"
+    assert result["envKey"] == "CHRYS_APPROVAL_ALLOW_GIT_WRITES"
 
 
 def test_set_config_option_rejects_non_int_rollback_snapshots(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:

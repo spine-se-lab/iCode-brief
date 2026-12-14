@@ -38,7 +38,8 @@ from chrys.kernel import (
     in_internal_side_call,
     split_middleware,
 )
-from chrys.kernel.client import _PreparedRequestObserverClient
+from chrys.kernel.client import PreparedRequestObserver, _PreparedRequestObserverClient
+from chrys.kernel.context_delivery import ContextMessages
 from chrys.kernel.types import ChatResponse, ChatResponseUpdate, Content, Message, ResponseStream, UsageDetails
 from chrys.service.llm.observer import intermediate_text_signal, open_exchange
 
@@ -106,6 +107,7 @@ class _ModelCall(_PreparedRequestObserverClient):
         tokenizer: TokenizerProtocol | None = None,
         client_kwargs: Mapping[str, Any] | None = None,
         request_message_observer: Callable[[Sequence[Message]], None] | None = None,
+        prepared_request_observer: PreparedRequestObserver | None = None,
         **kwargs: Any,
     ) -> Any:
         # Every other keyword (``function_invocation_kwargs`` and whatever chat
@@ -121,6 +123,7 @@ class _ModelCall(_PreparedRequestObserverClient):
             tokenizer=tokenizer,
             client_kwargs=merged_client_kwargs,
             request_message_observer=request_message_observer,
+            prepared_request_observer=prepared_request_observer,
         )
 
 
@@ -146,6 +149,8 @@ class MockChatClient(BaseChatClient):
         middleware: Chrys chat/function middleware wired into the internal
             stack (chat → ``ChatMiddlewareLayer``, function → ``ToolLoopLayer``).
     """
+
+    SUPPORTS_CONTEXT_DELIVERY = True
 
     def __init__(
         self,
@@ -182,6 +187,7 @@ class MockChatClient(BaseChatClient):
         function_invocation_kwargs: Mapping[str, Any] | None = None,
         client_kwargs: Mapping[str, Any] | None = None,
         request_message_observer: Callable[[Sequence[Message]], None] | None = None,
+        prepared_request_observer: PreparedRequestObserver | None = None,
     ) -> Awaitable[ChatResponse[Any]]: ...
 
     @overload
@@ -196,6 +202,7 @@ class MockChatClient(BaseChatClient):
         function_invocation_kwargs: Mapping[str, Any] | None = None,
         client_kwargs: Mapping[str, Any] | None = None,
         request_message_observer: Callable[[Sequence[Message]], None] | None = None,
+        prepared_request_observer: PreparedRequestObserver | None = None,
     ) -> ResponseStream[ChatResponseUpdate, ChatResponse[Any]]: ...
 
     def get_response(
@@ -209,6 +216,7 @@ class MockChatClient(BaseChatClient):
         function_invocation_kwargs: Mapping[str, Any] | None = None,
         client_kwargs: Mapping[str, Any] | None = None,
         request_message_observer: Callable[[Sequence[Message]], None] | None = None,
+        prepared_request_observer: PreparedRequestObserver | None = None,
     ) -> Awaitable[ChatResponse[Any]] | ResponseStream[ChatResponseUpdate, ChatResponse[Any]]:
         """Route through the internal tool-loop stack (run-contract §3 shapes)."""
         result = self._tool_loop.get_response(
@@ -220,6 +228,7 @@ class MockChatClient(BaseChatClient):
             function_invocation_kwargs=function_invocation_kwargs,
             client_kwargs=client_kwargs,
             request_message_observer=request_message_observer,
+            prepared_request_observer=prepared_request_observer,
         )
         # ``ChatResponse``'s response-model parameter is erased at runtime;
         # the mock forwards the same ToolLoop result for every option shape.
@@ -291,6 +300,8 @@ class MockChatClient(BaseChatClient):
         # Loop-to-client trajectory handle; dropped as a real wire client does,
         # so mock-driven sessions record the same exchange facts as real ones.
         forwarded_trace = kwargs.pop(TRAJECTORY_EXCHANGE_KWARG, None)
+        if isinstance(messages, ContextMessages):
+            messages = messages.observe_encoding()
         self._call_history.append((list(messages), dict(options)))
 
         resp = self._next_response()
@@ -361,7 +372,8 @@ class MockChatClient(BaseChatClient):
         # Stream tool calls first (as a single chunk)
         if resp.tool_calls:
             tool_contents = [
-                Content.from_function_call(call_id, name, arguments=args) for name, call_id, args in resp.tool_calls
+                Content.from_function_call(call_id, name, arguments=args, additional_properties={"output_index": index})
+                for index, (name, call_id, args) in enumerate(resp.tool_calls)
             ]
             yield ChatResponseUpdate(
                 contents=tool_contents,

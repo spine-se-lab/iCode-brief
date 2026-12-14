@@ -32,6 +32,8 @@ from chrys.foundation.trajectory.event_types import EventType as TrajectoryEvent
 from chrys.foundation.trajectory.event_types import ModelRunEndReason, RetryMode, RetryReason
 from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.kernel import is_retry_boundary_update, resolve_storage_mode_and_handles, wire_progress_scope
+from chrys.kernel.context_delivery import STATE_KEY, Ledger
+from chrys.kernel.observation import observer_for
 from chrys.service.context.providers.history import PRE_OUTPUT_HISTORY_LEN_STATE_KEY
 
 if TYPE_CHECKING:
@@ -69,11 +71,17 @@ def has_live_continuation_token(run_kwargs: Mapping[str, object] | None) -> bool
     return is_string_keyed_dict(options) and options.get("continuation_token") is not None
 
 
-def drop_continuation_token(run_kwargs: AgentRunKwargs) -> None:
+def drop_continuation_token(
+    run_kwargs: AgentRunKwargs,
+    *,
+    session: AgentSession | None = None,
+) -> None:
     """Forget the retry-owned options' background response, so the next request starts a new one."""
     options = run_kwargs.get("options")
     if is_string_keyed_dict(options):
         options.pop("continuation_token", None)
+    if session is not None:
+        session.clear_response_continuation()
 
 
 def continuation_token_observer_for(run_kwargs: AgentRunKwargs) -> Callable[[Any], None]:
@@ -212,6 +220,7 @@ class StreamObserver(Protocol):
 
     async def on_update(self, update: AgentResponseUpdate) -> None: ...
     async def on_retry_boundary(self) -> None: ...
+    def retained_answer_segments(self) -> frozenset[str]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -346,6 +355,8 @@ class HistoryRollback:
             message_properties=snapshot_message_properties(messages),
             pre_output_history_len=history_state.get(PRE_OUTPUT_HISTORY_LEN_STATE_KEY),
             caller_state=self._snapshot_caller(),
+            service_prefix=self._session.service_prefix,
+            context_delivery=Ledger.load(history_state) if STATE_KEY in history_state else None,
         )
 
     def restore(self, snapshot: HistorySnapshot) -> None:
@@ -362,7 +373,12 @@ class HistoryRollback:
         history_state = self._history_state()
         restored_messages = list(snapshot.messages)
         history_state["messages"] = restored_messages
+        if snapshot.context_delivery is None:
+            history_state.pop(STATE_KEY, None)
+        else:
+            snapshot.context_delivery.save(history_state)
         self._session.service_session_id = snapshot.service_session_id or None
+        self._session.set_service_prefix(snapshot.service_prefix)
 
         # Undo compressed block additions from the rolled-back run.
         compressed: list = history_state.get("compressed_msgs", [])
@@ -375,6 +391,8 @@ class HistoryRollback:
             history_state[PRE_OUTPUT_HISTORY_LEN_STATE_KEY] = snapshot.pre_output_history_len
         restore_message_properties(restored_messages, snapshot.message_properties)
         self._restore_caller(snapshot.caller_state)
+        if observer := observer_for(self._session):
+            observer.rollback()
 
 
 class ModelRunTrace:
@@ -602,6 +620,10 @@ class AttemptRunner:
         self._blocking_call_timing = recipe.blocking_call_timing
         self._before_attempt = recipe.before_attempt
 
+    def retained_answer_segments(self) -> frozenset[str]:
+        observer = self._stream_observer() if self._stream_observer is not None else None
+        return observer.retained_answer_segments() if observer is not None else frozenset()
+
     async def run(
         self, message: list[Message], run_kwargs: AgentRunKwargs, *, stream: bool, service_side: bool
     ) -> AgentResponse[Any]:
@@ -644,14 +666,16 @@ class AttemptRunner:
         """Replay failed-call injections and discard every stale service handle."""
         raw_options = run_kwargs.get("options")
         options = raw_options if is_string_keyed_dict(raw_options) else {}
-        if options.get("continuation_token") is None and self._retry_participant is not None:
-            # A live token means the retry resumes the already-created
-            # background response: the create that consumed the injections
-            # succeeded, so the consumed transaction (and its retained-message
-            # mirror for the terminal weave) must stay intact.  Replaying here
-            # would strand the batch — polls skip consumption, then the
-            # terminal commit would destroy the held replay.
-            self._retry_participant.restore_for_retry()
+        if options.get("continuation_token") is None:
+            if self._retry_participant is not None:
+                # A live token means the retry resumes the already-created
+                # background response: the create that consumed the injections
+                # succeeded, so the consumed transaction (and its retained-message
+                # mirror for the terminal weave) must stay intact.  Replaying here
+                # would strand the batch — polls skip consumption, then the
+                # terminal commit would destroy the held replay.
+                self._retry_participant.restore_for_retry()
+            self._session.clear_response_continuation()
         self._session.service_session_id = None
         raw_client_kwargs = run_kwargs.get("client_kwargs")
         client_kwargs = raw_client_kwargs if is_string_keyed_dict(raw_client_kwargs) else {}

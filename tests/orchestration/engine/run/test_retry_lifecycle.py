@@ -25,6 +25,7 @@ from chrys.foundation.config.settings import Settings
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import AgentRuntimeDetails, RuntimeModelDetails, UserRetry
 from chrys.foundation.models.history_markers import HistoryMarkerKind
+from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.foundation.models.turns import UserMessageKind
 from chrys.foundation.models.workspace import Workspace
 from chrys.foundation.text.images import LoadedImage
@@ -124,6 +125,7 @@ async def on_user_retry(host: object, event: UserRetry) -> None:
 class _Executor:
     def __init__(self) -> None:
         self.conversation = self
+        self.origin = InvocationOrigin("turn", "", "retry-turn", None)
         self.user_messages: list[str] = []
         self.resume_texts: list[str] = []
         self.run_failed = False
@@ -137,10 +139,17 @@ class _Executor:
         self.input_properties: dict[str, object] | None = None
         self.trajectory_context = None
         self.opening_item_ids: list[str | None] = []
+        self.guidance_refs: tuple[str | None, ...] = ()
         self.reset_counter_calls: list[bool] = []
+
+    def finish_interrupted_context(self, *, retained: bool) -> None:
+        pass
 
     def set_opening_item_id(self, item_id: str | None) -> None:
         self.opening_item_ids.append(item_id)
+
+    def bind_guidance(self, turn_id: str, refs: list[str | None]) -> None:
+        self.guidance_refs = tuple(refs)
 
     def set_user_message(self, text: str) -> None:
         self.user_messages.append(text)
@@ -321,7 +330,7 @@ class _Host:
         self.current = make_current(loaded=SimpleNamespace(), manifest=make_manifest())
         self._current = self.current
         self.permits = _HostPermits()
-        self.session = SimpleNamespace(mark_surface=lambda: None)
+        self.session = SimpleNamespace(mark_surface=lambda: None, reserved_slash_names=frozenset())
         self._turn_state = make_turn_state()
         self._bus = EventBus()
         self.session.session_id = None
@@ -434,6 +443,8 @@ class TestRetryLifecycleApprovalContext:
         assert HistoryMarkerKind.INJECTED_KEY not in opener.additional_properties
         assert (note.text, note.additional_properties[HistoryMarkerKind.INJECTED_KEY]) == ("original request", True)
         assert read_analytics_item_id(note.additional_properties) == executor.opening_item_ids[-1] is not None
+        # This historical turn lacks a registered opener. The note alone cannot authorize a baseline.
+        assert executor.guidance_refs == (None, executor.opening_item_ids[-1])
         assert note.additional_properties.get(HistoryMarkerKind.SYSTEM_REMINDERS_KEY) == (reminders if sent else None)
 
     @pytest.mark.parametrize(

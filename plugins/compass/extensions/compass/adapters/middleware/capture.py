@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
+from chrys.extensions import ModelReply
 from chrys.foundation.models.invocations import InvocationOrigin
-from chrys.kernel import ChatResponse, ContextProvider, Message
-from chrys.kernel.middleware import ChatContext, ChatMiddleware
-from ...implementation.provenance import dump, sha
+from chrys.kernel import ContextProvider
+from chrys.kernel.middleware import ChatMiddleware
+from chrys.orchestration.invoker.origin import current_invocation_origin
+from chrys.service.extension_runtime import current_extension_scope
 
 if TYPE_CHECKING:
     from ..session.information import InformationInput
@@ -19,65 +20,84 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _statement(message: Message) -> str:
-    """R5 statement format: visible reply plus the first readable reasoning field.
+async def after_model(event: ModelReply) -> None:
+    """Only host-finalized, readable output contributes statements. Never infer evidence."""
+    if event.context.invocation_type != "turn":
+        return
+    from ..session.tool_session import tool_session
 
-    Some gateways mirror reasoning in text and JSON replay fields. Read one
-    representation, without decoding encrypted payloads or treating it as Evidence.
-    """
-    for content in message.contents:
-        if content.type != "text_reasoning":
-            continue
-        thought = content.text
-        if not thought:
-            try:
-                details = json.loads(content.protected_data or "null")
-            except ValueError:
-                continue
-            if isinstance(details, list):
-                details = "".join(
-                    item["text"] for item in details if isinstance(item, dict) and isinstance(item.get("text"), str)
-                )
-            thought = details if isinstance(details, str) else ""
-        if thought.strip():
-            return f"{message.text}\n[reasoning]\n{thought.strip()}".strip()
-    return message.text
-
-
-async def record_assistant_messages(
-    information: InformationInput, messages: Sequence[Message], origin: InvocationOrigin | None
-) -> None:
-    """Capture finalized replies and readable reasoning as statements, not tool Evidence."""
-    origin = information.check_origin(origin)
+    runtime = tool_session(event.context)
+    information = runtime.information
+    origin = information.check_origin(current_invocation_origin.get(), event.context)
+    thought = next((part.strip() for part in (*event.reasoning, *event.summaries) if part.strip()), "")
+    text = f"{event.text}\n[reasoning]\n{thought}".strip() if thought else event.text
+    if not text.strip():
+        return
     async with information.gate.lock:
         session = await information.gate.ready()
-        for message in messages:
-            if message.role != "assistant":
-                continue
-            text = _statement(message)
-            if not text.strip():
-                continue
-            # Provider IDs are not the host's tool-event IDs. Retain them in
-            # the identity, but do not manufacture a false Evidence linkage.
-            calls = [item.call_id for item in message.contents if item.type == "function_call"]
-            identity = message.message_id or sha(dump([text, calls]))
-            if session.record_assistant_reply(
-                message_id=f"icode:{origin.invocation_id}:{identity}",
+        if session.record_assistant_reply(
+            message_id=f"icode:{event.event_id}", text=text, order=len(session.statements.seen)
+        ):
+            information.gate.save()
+            information.record(
+                "assistant_reply",
+                origin,
+                message_id=event.event_id,
                 text=text,
-                order=len(session.statements.seen),
-            ):
-                information.record(
-                    "assistant_reply",
-                    origin,
-                    message_id=identity,
-                    text=text,
-                    provider_call_ids=calls,
-                )
-        information.gate.save()
+                provider_call_ids=[call.call_id for call in event.calls],
+            )
 
 
-class CompassLLMResponseCaptureMiddleware(ContextProvider, ChatMiddleware):
-    """Capture replies and readable reasoning without changing the main response."""
+class ConfirmedMaintenance(ChatMiddleware):
+    """Drain a confirmed batch outside the host's short, shared observation budget."""
+
+    def __init__(self, information: InformationInput) -> None:
+        self.information = information
+
+    async def process(self, context, call_next) -> None:
+        origin = current_invocation_origin.get()
+        info = self.information
+        if (
+            origin is not None
+            and origin.kind == "turn"
+            and origin.session_id == info.gate.session_id
+            and origin.invocation_id == info.maintenance_invocation
+            and not info.gate.closed
+            and (context.options or {}).get("continuation_token") is None
+        ):
+            info.maintenance_invocation = None
+            await maintain_confirmed(info, origin)
+        await call_next()
+
+
+async def maintain_confirmed(information: InformationInput, origin: InvocationOrigin) -> None:
+    # A tool or observer model expires when that callback returns. Obtain a fresh
+    # binding under the same host budget for this request, including on retry.
+    scope = current_extension_scope.get()
+    model = None
+    try:
+        if scope is not None and scope.models is not None:
+            model = scope.models.bind(origin.invocation_id, information.extension_id, "turn.compass_maintenance")
+        with information.gate.model.bind(model):
+            async with asyncio.timeout(240):
+                outcome = await information.gate.automatic_brief()
+        if outcome is not None:
+            logger.info(
+                "Compass automatic Brief maintained: reason=%s revision=%s processed=%s latest=%s",
+                outcome["reason"],
+                outcome["revision"],
+                outcome["processed_evidence_seq"],
+                outcome["latest_evidence_seq"],
+            )
+    except Exception as exc:  # noqa: BLE001 - Preserve the host request when optional maintenance fails.
+        logger.warning("Compass automatic maintenance failed (%s); evidence remains pending", type(exc).__name__)
+    finally:
+        if model is not None:
+            model.release()
+
+
+class CompassTurnProvider(ContextProvider):
+    """Keep turn-scoped instructions, optional tool transport and final maintenance."""
 
     def __init__(
         self,
@@ -97,15 +117,16 @@ class CompassLLMResponseCaptureMiddleware(ContextProvider, ChatMiddleware):
     async def before_run(self, *, agent, session, context, state) -> None:
         from .prompts import BRIEF_READING_GUIDE
 
+        context.extend_middleware("compass-confirmed-maintenance", ConfirmedMaintenance(self.information))
         context.extend_instructions(self.source_id, BRIEF_READING_GUIDE)
-        self.delivery.bind(agent)
         if self.delivery.mode == "tool":
             self.delivery.tool_identity.calls.clear()
             context.extend_middleware("compass-tool-delivery-identity", self.delivery.tool_identity)
-        context.extend_middleware("compass-brief-delivery", self.delivery)
-        context.extend_middleware(self.source_id, self)
+            context.extend_middleware("compass-brief-delivery", self.delivery)
 
     async def after_run(self, *, agent, session, context, state) -> None:
+        self.information.maintenance_invocation = None
+        self.information.comparison.flush()
         # The already registered ContextProvider receives completed turns. Never
         # run the main agent again or represent this persisted snapshot as delivery.
         try:
@@ -116,22 +137,3 @@ class CompassLLMResponseCaptureMiddleware(ContextProvider, ChatMiddleware):
                     logger.warning("Compass turn-end maintenance did not commit; pending evidence retained")
         except Exception as exc:
             logger.warning("Compass turn-end maintenance failed (%s)", type(exc).__name__)
-
-    async def process(self, context: ChatContext, call_next: Callable[[], Awaitable[None]]) -> None:
-        origin = self.origin()
-
-        async def capture(response: ChatResponse) -> ChatResponse:
-            try:
-                await record_assistant_messages(self.information, response.messages, origin)
-            except Exception as exc:
-                logger.warning(
-                    "Compass assistant statement capture failed (%s)",
-                    type(exc).__name__,
-                )
-            return response
-
-        if context.stream:
-            context.stream_result_hooks.append(capture)
-        await call_next()
-        if not context.stream and isinstance(context.result, ChatResponse):
-            await capture(context.result)

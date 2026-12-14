@@ -63,7 +63,7 @@ from tests.support.network_guard import (
     guarded_socket_connect,
 )
 from tests.support.quarantine import apply_quarantine_markers, enforce_quarantine_problem
-from tests.support.stall_diagnostics import StallSampler, start_stall_sampler_from_environment
+from tests.support.stall_diagnostics import StallSampler, TestPhase, start_stall_sampler_from_environment
 from tests.support.waiting import ENGINE_TURN_TIMEOUT
 
 if TYPE_CHECKING:
@@ -158,14 +158,18 @@ _textual_node_diet.apply_runtime_patch()
 def notification_driver(monkeypatch: pytest.MonkeyPatch) -> RecordingNotificationDriver:
     """Keep notification policy live, but never deliver to the developer's desktop.
 
-    Native-driver tests still exercise their own explicitly mocked OS commands.
     Acknowledging sound delivery also prevents NotificationService's bell fallback.
+    Native-driver tests stub the subprocess they exercise.
     """
-    from chrys.app.tui.notifications import service
+    from chrys.app.tui.notifications import drivers, service
     from tests.support.notifications import RecordingNotificationDriver
+
+    def refuse_native_subprocess(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("Stub the notification subprocess in this test")
 
     driver = RecordingNotificationDriver()
     monkeypatch.setattr(service, "default_notification_driver", lambda: driver)
+    monkeypatch.setattr(drivers, "managed_subprocess", refuse_native_subprocess)
     return driver
 
 
@@ -226,6 +230,12 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
     enforce_quarantine_problem(item)
 
 
+@pytest.hookimpl(specname="pytest_runtest_setup", wrapper=True)
+def pytest_sample_setup(item: pytest.Item):
+    with _sample_test_phase(item, "setup"):
+        return (yield)
+
+
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None):
     """Bracket setup, call, and teardown to detect residual env mutations."""
@@ -243,21 +253,34 @@ def pytest_runtest_protocol(item: pytest.Item, nextitem: pytest.Item | None):
 
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_call(item: pytest.Item):
-    """Give the stall sampler the call phase, so a long or failed one is reported with where its time went."""
+    with _sample_test_phase(item, "call"):
+        return (yield)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_teardown(item: pytest.Item):
+    with _sample_test_phase(item, "teardown"):
+        return (yield)
+
+
+@contextlib.contextmanager
+def _sample_test_phase(item: pytest.Item, when: TestPhase) -> Iterator[None]:
+    """Report a slow or failed phase with where its time went."""
     sampler = item.config.stash.get(_STALL_SAMPLER, None)
     if sampler is None:
-        return (yield)
-    sampler.begin_phase(item.nodeid)
+        yield
+        return
+    sampler.begin_phase(item.nodeid, when=when)
     try:
-        result = yield
+        yield
     except pytest.skip.Exception, pytest.xfail.Exception:
         sampler.end_phase(failed=False)
         raise
     except BaseException:
         sampler.end_phase(failed=True)
         raise
-    sampler.end_phase(failed=False)
-    return result
+    else:
+        sampler.end_phase(failed=False)
 
 
 _NETWORK_GUARD_PATCHER: pytest.StashKey[pytest.MonkeyPatch] = pytest.StashKey()
@@ -326,7 +349,7 @@ def pytest_configure(config: pytest.Config) -> None:
     config.stash[_NETWORK_GUARD_PATCHER] = patcher
 
     # CI sets ``CHRYS_TEST_STALL_DIAGNOSTICS`` (an unclassified name, so it survives the strip above):
-    # a slow or failed test then gets a report of where its call phase spent its time.
+    # a slow or failed test phase then gets a report of where it spent its time.
     sampler = start_stall_sampler_from_environment()
     if sampler is not None:
         config.stash[_STALL_SAMPLER] = sampler

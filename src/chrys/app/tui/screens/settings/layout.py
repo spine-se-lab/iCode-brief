@@ -39,8 +39,9 @@ _SECTION_DIAGNOSTICS = msg("tui.settings.section.diagnostics", fallback="Diagnos
 _SECTION_TELEMETRY = msg("tui.settings.section.telemetry", fallback="Telemetry")
 _SECTION_LOCATION = msg("tui.settings.section.location", fallback="Location")
 _SECTION_ROLLBACK = msg("tui.settings.section.rollback", fallback="Rollback")
+_SECTION_FILE_BACKUPS = msg("tui.settings.section.file_backups", fallback="File backups")
 _SECTION_DISPLAY = msg("tui.settings.section.display", fallback="Display preferences")
-_SECTION_WORKSPACE_NOTICE = msg("tui.settings.section.workspace_notice", fallback="Workspace notice")
+_SECTION_WORKSPACE_NOTICE = msg("tui.settings.section.workspace_notice", fallback="File changes")
 _SECTION_NOTIFICATIONS = msg("tui.settings.section.notifications", fallback="Notifications")
 _SECTION_FILE_SEARCH = msg("tui.settings.section.file_search", fallback="File search")
 _SECTION_IMAGES = msg("tui.settings.section.images", fallback="Images")
@@ -99,10 +100,7 @@ _HINT_LLM_CREDENTIAL_COMMAND_TTL_SECONDS = msg(
 )
 _HINT_APPROVAL_DEFAULT_MODE = msg(
     "tui.settings.hint.approval.default_mode",
-    fallback=(
-        "Approval mode at the next launch; /approval changes both the current session and this default. "
-        "/approval bypass applies to the current launch only and saves auto."
-    ),
+    fallback="Approval mode for the next launch. Use /approval to change both the current mode and this default.",
 )
 _HINT_APPROVAL_AUTO_REVIEW = msg(
     "tui.settings.hint.approval.auto_review",
@@ -117,6 +115,14 @@ _HINT_APPROVAL_TIMEOUT_SECONDS = msg(
     fallback=(
         "Seconds to wait for human approval in TUI and ACP; timeout rejects the call. "
         "Default 0 means no timeout. Restart to apply."
+    ),
+)
+_HINT_APPROVAL_ALLOW_GIT_WRITES = msg(
+    "tui.settings.hint.approval.allow_git_writes",
+    fallback=(
+        "Non-sensitive files inside a Git repository in the session's folders are written and edited "
+        "without approval. "
+        "When off, the current approval mode applies."
     ),
 )
 _HINT_APPROVAL_DEFER_WHILE_JUDGING = msg(
@@ -136,7 +142,7 @@ _HINT_WORKDIR_HOOKS_ENABLED = msg(
 )
 _HINT_WORKDIR_SKILLS_ENABLED = msg(
     "tui.settings.hint.workdir.skills_enabled",
-    fallback="Allow agents to load skills from .agents/skills in each session's primary working directory.",
+    fallback="Allow agents to load skills from .agents/skills in the working directory and the workspace's reference folders.",
 )
 HINT_WORKDIR_CONFIG_DORMANT = msg(
     "tui.settings.hint.workdir.config_dormant",
@@ -147,7 +153,7 @@ _HINT_LOG_RAW_HTTP_CAPTURE = msg(
     "tui.settings.hint.log.raw_http_capture",
     fallback=(
         "Writes raw model HTTP requests and responses in plain text to <session>/llm_raw_http.jsonl,"
-        " including sensitive data in the requests such as API keys."
+        " including prompts, model output, and any credentials in URLs, custom headers, or request bodies."
     ),
 )
 _HINT_OTEL_ENABLED = msg(
@@ -169,6 +175,15 @@ _HINT_STORAGE_SESSION_ROOT_DIR = msg(
 _HINT_ROLLBACK_SNAPSHOTS_KEEP = msg(
     "tui.settings.hint.rollback.snapshots_keep",
     fallback="Per-turn snapshots kept for /rollback; default {default}.",
+)
+_HINT_MUTATIONS_SNAPSHOT_MAX_IDLE_DAYS = msg(
+    "tui.settings.hint.mutations.snapshot.max_idle_days",
+    fallback=(
+        "Delete file backups of idle sessions at startup. "
+        "Conversations and turn /rollback stay intact, only file restore and diff previews are removed. "
+        "Cleanup requires an absolute session storage path and a sessions folder without a symlink or junction. "
+        "Default {default} disables."
+    ),
 )
 _HINT_SEARCH_RESPECT_GITIGNORE = msg(
     "tui.settings.hint.tools.search.respect_gitignore",
@@ -386,7 +401,9 @@ TABS: tuple[SettingsTab, ...] = (
                 _SECTION_APPROVAL,
                 (
                     SettingRowSpec("approval.default_mode", hint=_HINT_APPROVAL_DEFAULT_MODE),
+                    SettingRowSpec("approval.allow_git_writes", hint=_HINT_APPROVAL_ALLOW_GIT_WRITES),
                     SettingRowSpec("approval.auto_review", hint=_HINT_APPROVAL_AUTO_REVIEW),
+                    SettingRowSpec("approval.baseline_learning_interval_replies"),
                     SettingRowSpec("approval.timeout_seconds", hint=_HINT_APPROVAL_TIMEOUT_SECONDS),
                     SettingRowSpec("ui.approval.defer_while_judging", hint=_HINT_APPROVAL_DEFER_WHILE_JUDGING),
                 ),
@@ -442,6 +459,16 @@ TABS: tuple[SettingsTab, ...] = (
                     SettingRowSpec(
                         "rollback.snapshots_keep",
                         hint=_HINT_ROLLBACK_SNAPSHOTS_KEEP,
+                        hint_args=HintArgs.FIELD_DEFAULT,
+                    ),
+                ),
+            ),
+            SettingsSection(
+                _SECTION_FILE_BACKUPS,
+                (
+                    SettingRowSpec(
+                        "mutations.snapshot.max_idle_days",
+                        hint=_HINT_MUTATIONS_SNAPSHOT_MAX_IDLE_DAYS,
                         hint_args=HintArgs.FIELD_DEFAULT,
                     ),
                 ),
@@ -555,6 +582,11 @@ DEFERRED_KEYS: frozenset[str] = frozenset(
         "mutations.coordination.enabled",
         "mutations.parallel_implicit_tools",
         "workspace.change_notice.max_entries",
+        # Sandbox controls are not in the panel yet.
+        "sandbox.enabled",
+        "sandbox.url",
+        "sandbox.token",
+        "sandbox.network",
     }
 )
 

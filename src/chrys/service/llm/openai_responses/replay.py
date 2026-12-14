@@ -29,6 +29,7 @@ from chrys.kernel.compaction import (
     GROUP_KIND_KEY,
     group_annotation_signature,
 )
+from chrys.kernel.context_delivery import ContextMessages
 from chrys.kernel.exchanges import (
     TOOL_CALL_CONTENT_TYPES,
     TOOL_RESULT_CONTENT_TYPES,
@@ -135,6 +136,7 @@ def encode_input(
     service_side: bool,
     variant: ResponsesVariant,
     origin: ReasoningOrigin | None = None,
+    request_has_tools: bool = False,
 ) -> list[dict[str, Any]]:
     """Encode history as input items for the endpoint *origin*.
 
@@ -148,7 +150,8 @@ def encode_input(
         [ReplayPlan(group) for group in groups] if service_side else plan_groups(groups, variant=variant, origin=origin)
     )
     items: list[dict[str, Any]] = []
-    for _, batch in groupby(plans, key=_batch_key):
+    for _, batch_iter in groupby(plans, key=_batch_key):
+        batch = list(batch_iter)
         batch_items = [
             item
             for plan in batch
@@ -164,7 +167,81 @@ def encode_input(
             )
         ]
         items.extend(answer_apply_patch_calls(coalesce_pending_results(batch_items)))
+        if isinstance(messages, ContextMessages) and batch_items:
+            # Neutral slots do not change which user input governs native reasoning replay.
+            items.extend(messages.slots.get(id(batch[-1].group.messages[-1]), ()))
+    if variant.pad_trailing_reasoning and not service_side:
+        items = _pad_trailing_reasoning(items, request_has_tools=request_has_tools)
     return items
+
+
+def _pad_trailing_reasoning(items: list[dict[str, Any]], *, request_has_tools: bool) -> list[dict[str, Any]]:
+    """Ensure every trailing-turn assistant step begins with a non-empty ``reasoning_text``.
+
+    DeepSeek's Responses endpoint in thinking mode rejects any assistant step
+    after the last user message that lacks non-empty ``reasoning_text`` when
+    tools are in play (HTTP 400), including empty strings ``""``. Only the
+    trailing turn's wire items are padded so earlier completed turns are not
+    altered; ``*_output`` items mark step boundaries.
+    """
+    last_user_idx = next(
+        (
+            index
+            for index in range(len(items) - 1, -1, -1)
+            if items[index].get("type") == "message" and items[index].get("role") == "user"
+        ),
+        None,
+    )
+    if last_user_idx is None:
+        return items
+    trailing = items[last_user_idx + 1 :]
+    if not trailing:
+        return items
+    if not request_has_tools and not any(_is_tool_wire_item(item) for item in trailing):
+        return items
+
+    padded_trailing: list[dict[str, Any]] = []
+    inserted = False
+    step_has_reasoning = False
+    for item in trailing:
+        item_type = item.get("type")
+        if item_type == "reasoning":
+            if _has_non_empty_reasoning_text(item):
+                step_has_reasoning = True
+        elif isinstance(item_type, str) and item_type.endswith("_output"):
+            step_has_reasoning = False
+        elif _is_assistant_step_item(item) and not step_has_reasoning:
+            padded_trailing.append({"type": "reasoning", "content": [{"type": "reasoning_text", "text": " "}]})
+            step_has_reasoning = True
+            inserted = True
+        padded_trailing.append(item)
+    if not inserted:
+        return items
+    return [*items[: last_user_idx + 1], *padded_trailing]
+
+
+def _has_non_empty_reasoning_text(item: Mapping[str, Any]) -> bool:
+    content = item.get("content")
+    if not isinstance(content, list):
+        return False
+    return any(
+        isinstance(part, Mapping) and part.get("type") == "reasoning_text" and bool(part.get("text"))
+        for part in content
+    )
+
+
+def _is_tool_wire_item(item: Mapping[str, Any]) -> bool:
+    item_type = item.get("type")
+    if not isinstance(item_type, str):
+        return False
+    return item_type.endswith(("_call", "_output"))
+
+
+def _is_assistant_step_item(item: Mapping[str, Any]) -> bool:
+    item_type = item.get("type")
+    if item_type == "message":
+        return item.get("role") == "assistant"
+    return item_type is not None
 
 
 def _batch_key(plan: ReplayPlan) -> tuple[str, int]:

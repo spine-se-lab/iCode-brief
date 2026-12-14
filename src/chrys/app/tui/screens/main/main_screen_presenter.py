@@ -50,11 +50,14 @@ class MainScreenPresenter:
     def apply_retry_started(self, note_message_id: str | None, opening_item_id: str | None) -> None:
         self._view.apply_retry_started(note_message_id, opening_item_id)
 
+    async def clear_settled_status(self) -> None:
+        await self._view.clear_settled_status()
+
     def set_tool_info(self, trail: StatusTrail) -> None:
         self._view.set_tool_info(trail)
 
-    def show_status(self, text: StatusMessage) -> None:
-        self._view.show_status(text)
+    def show_status(self, text: StatusMessage, *, unless_resuming: bool = False) -> None:
+        self._view.show_status(text, unless_resuming=unless_resuming)
 
     def note_output_text(self, text: str) -> None:
         self._view.note_output_text(text)
@@ -160,6 +163,10 @@ class MainScreenPresenter:
     ) -> bool:
         return self._view.rewrite_restored_input(restore, text, references=references)
 
+    @property
+    def is_mounted(self) -> bool:
+        return self._view.is_mounted
+
     def unlock_input_keep_if_locked(self) -> None:
         self._view.unlock_input_keep_if_locked()
 
@@ -180,6 +187,9 @@ class MainScreenPresenter:
 
     async def add_error(self, message: str, *, action_label: MessageRef | str | None = ERROR_RETRY_ACTION) -> None:
         await self._view.add_error(message, action_label=action_label)
+
+    async def add_error_notice(self, message: str, *, action_label: MessageRef | str | None = None) -> None:
+        await self._view.add_error_notice(message, action_label=action_label)
 
     async def add_system(self, text: str, *, key: str | None = None) -> None:
         await self._view.add_system(text, key=key)

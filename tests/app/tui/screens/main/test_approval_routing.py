@@ -19,10 +19,10 @@ from chrys.foundation.events.types import (
     ApprovalAutoFulfillBlocked,
     ApprovalCancelled,
     ApprovalRequest,
+    ApprovalResponse,
     ApprovalReviewed,
     InvocationToolCallArgsUpdated,
 )
-from chrys.foundation.models.approval_reuse import ReuseChoice
 from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.foundation.tool_kinds import KIND_FILESYSTEM_WRITE, KIND_MCP
 from tests.support.tui_helpers import (
@@ -154,14 +154,8 @@ def _make_approval_handler(
     def _debug(event_type: str, detail: str = "") -> None:
         debug_log.append((event_type, detail))
 
-    def _handle_approval_response(
-        request_id: str,
-        approved: bool,
-        reason: str = "",
-        _modified_args: dict[str, object] | None = None,
-        _remember_choice: ReuseChoice = "",
-    ) -> None:
-        response_log.append((request_id, approved, reason))
+    def _handle_approval_response(response: ApprovalResponse) -> None:
+        response_log.append((response.request_id, response.approved, response.reason))
 
     def _run_worker(work, **_kwargs) -> SimpleNamespace:
         try:
@@ -210,6 +204,7 @@ def _make_request(
     tool_kind: str = "shell",
     args: dict | None = None,
     call_id: str = "",
+    may_fail_unasked: bool = False,
 ):
     return ApprovalRequest(
         request_id=request_id,
@@ -219,6 +214,7 @@ def _make_request(
         args=args or {"command": "ls"},
         judging=judging,
         caller_name="Explore Agent",
+        may_fail_unasked=may_fail_unasked,
     )
 
 
@@ -473,14 +469,8 @@ def test_auto_user_decision_marker_clears_when_response_worker_finishes(monkeypa
 
         response_worker = _Worker()
 
-        def _handle_approval_response(
-            request_id: str,
-            approved: bool,
-            reason: str = "",
-            _modified_args: dict[str, object] | None = None,
-            _remember_choice: ReuseChoice = "",
-        ) -> _Worker:
-            response_log.append((request_id, approved, reason))
+        def _handle_approval_response(response: ApprovalResponse) -> _Worker:
+            response_log.append((response.request_id, response.approved, response.reason))
             return response_worker
 
         app.screen._handle_approval_response = _handle_approval_response
@@ -626,12 +616,15 @@ def test_unappliable_filesystem_write_skips_approval_dialog(
                 judging=False,
                 tool_kind=KIND_FILESYSTEM_WRITE,
                 args=build_args(str(target)),
+                may_fail_unasked=True,
             )
         )
     )
 
     assert app.pushed == []
-    assert response_log == [("req-1", True, "")]
+    assert response_log == []
+    (response,) = handler._services.bus.published
+    assert (response.request_id, response.approved, response.no_preview) == ("req-1", False, True)
     assert len(handler._approval_queue) == 0
     assert target.read_text(encoding="utf-8") == existing_text
     assert any(expected_reason in detail for event, detail in debug_log if event == "ApprovalRequest")

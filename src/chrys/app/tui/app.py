@@ -15,6 +15,7 @@ import contextlib
 import inspect
 import logging
 import os
+from collections.abc import Callable
 from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
@@ -56,6 +57,8 @@ from chrys.app.tui.copy_messages import COPY_FAILED
 from chrys.app.tui.graphics.detect import ask_terminal
 from chrys.app.tui.i18n import LocaleController, render_str
 from chrys.app.tui.notifications import NotificationService, NotificationSettings
+from chrys.app.tui.session_lookup import SESSION_IN_USE, SESSION_NOT_FOUND, lookup_session
+from chrys.app.tui.session_takeover import TakeoverListener
 from chrys.app.tui.support.gc_freeze import (
     GC_FREEZE_ENABLED,
     GC_FREEZE_WATCHDOG_PERIOD_SECONDS,
@@ -98,6 +101,7 @@ from chrys.foundation.config.settings import (
 )
 from chrys.foundation.config.settings_store import LoadedSettings, SettingsHandle, load_settings
 from chrys.foundation.config.spec import SettingOrigin, Source
+from chrys.foundation.errors.display import with_display_hint
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import Error, Warning
 from chrys.foundation.i18n import Localizer, MessageRef, msg
@@ -128,20 +132,9 @@ _AGENT_STARTUP_FAILED_TITLE = msg(
     "tui.startup.title.agent_failed",
     fallback="Agent startup failed",
 )
-_SESSION_READ_FAILED = msg(
-    "tui.startup.session.read_failed",
-    fallback="Could not read session {session_id}: {error}",
-)
-_SESSION_NOT_FOUND = msg(
-    "tui.startup.session.not_found",
-    fallback="Session {session_id} was not found.",
-)
 _SESSION_RESTORE_FALLBACK = msg(
     "tui.startup.session.restore_fallback",
     fallback="Could not open session {session_id}.",
-)
-_SESSION_IN_USE = msg(
-    "tui.startup.session.in_use", fallback="Session {session_id} is open in another window or process."
 )
 _START_NEW = msg("tui.startup.session.start_new", fallback="Start new session")
 _RETRY = msg("tui.startup.session.retry", fallback="Retry")
@@ -168,6 +161,7 @@ _WORKSPACE_RESTART = msg(
     "tui.startup.workspace.restart",
     fallback="Restore the workspace's primary folder, then start again with --workspace.",
 )
+_SETTINGS_SAVE_FAILED = msg("tui.app.settings_save_failed", fallback="Saving settings failed: {reason}")
 _QUIT_HELP = msg("tui.app.quit_help", fallback="Press {key} to quit the app")
 _QUIT_HELP_TITLE = msg("tui.app.quit_help_title", fallback="Do you want to quit?")
 
@@ -265,6 +259,19 @@ def _reset_terminal_title_after_run() -> None:
     set_terminal_title_for_current_cwd()
 
 
+def _print_settings_save_failure(app: ChrysApp) -> None:
+    """Tell, where the user is now, a save failure the screen did not have the time to show."""
+    if app.settings_save_failure is None:
+        return
+
+    import sys
+
+    message = render_str(app.localizer, _SETTINGS_SAVE_FAILED.bind(reason=app.settings_save_failure))
+    with contextlib.suppress(OSError, ValueError):  # A closed terminal, or a closed stderr, shows nothing.
+        sys.stderr.write(f"{message}\n")
+        sys.stderr.flush()
+
+
 class ChrysApp(TuiVariableDefaultsMixin, App):
     """Textual application for Chrys."""
 
@@ -306,6 +313,7 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
         gc_freeze_enabled: bool | None = None,
         gc_freeze_measure_counts: bool = False,
         update_check: UpdateCheck | None = None,
+        idle_mutation_cleanup: Callable[[], None] | None = None,
         show_startup_loading: bool = False,
         terminal_report: TerminalReport | None = None,
     ) -> None:
@@ -317,6 +325,7 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
         self._startup_loading_indicator: ChrysLoadingIndicator | None = None
         self._bus = event_bus
         self._engine = engine
+        self._takeover_listener: TakeoverListener | None = None
         if settings_handle is not None and settings is not None and settings is not settings_handle.settings:
             error_message = "Pass either settings or settings_handle, not two different ones."
             raise ValueError(error_message)
@@ -376,11 +385,13 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
         # subsequent crashes append (so cascading teardown errors survive).
         self._crash_log_initialized = False
         self._startup_task: asyncio.Task[None] | None = None
+        self._idle_mutation_cleanup = idle_mutation_cleanup
         self._update_check = update_check
         self._update_check_task: asyncio.Task[None] | None = None
         self._left_behind_task: asyncio.Task[None] | None = None
         self._terminal_graphics: TerminalGraphics | None = None
         self._main_screen: MainScreen | None = None
+        self.settings_save_failure: str | MessageRef | None = None
         self._gc_freeze_watchdog: Timer | None = None
         self._gc_pointer_buttons_down: set[int] = set()
         self._gc_effective_theme = ""
@@ -502,7 +513,10 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
         # and after-turn hooks even after the UI has rendered its terminal.
         if isinstance(self._engine, AgentEngine) and self._engine.is_turn_lifecycle_active:
             return GcFreezeBlockReason.BACKEND_TURN_LIFECYCLE
-        if self._main_screen is None or self.screen is not self._main_screen:
+        # A watchdog tick can land after Textual removes the last screen,
+        # before on_unmount closes the coordinator. The screen property raises there.
+        screens = self.screen_stack
+        if self._main_screen is None or not screens or screens[-1] is not self._main_screen:
             return GcFreezeBlockReason.TOP_SCREEN
         return self._main_screen.gc_freeze_block_reason()
 
@@ -713,13 +727,15 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
         return await_remove
 
     async def on_event(self, event: textual_events.Event) -> None:
-        """Observe GC-relevant activity before Textual dispatches it."""
+        """Observe pointer gestures and GC activity before Textual dispatches input."""
         if not event.is_forwarded:
             if isinstance(event, textual_events.MouseDown) and event.button:
                 self._gc_pointer_buttons_down.add(event.button)
             elif isinstance(event, textual_events.MouseUp) and event.button:
                 self._gc_pointer_buttons_down.discard(event.button)
             elif isinstance(event, textual_events.MouseMove):
+                if event.button == 1 and event.screen_offset != self.mouse_position:
+                    self._discard_dragged_fold_click()
                 if event.button:
                     self._gc_pointer_buttons_down.add(event.button)
                     self._gc_freeze.note_input(occurred_at=event.time)
@@ -737,6 +753,21 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
                         requested_at=event.time,
                     )
         await super().on_event(event)
+
+    def _discard_dragged_fold_click(self) -> None:
+        origin = self._mouse_down_widget
+        if origin is None or not origin.is_attached or (press := self.screen._mouse_down_offset) is None:
+            return
+
+        from chrys.app.tui.widgets.chat.guide_fold import SameCellClick
+
+        if any(
+            isinstance(widget, SameCellClick) and widget.fold_click_at(origin, press)
+            for widget in origin.ancestors_with_self
+        ):
+            # Textual sends motion to the hovered widget, then can synthesize a click at the press target.
+            # Drop only that click. The screen still owns the drag selection.
+            self._mouse_down_widget = None
 
     @property
     def current_theme(self) -> Theme:
@@ -1095,8 +1126,45 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
                     yield Static(Text(TUI_LOGO.strip("\n")), id="startup-logo")
                 yield self._startup_loading_indicator
 
+    def enable_session_takeover(self) -> None:
+        """Only the native CLI owns its entire process; embedded apps never opt in."""
+        self._takeover_listener = TakeoverListener(
+            lambda: self._engine.session.guard.takeover_owner, self._takeover_idle, self._finish_takeover
+        )
+
+    def _takeover_idle(self) -> bool:
+        screen = self._main_screen
+        engine = self._engine
+        tasks = engine.session.background_tasks
+        return (
+            not self._exit
+            and not self._closing
+            and screen is not None
+            and self.screen is screen
+            and screen.idle_for_takeover()
+            and engine.session_id is not None
+            and engine.session.guard.owns(engine.session_id)
+            and not engine.session.shutting_down
+            and engine.session.pending_conversation_save is None
+            and not engine.permits.agent_loading
+            and not engine.side_questions_block_takeover
+            and not engine.execution_busy()
+            and engine.turns.turn_state.lease.workflow_start_refusal() is None
+            and not (tasks and tasks.running)
+        )
+
+    def _finish_takeover(self) -> None:
+        """Commit the native process exit before another input or session transition can run."""
+        self._engine.session.mark_closing()
+        self.exit()  # Unmount drains engine children, saves, and releases the active lock.
+
     async def on_mount(self) -> None:
         """Start the main screen after the optional loading shell paints."""
+        if self._takeover_listener is not None:
+            try:
+                self._engine.session.guard.takeover_port = await self._takeover_listener.start()
+            except OSError:
+                logger.debug("Session takeover unavailable", exc_info=True)
         open_clipboard(self)
         await self._program_status_reporter.subscribe()
         self._set_terminal_title_for_cwd()
@@ -1118,7 +1186,7 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
                 return
             # Importing is most of the wait; off the event loop, the loading dots keep moving.
             await asyncio.to_thread(import_module, "chrys.app.tui.screens.main")
-            if not self._startup_still_wanted():
+            if self.exiting:
                 return
             indicator = self._startup_loading_indicator
             if indicator is not None:
@@ -1185,8 +1253,11 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
     async def _start_engine_after_refresh(self, profile: AgentProfile, screen: MainScreen) -> None:
         """Let the main screen paint before agent construction imports its tools."""
         if await self._wait_for_startup_refresh():
-            await self._start_engine(profile, screen)
+            opened = await self._start_engine(profile, screen)
             await self._publish_startup_warnings()
+            # Only once the session asked for is open: cleanup must not prune its file backups.
+            if opened and self._idle_mutation_cleanup is not None:
+                self._idle_mutation_cleanup()
 
     async def _publish_startup_warnings(self, *, defer_migration_notice: bool = False) -> None:
         warnings, self._startup_warnings = self._startup_warnings, []
@@ -1207,12 +1278,13 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
         if not self.call_after_refresh(on_painted):
             return False
         await painted
-        return self._startup_still_wanted()
+        return not self.exiting
 
-    def _startup_still_wanted(self) -> bool:
-        """Whether deferred startup may go on: no exit requested and the pump still open."""
+    @property
+    def exiting(self) -> bool:
+        """Whether the app is ending: an exit was requested, or the pump is closing after a crash."""
         # exit() records its request before ExitApp closes the message pump.
-        return not self._exit and self.is_running and not self._closing
+        return self._exit or self._closing or not self.is_running
 
     async def _run_update_check(self, check: UpdateCheck, screen: MainScreen) -> None:
         # A check that fails in any way just leaves the welcome screen as it is.
@@ -1253,8 +1325,11 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
             await self._bus.publish(w)
         self._deferred_settings_warnings.clear()
 
-    async def _start_engine(self, profile: AgentProfile, screen: MainScreen) -> None:
-        """Start the backend without holding Textual's mount path."""
+    async def _start_engine(self, profile: AgentProfile, screen: MainScreen) -> bool:
+        """Start the backend without holding Textual's mount path.
+
+        Returns whether it started, with the session the launch asked for, if any.
+        """
         restoring_session = bool(self._startup_session_id)
         try:
             while self._startup_session_id:
@@ -1263,11 +1338,14 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
                 if problem is None:
                     self._startup_session_id = ""
                     self._deferred_settings_warnings.clear()
-                    return
+                    return True
                 screen.cancel_startup_session_restore()
                 screen.set_startup_agent_loading(True)
                 await self._engine.reset_after_failed_startup_restore()
-                if await self._choose_new_startup_session(screen, problem):
+                screen.set_startup_workspace_pending(False)
+                start_new = await self._choose_new_startup_session(screen, problem)
+                screen.set_startup_workspace_pending(True)
+                if start_new:
                     self._startup_session_id = ""
                     await self._flush_deferred_settings_warnings()
             if self._startup_workspace_id is None:
@@ -1279,37 +1357,32 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
                     workspace=Workspace.from_cwd(self._startup_workspace_cwd),
                     workspace_snapshot=self._startup_workspace_snapshot,
                 )
+            return not restoring_session
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            screen.set_startup_workspace_pending(False)
             if self._startup_workspace_id is not None:
                 display = workspace_error_display(exc)
                 message = render_str(self.localizer, display) if display is not None else str(exc)
                 if isinstance(exc, MissingWorkspacePrimary):
                     message = _workspace_restart_message(self.localizer, message, restoring_session=restoring_session)
                 self.exit(return_code=1, message=message)
-                return
+                return False
             if screen.is_startup_agent_loading():
                 screen.set_startup_agent_loading(False)
                 self._show_startup_failure(screen, exc)
             logger.exception("Engine startup failed")
+            return False
 
     async def _restore_startup_session(self, screen: MainScreen, selector: str) -> MessageRef | None:
-        from chrys.service.state.store import AmbiguousSessionIdError, StartupSessionInUseError
-
         workspace_start = self._startup_workspace_id is not None
         screen.set_startup_agent_loading(True)
-        try:
-            meta = await self._state_store.resolve_startup_session(selector, require_inactive=True)
-        except StartupSessionInUseError:
-            return _SESSION_IN_USE.bind(session_id=selector)
-        except AmbiguousSessionIdError as exc:
-            return exc.display_message or _SESSION_READ_FAILED.bind(session_id=selector, error=str(exc))
-        except Exception as exc:
-            logger.warning("Failed to read startup session %s", selector, exc_info=True)
-            return _SESSION_READ_FAILED.bind(session_id=selector, error=str(exc))
-        if meta is None:
-            return _SESSION_NOT_FOUND.bind(session_id=selector)
+        meta = await lookup_session(self._state_store, selector, require_inactive=True)
+        if isinstance(meta, MessageRef):
+            if workspace_start:
+                raise RuntimeError(render_str(self.localizer, meta))
+            return meta
         await self._dismiss_startup_load_dialog_before_restore(screen)
         try:
             outcome = (
@@ -1330,12 +1403,18 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
             return _SESSION_RESTORE_FAILED.bind(session_id=selector, error=str(exc))
         if outcome == "restored":
             return None
-        if isinstance(outcome, Error) and outcome.code == "session_in_use":
-            return _SESSION_IN_USE.bind(session_id=selector)
-        if isinstance(outcome, Error) and outcome.code == "session_not_found":
-            return _SESSION_NOT_FOUND.bind(session_id=selector)
+
+        def error_detail(error: Error) -> str:
+            return with_display_hint(
+                error.message if error.display_message is None else render_str(self.localizer, error.display_message),
+                render_str(self.localizer, error.display_hint) if error.display_hint is not None else None,
+                render=lambda message: render_str(self.localizer, message),
+            )
+
         if workspace_start:
             # --workspace never falls back to another folder or workspace: it exits.
+            if isinstance(outcome, Error):
+                raise RuntimeError(error_detail(outcome))
             if outcome == "declined":
                 status = render_str(self.localizer, _WORKSPACE_SESSION_RESTORE_DECLINED.bind())
                 restart = render_str(self.localizer, _WORKSPACE_SESSION_RESTORE_RESTART.bind())
@@ -1346,14 +1425,13 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
                     _WORKSPACE_SESSION_RESTORE_FAILED.bind(session_id=session_short_id(meta.session_id)),
                 )
             )
+        if isinstance(outcome, Error) and outcome.code == "session_in_use":
+            return SESSION_IN_USE.bind(session_id=selector)
+        if isinstance(outcome, Error) and outcome.code == "session_not_found":
+            return SESSION_NOT_FOUND.bind(session_id=selector)
         if isinstance(outcome, Error):
             # A workspace or settings error carries its own text; the startup message still names the session.
-            error = (
-                outcome.message
-                if outcome.display_message is None
-                else render_str(self.localizer, outcome.display_message)
-            )
-            return _SESSION_RESTORE_FAILED.bind(session_id=selector, error=error)
+            return _SESSION_RESTORE_FAILED.bind(session_id=selector, error=error_detail(outcome))
         return _SESSION_RESTORE_FALLBACK.bind(session_id=selector)
 
     async def _dismiss_startup_load_dialog_before_restore(self, screen: MainScreen) -> None:
@@ -1413,6 +1491,8 @@ class ChrysApp(TuiVariableDefaultsMixin, App):
 
     async def on_unmount(self) -> None:
         """Shutdown engine on exit."""
+        if self._takeover_listener is not None:
+            self._takeover_listener.close()
         stop_clipboard(self)
         try:
             # While the terminal can still be written (Unmount precedes the
@@ -1572,7 +1652,7 @@ def main(app_cls: type[ChrysApp] = ChrysApp) -> None:
     from chrys.app.update_check import for_this_copy
     from chrys.foundation.config.warnings import settings_warning_events
     from chrys.orchestration.engine.assembly import assemble_agent_engine
-    from chrys.orchestration.startup import bootstrap_runtime, configure_utf8_stdio
+    from chrys.orchestration.startup import bootstrap_runtime, configure_utf8_stdio, start_idle_mutation_cleanup
     from chrys.service.state.store import JsonFileStateStore
 
     configure_utf8_stdio()
@@ -1692,6 +1772,11 @@ def main(app_cls: type[ChrysApp] = ChrysApp) -> None:
             apply_saved_model_on_restore=not bool(args.model.strip()),
             session_title_updater=session_title_updater,
             update_check=for_this_copy(enabled=loaded.settings.update_check, served=running_under_textual_web_driver()),
+            idle_mutation_cleanup=lambda: start_idle_mutation_cleanup(
+                loaded,
+                state_store.sessions_root,
+                opened_identity=state_store.sessions_root_identity,
+            ),
             show_startup_loading=True,
             terminal_report=terminal_report,
         )
@@ -1699,6 +1784,8 @@ def main(app_cls: type[ChrysApp] = ChrysApp) -> None:
             # On Windows, the ProactorEventLoop shutdown can raise KeyboardInterrupt
             # from GetQueuedCompletionStatus when a pending signal races with asyncio
             # runner cleanup.  The app has already exited at this point — safe to suppress.
+            if isinstance(app, ChrysApp) and not running_under_textual_web_driver():
+                app.enable_session_takeover()
             with contextlib.suppress(KeyboardInterrupt):
                 app.run()
             if selected is not None and app.return_code:
@@ -1709,6 +1796,8 @@ def main(app_cls: type[ChrysApp] = ChrysApp) -> None:
             # race with cleanup, leaving mouse tracking, focus reports, or alt screen on.
             _restore_terminal_after_run(app)
             _reset_terminal_title_after_run()
+            if isinstance(app, ChrysApp):
+                _print_settings_save_failure(app)
     finally:
         stop_debug_logging(debug_log)
 

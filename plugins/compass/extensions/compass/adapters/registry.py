@@ -25,18 +25,17 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-
 from chrys.extensions import Extension
 
 MANIFEST = "icode.plugin.yaml"
 # Each point file's top-level keys; "host_wiring" marks a point iCode has no public seam for yet.
 POINT_KEYS = {
     "tools": ({"tools"}, set()),
-    "hooks": ({"after_tool"}, set()),
+    "hooks": ({"after_tool", "on_tool_result"}, set()),
     "contexts": ({"contexts"}, set()),
-    "lifecycle": ({"call"}, {"host_wiring"}),
+    "lifecycle": ({"call", "runtime"}, {"host_wiring"}),
     "model": ({"call"}, set()),
-    "middleware": ({"delivery", "capture"}, {"host_wiring"}),
+    "middleware": ({"delivery", "capture", "before_model", "after_model"}, {"host_wiring"}),
     "ui": ({"commands", "dispatch"}, {"host_wiring"}),
 }
 ADAPTERS = __package__
@@ -167,13 +166,18 @@ def load(root: Path) -> Entry:
         spec = _spec(value, f"after_tool[{index}]", frozenset({"timeout"}))
         extension.after_tool(**{k: spec[k] for k in ("timeout",) if k in spec})(resolve(spec["call"]))
 
+    factory = _spec(points["lifecycle"]["runtime"], "lifecycle.runtime")
+    extension.runtime(resolve(factory["call"]))
     middleware = points["middleware"]
+    extension.before_model(resolve(_spec(middleware["before_model"], "middleware.before_model")["call"]))
+    extension.after_model(resolve(_spec(middleware["after_model"], "middleware.after_model")["call"]))
     prepare = partial(
         resolve(points["lifecycle"]["call"]),
         model_factory=resolve(points["model"]["call"]),
         delivery_factory=resolve(_spec(middleware["delivery"], "middleware.delivery")["call"]),
         capture_factory=resolve(_spec(middleware["capture"], "middleware.capture")["call"]),
     )
+    extension.on_tool_result(resolve(_spec(points["hooks"]["on_tool_result"], "hooks.on_tool_result")["call"]))
     ui = points["ui"]
     return Entry(
         extension=extension,

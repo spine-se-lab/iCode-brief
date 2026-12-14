@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, ClassVar
 
 from textual.events import Click
 from textual.message import Message
+from textual.reactive import reactive
 from textual.widgets import Static
 
 from chrys.app.tui.i18n import render_str, widget_localizer
@@ -20,16 +21,18 @@ from chrys.app.tui.widgets.chat.fold_rows import (
     ToolTally,
     fit_fold_row,
     fold_row_styles,
+    render_resume_title,
 )
 from chrys.app.tui.widgets.chat.guide_fold import ProcessGuideMixin
 from chrys.app.tui.widgets.chat.messages import ThinkingMessage, folds_with_turn
 from chrys.app.tui.widgets.chat.process_visibility import ProcessMember
 from chrys.app.tui.widgets.chat.tool_call import ToolGroup
 from chrys.app.tui.widgets.chat.transcript_panel import note_fold
-from chrys.foundation.i18n import msg
+from chrys.foundation.i18n import MessageRef, msg
 
 if TYPE_CHECKING:
     from rich.text import Text
+    from textual.geometry import Size
     from textual.widget import Widget
 
 _CALLS = msg("tui.chat.process.tool_calls", fallback="{count} tool call: ", plural_fallback="{count} tool calls: ")
@@ -67,7 +70,7 @@ class ProcessBlock(ProcessGuideMixin, FoldGap, Static, can_focus=False):
 
     DEFAULT_CSS = """
     ProcessBlock {
-        height: 1;
+        height: auto;
         padding: 0 1 0 0;
         color: $text-muted;
         overflow: hidden;
@@ -83,6 +86,8 @@ class ProcessBlock(ProcessGuideMixin, FoldGap, Static, can_focus=False):
     }
     """
 
+    _resume_status = reactive[MessageRef | None](None, init=False)
+
     def __init__(self, members: list[ProcessMember], *, segment_index: int, tally: ToolTally) -> None:
         super().__init__()
         self.members = members
@@ -91,6 +96,10 @@ class ProcessBlock(ProcessGuideMixin, FoldGap, Static, can_focus=False):
         """What its tool groups' calls were, kept current as they change."""
         self.collapsed = False
         self.requested_collapsed = True
+
+    def _size_updated(self, size: Size, virtual_size: Size, container_size: Size, layout: bool = True) -> bool:
+        # This fixed-height header paints at the size its parent just gave it.
+        return super()._size_updated(size, virtual_size, container_size, layout=False)
 
     def focus_on_click(self) -> bool:
         """Keep transcript clicks in the composer, as tool and thinking headers do."""
@@ -102,6 +111,9 @@ class ProcessBlock(ProcessGuideMixin, FoldGap, Static, can_focus=False):
     def ends_folded(self) -> bool:
         # Its one row heads the rows it opens to: a gap parts the first of them from it.
         return True
+
+    def _content_rows(self, container: Size, viewport: Size, width: int) -> int:
+        return 1
 
     @property
     def tool_count(self) -> int:
@@ -120,7 +132,12 @@ class ProcessBlock(ProcessGuideMixin, FoldGap, Static, can_focus=False):
 
         A turn that made no calls reads ``▸ Activity``.
         """
+        if self.collapsed and self._resume_status is not None:
+            return render_resume_title(self, self._resume_status)
         return render_process_title(self, self.tally, collapsed=self.collapsed)
+
+    def set_resume_status(self, status: MessageRef | None) -> None:
+        self._resume_status = status
 
     def try_finalize_fold(self) -> None:
         """Apply the latest intent, including after the last interactive member finishes."""

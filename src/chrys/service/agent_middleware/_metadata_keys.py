@@ -26,9 +26,22 @@ _REJECTION_MESSAGE_KEY = "_rejection_message"
 _APPROVAL_MODIFIED_ARGS_KEY = "_approval_modified_args"
 """Metadata key carrying approval-edited tool arguments."""
 
+_SHELL_CAPTURE_KEY = "_chrys_shell_capture"
+"""Prepared file observations passed to the execution commit gate. Never persisted."""
+
 _HOOK_OPERATION_KEY = "_chrys_hook_operation"
 """Metadata key carrying the call's ``HookOperation``: the version ``before_tool_call`` hooks
 checked, which the innermost commit middleware takes before the tool runs. Never persisted."""
+
+_APPROVAL_ATTEMPT_KEY = "_chrys_approval_attempt"
+"""Metadata key carrying the call's live ``ApprovalAttempt`` from ``ApprovalMiddleware``
+to the innermost execution commit gate (``HookCommitMiddleware`` or ``SleepMiddleware``).
+Removed before the call leaves ``ApprovalMiddleware`` and never persisted."""
+
+_HOST_ASK_USER_EVIDENCE_KEY = "_chrys_host_ask_user_evidence"
+"""Private host-only channel carrying ``(AskUserEvidenceRecord, AskUserEvidenceRegistry | None)``
+from ``AskUserMiddleware`` to result-hook dispatch so hook/extension overrides are tracked
+without trusting tool-writable result metadata. Never persisted."""
 
 _HOOK_CONFIRMATION_KEY = "_hook_confirmation"
 """Metadata key set when a hook's ``ask`` stopped the call (the user did not approve, or nobody could be asked)."""

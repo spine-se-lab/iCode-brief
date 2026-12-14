@@ -5,19 +5,19 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING, ClassVar
 
-from textual import on
-from textual.app import App, ComposeResult
-from textual.containers import Vertical, VerticalScroll
-from textual.widgets import Button, Static
-
 from chrys.app.tui.binding_display import CLOSE_BINDING, localized_binding
 from chrys.app.tui.screens.dialogs.base import BaseDialog
 from chrys.app.tui.widgets.chrome.commands import SlashCommandDef
 from chrys.foundation.i18n import msg
 from chrys.foundation.i18n.formatting import format_message
 from chrys.service.extensions import EXTENSION_DATA_DIR_NAME
-from .commands import brief_history, maintain, status_snapshot
+from textual import on
+from textual.app import App, ComposeResult
+from textual.containers import Vertical, VerticalScroll
+from textual.widgets import Button, Static
+
 from ..session.tool_session import ToolCompass, command_session
+from .commands import brief_history, maintain, status_snapshot
 
 from .brief_text import brief_text
 from .status import CompassStatusDialog, literal, text
@@ -91,7 +91,9 @@ def dispatch(app: App, arg: str, *, engine: AgentEngine | None, session_id: str 
     directory = engine.session_dir
     runtime = command_session(directory / EXTENSION_DATA_DIR_NAME / "compass" if directory else None, engine.session_id)
     if runtime is None:
-        app.notify(text(_UNAVAILABLE), severity="warning")
+        profile = engine.agent_profile
+        enabled = profile is not None and "compass" in profile.extensions
+        app.notify(text(_NO_TASK if enabled else _UNAVAILABLE), severity="warning")
         return
     if arg == "status":
         app.push_screen(

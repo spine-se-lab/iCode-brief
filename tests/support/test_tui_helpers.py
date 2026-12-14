@@ -79,12 +79,12 @@ def test_fake_carrying_a_removed_field_is_refused(
 
 def test_fake_part_of_the_wrong_type_is_refused() -> None:
     with pytest.raises(TypeError, match="_state is object, not MainScreenState"):
-        main_screen_parts(SimpleNamespace(_state=object()))
+        main_screen_parts(SimpleNamespace(is_mounted=True, _state=object()))
 
 
 def test_handlers_built_on_one_fake_share_its_parts() -> None:
     state = MainScreenState()
-    screen = SimpleNamespace(_state=state)
+    screen = SimpleNamespace(is_mounted=True, _state=state)
 
     backend = make_backend_handler(screen)
     services = screen._services
@@ -133,7 +133,9 @@ def test_screen_setter_writes_the_state_then_calls_the_fakes_setter(
     state = MainScreenState()
     services = MainScreenServices(bus=EventBus())
     seen: list[tuple[object, object]] = []
-    screen = SimpleNamespace(**{f"_{name}": lambda received: seen.append((received, read(state, services)))})
+    screen = SimpleNamespace(
+        is_mounted=True, **{f"_{name}": lambda received: seen.append((received, read(state, services)))}
+    )
 
     getattr(ScreenSetters(screen, state, services), name)(value)
 
@@ -148,6 +150,7 @@ def test_handler_setters_call_the_fakes_setter() -> None:
         return lambda value: seen.append((name, value, read()))
 
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=state,
         _set_restoring_session=recorder("restoring", lambda: state.session.restoring_session),
         _set_creating_new_session=recorder("creating", lambda: state.session.creating_new_session),
@@ -178,3 +181,55 @@ def test_suggestion_screen_refuses_a_removed_field() -> None:
     with pytest.raises(TypeError, match="_agent_running"):
         screen._agent_running = True  # type: ignore[attr-defined]
     assert screen.state.run.agent_running is True
+
+
+async def test_workspace_read_settler_waits_for_a_read_requested_during_one(tmp_path, monkeypatch):
+    """A refresh asked for while a read runs becomes one more read; the settler waits for it too."""
+    import asyncio
+
+    from chrys.app.tui.theme import TuiVariableDefaultsMixin
+    from chrys.app.tui.widgets.sidebar.workspaces import WorkspacePanel
+    from chrys.service.state.store import JsonFileStateStore
+    from chrys.service.workspaces.registry import WorkspaceRegistry
+    from tests.support.async_tasks import running_task
+    from tests.support.tui_helpers import WidgetApp, settle_workspace_page_reads
+    from tests.support.waiting import wait_for
+
+    registry = WorkspaceRegistry(tmp_path / "workspaces.json")
+    store = JsonFileStateStore(tmp_path / "sessions", workspace_registry=registry)
+    original = store.open_session_listing
+    started: list[asyncio.Event] = [asyncio.Event(), asyncio.Event()]
+    releases: list[asyncio.Event] = [asyncio.Event(), asyncio.Event()]
+    reads = 0
+
+    async def gated(*, kind, repair=True):
+        nonlocal reads
+        index = min(reads, 1)
+        reads += 1
+        started[index].set()
+        await releases[index].wait()
+        return await original(kind=kind, repair=repair)
+
+    monkeypatch.setattr(store, "open_session_listing", gated)
+    panel = WorkspacePanel()
+
+    class WorkspaceReadApp(TuiVariableDefaultsMixin, WidgetApp):
+        pass
+
+    async with WorkspaceReadApp(lambda: panel).run_test() as pilot:
+        panel.set_session(None, store, "current", "", registry=registry)
+        await wait_for(started[0].is_set, pilot=pilot)
+        # Refreshes asked for during a read become one more read after it.
+        panel.refresh_sessions()
+        panel.refresh_sessions()
+        panel.refresh_sessions()
+        async with running_task(settle_workspace_page_reads(panel)) as task:
+            try:
+                releases[0].set()
+                await wait_for(started[1].is_set, pilot=pilot)
+                assert not task.done()
+            finally:
+                releases[0].set()
+                releases[1].set()
+            await task
+        assert reads == 2

@@ -34,6 +34,7 @@ from chrys.foundation.events.types import (
 )
 from chrys.foundation.i18n import DisplayBlock
 from chrys.foundation.models.history_markers import HistoryMarkerKind
+from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.foundation.models.workspace import Workspace
 from chrys.foundation.trajectory.event_types import EventType
 from chrys.kernel import Content, Message
@@ -176,6 +177,7 @@ class _Bus:
 class _Executor:
     def __init__(self) -> None:
         self.conversation = self
+        self.origin = InvocationOrigin("turn", "", "vision-turn", None)
         self.user_message = ""
         self.run_calls: list[tuple[list[Any], Any]] = []
         self.run_failed = False
@@ -188,11 +190,18 @@ class _Executor:
         self.input_properties: dict[str, object] | None = None
         self.trajectory_context = None
         self.opening_item_ids: list[str | None] = []
+        self.guidance_refs: tuple[str | None, ...] = ()
         self.reset_counter_calls: list[bool] = []
         self.run_side_effect: Callable[[], Any] | None = None
 
+    def finish_interrupted_context(self, *, retained: bool) -> None:
+        pass
+
     def set_opening_item_id(self, item_id: str | None) -> None:
         self.opening_item_ids.append(item_id)
+
+    def bind_guidance(self, turn_id: str, refs: list[str | None]) -> None:
+        self.guidance_refs = tuple(refs)
 
     def set_user_message(self, text: str) -> None:
         self.user_message = text
@@ -385,7 +394,7 @@ class _Host:
         )
         self._current = self.current
         self.permits = _HostPermits()
-        self.session = SimpleNamespace(mark_surface=lambda: None)
+        self.session = SimpleNamespace(mark_surface=lambda: None, reserved_slash_names=frozenset())
         self._bus = _Bus()
         self.session.session_id = "session-1"
         self.session.workspace = Workspace(primary_cwd=str(tmp_path))
@@ -760,6 +769,7 @@ async def test_run_and_save_writes_rollback_snapshot_off_event_loop_before_execu
     assert len(host.rollback_snapshot_threads) == 1
     assert host.rollback_snapshot_threads[0] is not loop_thread
     assert host.rollback_snapshot_before_executor == [True]
+    assert host.current.loaded.bindings.guidance_refs == (host.current.loaded.bindings.opening_item_ids[-1],)
     assert len(host.current.loaded.bindings.run_calls) == 1
 
 

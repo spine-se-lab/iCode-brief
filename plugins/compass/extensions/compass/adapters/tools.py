@@ -12,6 +12,7 @@ import json
 from typing import Annotated
 
 from chrys.extensions import ToolContext
+
 from ..implementation.provenance import dump
 
 from .session.tool_session import tool_session
@@ -36,7 +37,9 @@ async def inspect_compass_brief(
     Read-only: no extraction or maintenance call. ID and file lookups are instant; a question makes
     one short search call that only selects which records to show.
     """
-    return await tool_session(ctx).inspect(refs)
+    runtime = tool_session(ctx)
+    with runtime.model.bind(ctx.model):
+        return await runtime.inspect(refs)
 
 
 async def update_compass_requirements(ctx: ToolContext) -> str:
@@ -53,7 +56,8 @@ async def update_compass_requirements(ctx: ToolContext) -> str:
     unchanged. Existing claims and evidence are preserved.
     """
     runtime = tool_session(ctx)
-    await runtime.update_requirements()
+    with runtime.model.bind(ctx.model):
+        await runtime.update_requirements()
     delivery = "before_next_model_request" if runtime.gate.pending_brief() else "already_in_request"
     return dump({"outcome": "requirements_ready", "delivery": delivery})
 
@@ -68,7 +72,8 @@ async def update_compass_brief(ctx: ToolContext) -> str:
     evidence reuse the current Brief. Historical failed checks remain available through inspect_compass_brief(["failure_review"]) and the final review tool. Initialization alone does not force maintenance.
     """
     runtime = tool_session(ctx)
-    outcome = json.loads(await runtime.update_brief())
+    with runtime.model.bind(ctx.model):
+        outcome = json.loads(await runtime.update_brief())
     # Maintenance health and the durable delivery queue are independent.
     if runtime.gate.pending_brief():
         delivery = "before_next_model_request"
@@ -91,4 +96,6 @@ async def review_compass_brief(ctx: ToolContext) -> str:
     call review once more; state an item's ID and reason in the final answer only if its check cannot be run; this tool does not certify completion or block submission.
     Reuse an unchanged review; call again only after relevant changes or new evidence.
     """
-    return await tool_session(ctx).review_brief()
+    runtime = tool_session(ctx)
+    with runtime.model.bind(ctx.model):
+        return await runtime.review_brief()

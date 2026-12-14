@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Iterable, Mapping
 from typing import Any
@@ -146,18 +147,65 @@ async def test_settings_queue_reports_each_successful_write(monkeypatch: pytest.
     assert [result.written for result in written] == [{"ui.theme": "dark"}, {"session.title.auto": False}]
 
 
-async def test_settings_queue_flush_can_surface_an_environmental_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_settings_queue_flush_surfaces_an_environmental_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     failures: list[Exception] = []
     recorder = _Recorder(raises=RuntimeError("locked"))
     queue = _queue(monkeypatch, recorder, notify_failure=failures.append, save_delay_seconds=60)
 
-    queue.schedule({"ui.theme": "dark"})
-    await queue.flush()
-    assert failures == []
-
     queue.schedule({"ui.theme": "light"})
-    await queue.flush(notify_on_failure=True)
+    await queue.flush()
     assert [str(exc) for exc in failures] == ["locked"]
+
+
+async def test_immediate_write_commits_the_pending_batch_before_later_edits(monkeypatch: pytest.MonkeyPatch) -> None:
+    recorder = _Recorder()
+    receipts: list[str] = []
+    key = "approval.default_mode"
+    queue = _queue(monkeypatch, recorder, on_written=lambda result: receipts.append(result.written[key]))
+
+    queue.schedule({key: "manual"})
+    await queue.persist_immediately({key: "bypass"})
+    queue.schedule({key: "auto"})
+    assert await queue.flush()
+    assert receipts == ["manual", "bypass", "auto"]
+
+
+async def test_flush_joins_an_immediate_write_after_the_debounce_ends(monkeypatch: pytest.MonkeyPatch) -> None:
+    from threading import Event
+
+    from tests.support.waiting import DEFAULT_WAIT_TIMEOUT
+
+    recorder = _Recorder()
+    queue = _queue(monkeypatch, recorder)
+    key = "approval.default_mode"
+
+    release = Event()
+    committed = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def hold_receipt(values, **kwargs):
+        result = recorder.persist(values, **kwargs)
+        if values[key] == "bypass":
+            loop.call_soon_threadsafe(committed.set)
+            assert release.wait(DEFAULT_WAIT_TIMEOUT)
+        return result
+
+    monkeypatch.setattr(settings_persistence, "persist", hold_receipt)
+
+    queue.schedule({key: "manual"})
+    debounce = queue.save_task
+    assert debounce is not None
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(queue.persist_immediately({key: "bypass"}), eager_start=True)
+        await debounce
+        await asyncio.wait_for(committed.wait(), DEFAULT_WAIT_TIMEOUT)
+        flush = tasks.create_task(queue.flush(), eager_start=True)
+        try:
+            assert not flush.done()
+        finally:
+            release.set()
+    assert flush.result() is True
+    assert [values[key] for values, _, _ in recorder.calls] == ["manual", "bypass"]
 
 
 async def test_settings_queue_an_empty_schedule_is_inert(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -169,3 +217,46 @@ async def test_settings_queue_an_empty_schedule_is_inert(monkeypatch: pytest.Mon
 
     assert queue.save_task is None
     assert recorder.calls == []
+
+
+@pytest.mark.parametrize(
+    "key,value", [("mutations.snapshot.max_idle_days", 30), ("storage.session_root_dir", "/new-root")]
+)
+@pytest.mark.parametrize("confirmed", [False, True])
+async def test_cleanup_confirmation_batch_reaches_store_guard(
+    monkeypatch: pytest.MonkeyPatch, key: str, value: Any, confirmed: bool
+) -> None:
+    calls: list[tuple[tuple[int, str] | None, bool]] = []
+    receipts: list[PersistResult | None] = []
+
+    def record(values, *, remove=(), lock_timeout=None, confirmed_idle_cleanup=None, review_unavailable_cleanup=False):
+        calls.append((confirmed_idle_cleanup, review_unavailable_cleanup))
+        return PersistResult(written=dict(values), rejected={})
+
+    queue = _queue(monkeypatch, _Recorder())
+    monkeypatch.setattr(settings_persistence, "persist", record)
+    policy = (30, "/new-root") if confirmed else None
+    queue.schedule_cleanup_edit({key: value}, receipts.append, confirmed=policy)
+    assert await queue.flush()
+    assert calls == [(policy, True)]
+    assert receipts == [PersistResult(written={key: value}, rejected={})]
+
+
+async def test_pending_cleanup_policy_cannot_authorize_another_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[dict[str, Any], object]] = []
+
+    def record(values, *, remove=(), lock_timeout=None, confirmed_idle_cleanup=None, review_unavailable_cleanup=False):
+        calls.append((dict(values), confirmed_idle_cleanup))
+        return PersistResult(written=dict(values), rejected={})
+
+    queue = _queue(monkeypatch, _Recorder())
+    monkeypatch.setattr(settings_persistence, "persist", record)
+    queue.schedule_cleanup_edit({"mutations.snapshot.max_idle_days": 7}, lambda _receipt: None, confirmed=(7, "/A"))
+    queue.schedule_cleanup_edit({"storage.session_root_dir": "/B"}, lambda _receipt: None)
+    queue.schedule({"ui.theme": "nord"})
+    assert await queue.flush()
+    assert calls == [
+        ({"mutations.snapshot.max_idle_days": 7}, (7, "/A")),
+        ({"storage.session_root_dir": "/B"}, None),
+        ({"ui.theme": "nord"}, None),
+    ]

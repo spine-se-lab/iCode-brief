@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from textual.containers import VerticalGroup, VerticalScroll
 from textual.pilot import Pilot
-from textual.widgets import Button, Checkbox, Input, Select, Static, TabbedContent
+from textual.widgets import Button, Checkbox, ContentSwitcher, Input, Select, Static, TabbedContent, Tabs
 from textual.widgets._select import SelectOverlay
 
 import chrys.app.tui.screens.settings.dialog as dialog_module
@@ -20,8 +20,12 @@ from chrys.app.tui.screens.settings.dialog import pane_id
 from chrys.app.tui.screens.settings.layout import tab_by_id
 from chrys.app.tui.screens.settings.panes.notifications import NotificationsPane
 from chrys.app.tui.screens.settings.rows import SettingRow
-from chrys.foundation.config.settings import Settings
+from chrys.app.tui.widgets.tab_overflow import OverflowTabbedContent, TabOverflowMark
+from chrys.foundation.config.settings import Settings, default_session_root_dir
+from chrys.foundation.config.settings_store import load_settings, persist
 from chrys.foundation.config.spec import SettingOrigin, Source
+from chrys.foundation.config.user_settings import user_settings_path
+from chrys.foundation.i18n import DisplayPath
 from chrys.foundation.i18n.formatting import format_message
 from tests.app.tui.screens.settings.support import ROW_COUNT, Host, StubPorts, env_origin, wait_for_every_tab
 from tests.support.tui_helpers import click_when_settled
@@ -83,7 +87,7 @@ async def test_mounting_the_dialog_writes_nothing_and_focuses_a_control() -> Non
         assert ports.notification_ports.saved == []
         assert isinstance(dialog.focused, Select)
         rows = dialog.rows()
-        assert len(rows) == ROW_COUNT == 38
+        assert len(rows) == ROW_COUNT == 41
         assert all(row.spec.key != "trajectory.verify_commands" for row in rows)
         assert dialog.query_one(TabbedContent).active == pane_id(GENERAL_TAB_ID)
 
@@ -417,6 +421,19 @@ async def test_input_rows_commit_through_the_field_coercer(
             assert field.value == displayed, typed
 
 
+async def test_baseline_interval_input_commits_to_the_live_writer() -> None:
+    ports = StubPorts()
+    async with Host().run_test(size=(100, 40)) as pilot:
+        dialog = await _open(pilot, ports, initial_tab="safety")
+        row = _rows(dialog)["approval.baseline_learning_interval_replies"]
+        field = row.query_one(Input)
+        for value in (3, 0):
+            field.value = str(value)
+            row.commit_pending()
+            await pilot.pause()
+            assert ports.live[-1] == ("approval.baseline_learning_interval_replies", value)
+
+
 @pytest.mark.asyncio
 async def test_closing_commits_a_pending_input_edit_then_tells_the_ports() -> None:
     ports = StubPorts()
@@ -564,6 +581,77 @@ async def test_locale_refresh_repaints_tabs_sections_rows_and_status_in_place() 
         )
         assert notifications_enabled.label.plain == "启用通知"
         assert ports.live == [] and ports.persisted == []
+
+
+@pytest.mark.asyncio
+async def test_a_wide_dialog_keeps_every_tab_without_marks_or_margins() -> None:
+    ports = StubPorts()
+    app = Host()
+    async with app.run_test(size=(100, 40)) as pilot:
+        dialog = await _open(pilot, ports)
+        tabbed = dialog.query_one(OverflowTabbedContent)
+        tabs = tabbed.query_one(Tabs)
+        strip = tabs.query_one("#tabs-scroll")
+        marks = list(tabbed.query(TabOverflowMark))
+        await pilot.pause()
+
+        assert len(marks) == 2 and not any(mark.shown for mark in marks)
+        assert strip.styles.margin == (0, 0, 0, 0)
+        assert strip.virtual_size.width <= strip.container_size.width
+        pane = tabbed.query_one(ContentSwitcher)
+        assert pane.region.width == tabbed.content_region.width
+        assert pane.region.x == tabbed.content_region.x
+
+
+@pytest.mark.asyncio
+async def test_switching_the_locale_remeasures_the_tab_strip() -> None:
+    controller = LocaleController(Settings())
+    ports = StubPorts()
+    app = Host(controller)
+    async with app.run_test(size=(56, 40)) as pilot:
+        dialog = SettingsDialog(ports, locale_controller=controller)
+        await app.push_screen(dialog)
+        await wait_for_every_tab(dialog, pilot)
+        tabbed = dialog.query_one(OverflowTabbedContent)
+        tabs = tabbed.query_one(Tabs)
+        strip = tabs.query_one("#tabs-scroll")
+        marks = {mark.direction: mark for mark in tabbed.query(TabOverflowMark)}
+
+        # English labels do not fit the narrow dialog; the strip reports the hidden right-hand tabs.
+        await wait_for(
+            lambda: marks["right"].shown and strip.max_scroll_x > 0,
+            pilot=pilot,
+            description="the English tab strip overflows",
+        )
+        assert not marks["left"].shown
+
+        # Chinese labels are shorter and fit: nothing hides, and the margin the mark reserved goes away.
+        controller.switch_locale("zh-Hans")
+        await wait_for(
+            lambda: str(tabs.query("Tab").first().label) == "通用" and not marks["right"].shown,
+            pilot=pilot,
+            description="the shorter Chinese labels fit",
+        )
+        assert not marks["left"].shown
+        assert strip.styles.margin == (0, 0, 0, 0)
+        assert strip.virtual_size.width <= strip.container_size.width
+        assert [tab.label_text for tab in tabs.query("Tab")] == [
+            "通用",
+            "模型与智能体",
+            "安全管控",
+            "会话",
+            "工具",
+            "通知",
+        ]
+
+        # Switching back overflows again, again without any manual synchronisation.
+        controller.switch_locale("en")
+        await wait_for(
+            lambda: str(tabs.query("Tab").first().label) == "General" and marks["right"].shown,
+            pilot=pilot,
+            description="the English labels overflow again",
+        )
+        assert strip.max_scroll_x > 0
 
 
 @pytest.mark.asyncio
@@ -894,3 +982,203 @@ def test_the_credential_refresh_interval_moved_from_the_models_tab_to_the_safety
 
     assert "llm.credential_command.ttl_seconds" in keys("safety")
     assert "llm.credential_command.ttl_seconds" not in keys("models")
+
+
+@pytest.mark.asyncio
+async def test_closing_with_unconfirmed_dangerous_idle_days_discards_and_dismisses_cleanly() -> None:
+    ports = StubPorts(settings=Settings(mutation_snapshot_max_idle_days=0))
+    app = Host()
+    async with app.run_test(size=(100, 44)) as pilot:
+        dialog = await _open(pilot, ports, initial_tab="sessions")
+        field = _rows(dialog)["mutations.snapshot.max_idle_days"].query_one(Input)
+        field.focus()
+        await wait_for(lambda: dialog.focused is field, pilot=pilot, description="idle days input focus")
+        field.value = "30"
+        await pilot.press("escape")
+        await wait_for(lambda: app.screen is not dialog, pilot=pilot, description="settings dialog dismissed")
+        assert ports.confirms == []
+        assert ports.persisted == []
+
+
+@pytest.mark.asyncio
+async def test_confirmed_idle_cleanup_edit_passes_confirmation_to_persistence(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CHRYS_SESSION_ROOT_DIR", raising=False)
+    ports = StubPorts(settings=Settings(mutation_snapshot_max_idle_days=0))
+    app = Host()
+    async with app.run_test(size=(100, 44)) as pilot:
+        dialog = await _open(pilot, ports, initial_tab="sessions")
+        row = _rows(dialog)["mutations.snapshot.max_idle_days"]
+        row.query_one(Input).value = "30"
+        row.commit_pending()
+        await pilot.pause()
+        assert ports.persisted == [{"mutations.snapshot.max_idle_days": 30}]
+        expected_target = str((default_session_root_dir() / "sessions").resolve())
+        assert ports.confirmed_idle_cleanup == [(30, expected_target)]
+        assert ports.confirm_default_cancel == [True]
+        assert len(ports.confirms) == 1
+        assert dict(ports.confirms[0].args)["days"] == 30
+        assert dict(ports.confirms[0].args)["path"] == DisplayPath(expected_target)
+        assert "sessions idle for more than 30 days" in format_message(ports.confirms[0])
+
+
+@pytest.mark.asyncio
+async def test_dotted_yaml_and_env_dual_roots_produce_persistable_confirmation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from chrys.foundation.config.process_env import freeze_process_env
+
+    yaml_root, env_root = tmp_path / "yaml-root", tmp_path / "env-root"
+    yaml_root.mkdir()
+    env_root.mkdir()
+    settings_file = user_settings_path()
+    settings_file.parent.mkdir(parents=True, exist_ok=True)
+    settings_file.write_text(f"storage.session_root_dir: '{yaml_root}'\n", encoding="utf-8")
+    monkeypatch.setenv("CHRYS_SESSION_ROOT_DIR", str(env_root))
+    freeze_process_env()
+
+    loaded = load_settings()
+    ports = StubPorts(settings=loaded.settings)
+    ports.handle.install(loaded)
+    app = Host()
+    async with app.run_test(size=(100, 44)) as pilot:
+        dialog = await _open(pilot, ports, initial_tab="sessions")
+        row = _rows(dialog)["mutations.snapshot.max_idle_days"]
+        row.query_one(Input).value = "7"
+        row.commit_pending()
+        await pilot.pause()
+        assert ports.confirm_default_cancel == [True]
+        confirmed = ports.confirmed_idle_cleanup[0]
+        assert persist({"mutations.snapshot.max_idle_days": 7}, confirmed_idle_cleanup=confirmed).ok
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change_root", [False, True], ids=["enable-cleanup", "move-root"])
+async def test_relative_session_root_confirmation_explains_cleanup_is_unavailable(
+    change_root: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CHRYS_SESSION_ROOT_DIR", raising=False)
+    settings = (
+        Settings(mutation_snapshot_max_idle_days=30) if change_root else Settings(session_root_dir="./relative-storage")
+    )
+    assert persist(
+        {"mutations.snapshot.max_idle_days": 30} if change_root else {"storage.session_root_dir": "./relative-storage"},
+        confirmed_idle_cleanup=(30, str((default_session_root_dir() / "sessions").resolve())),
+    ).ok
+    ports = StubPorts(settings=settings)
+    ports.confirm_answer = False
+    app = Host()
+    async with app.run_test(size=(100, 44)) as pilot:
+        dialog = await _open(pilot, ports, initial_tab="sessions")
+        key = "storage.session_root_dir" if change_root else "mutations.snapshot.max_idle_days"
+        row = _rows(dialog)[key]
+        row.query_one(Input).value = "./relative-storage" if change_root else "30"
+        row.commit_pending()
+        assert len(ports.confirms) == 1
+        assert "requires a usable absolute session storage path" in format_message(ports.confirms[0])
+        assert ports.confirm_default_cancel == [True]
+        assert ports.persisted == []
+
+
+@pytest.mark.asyncio
+async def test_idle_cleanup_confirm_defaults_to_cancel_in_narrow_viewport() -> None:
+    from chrys.app.tui.screens.dialogs.confirm import ConfirmDialog
+    from chrys.app.tui.screens.settings.rows import _CONFIRM_MUTATIONS_IDLE_CLEANUP
+
+    outcomes: list[bool] = []
+    app = Host()
+    async with app.run_test(size=(40, 12)) as pilot:
+        message = _CONFIRM_MUTATIONS_IDLE_CLEANUP.bind(
+            app="iCode",
+            days=7,
+            path="/very/long/mounted/volume/path/to/custom/storage/sessions",
+        )
+        app.push_screen(ConfirmDialog(message=message, default_cancel=True), outcomes.append)
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert outcomes == [False]
+
+
+@pytest.mark.asyncio
+async def test_root_change_with_cleanup_enabled_uses_existing_confirmation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CHRYS_SESSION_ROOT_DIR", raising=False)
+    target = str((default_session_root_dir() / "sessions").resolve())
+    assert persist({"mutations.snapshot.max_idle_days": 30}, confirmed_idle_cleanup=(30, target)).ok
+    ports = StubPorts(settings=Settings(mutation_snapshot_max_idle_days=30))
+    ports.confirm_answer = False
+    app = Host()
+    async with app.run_test(size=(100, 44)) as pilot:
+        dialog = await _open(pilot, ports, initial_tab="sessions")
+        row = _rows(dialog)["storage.session_root_dir"]
+        row.query_one(Input).value = str(tmp_path)
+        row.commit_pending()
+        assert len(ports.confirms) == 1
+        assert dict(ports.confirms[0].args)["days"] == 30
+        assert dict(ports.confirms[0].args)["path"] == DisplayPath(tmp_path / "sessions")
+        assert ports.persisted == []
+        ports.confirm_answer = True
+        row.query_one(Input).value = str(tmp_path)
+        row.commit_pending()
+        assert ports.persisted == [{"storage.session_root_dir": str(tmp_path)}]
+        assert ports.confirmed_idle_cleanup == [(30, str((tmp_path / "sessions").resolve()))]
+
+
+@pytest.mark.parametrize(
+    ("env_days", "yaml_days", "expected_days"),
+    [("0", 30, 30), ("30", 7, 7), (None, 7, 30)],
+    ids=["environment-disabled", "file-shorter-than-environment", "repair-duplicate"],
+)
+async def test_idle_cleanup_confirmation_matches_the_actual_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, env_days: str | None, yaml_days: int, expected_days: int
+) -> None:
+    from chrys.foundation.config.process_env import freeze_process_env
+
+    monkeypatch.delenv("CHRYS_SESSION_ROOT_DIR", raising=False)
+    old_root = tmp_path / "old"
+    new_root = tmp_path / "new"
+    new_root.mkdir()
+    settings_path = user_settings_path()
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    previous = f"storage.session_root_dir: '{old_root.as_posix()}'\n"
+    previous += "mutations:\n  snapshot:\n"
+    if env_days is None:
+        previous += "    max_idle_days: 0\n"
+    else:
+        monkeypatch.setenv("CHRYS_MUTATION_SNAPSHOT_MAX_IDLE_DAYS", env_days)
+    previous += f"    max_idle_days: {yaml_days}\n"
+    settings_path.write_text(previous, encoding="utf-8")
+    freeze_process_env()
+
+    loaded = load_settings()
+    assert loaded.file_values == {}
+    ports = StubPorts(loaded.settings)
+    ports.handle.install(loaded)
+    app = Host()
+    async with app.run_test(size=(100, 44)) as pilot:
+        dialog = await _open(pilot, ports, initial_tab="sessions")
+        key = "storage.session_root_dir" if env_days is not None else "mutations.snapshot.max_idle_days"
+        row = _rows(dialog)[key]
+        field = row.query_one(Input)
+        new_value = str(new_root) if env_days is not None else "30"
+
+        ports.confirm_answer = False
+        field.value = new_value
+        row.commit_pending()
+        assert ports.confirm_default_cancel == [True]
+        assert ports.persisted == []
+        assert settings_path.read_text(encoding="utf-8") == previous
+
+        ports.confirm_answer = True
+        field.value = new_value
+        row.commit_pending()
+        target = new_root if env_days is not None else old_root
+        assert dict(ports.confirms[-1].args)["days"] == expected_days
+        assert dict(ports.confirms[-1].args)["path"] == DisplayPath(target.resolve() / "sessions")
+        if env_days == "30":
+            assert "as few as 7 idle days" in format_message(ports.confirms[-1])
+        assert persist(ports.persisted[-1], confirmed_idle_cleanup=ports.confirmed_idle_cleanup[-1]).ok
+        updated = settings_path.read_text(encoding="utf-8")
+        assert updated != previous
+        assert updated.count("max_idle_days:") == 1

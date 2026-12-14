@@ -57,6 +57,7 @@ from chrys.orchestration.session_host import (
     HeadlessRunResult,
     SessionNotFoundError,
 )
+from chrys.service.profiles.file_scan import ProfileDirScan
 from chrys.service.profiles.models.schema import ModelProfile
 from chrys.service.state.store import SESSION_ID_AMBIGUOUS
 from tests.support.streams import FailingTextStream
@@ -80,11 +81,11 @@ class FakeHost:
 
     def __init__(self, **kwargs) -> None:
         self.kwargs = kwargs
-        self.shutdown_called = False
-        self.started = False
+        self.shutdown_called = self.started = False
         self.session_id = "session-1"
         self.model_profile_pinned = False
         self.event_bus = EventBus()
+        self.sessions_root, self.sessions_root_identity = Path("host-sessions"), (1, 2)
         self.engine = SimpleNamespace(
             pin_model_profile=lambda: setattr(self, "model_profile_pinned", True),
             loaded_settings=type(self).restored_loaded or LoadedSettings(settings=Settings(), provenance={}),
@@ -134,6 +135,14 @@ class FakeModelRegistry:
     def load_all(self) -> int:
         return len(self.profiles)
 
+    def read_profiles(self, directory: Path | None = None) -> tuple[Path, ProfileDirScan[ModelProfile]]:
+        """Every stand-in profile is a file that loads; ``profiles`` is what the CLI lists."""
+        scan = ProfileDirScan[ModelProfile](loaded=[(Path(f"{profile.id}.yaml"), profile) for profile in self.profiles])
+        return directory or Path("."), scan
+
+    def install_profiles(self, directory: Path, profiles: ProfileDirScan[ModelProfile]) -> int:
+        return len(self.profiles)
+
     def get(self, profile_id: str) -> ModelProfile | None:
         for profile in self.profiles:
             if profile.id == profile_id:
@@ -147,9 +156,9 @@ class FakeModelRegistry:
 def _patch_host(monkeypatch: pytest.MonkeyPatch) -> None:
     FakeHost.instances.clear()
     FakeHost.restored_loaded = None
-    FakeHost.run_events = []
-    FakeHost.start_events = []
+    FakeHost.run_events, FakeHost.start_events = [], []
     monkeypatch.setattr(run_cli, "ChrysSessionHost", FakeHost)
+    monkeypatch.setattr(run_cli, "start_idle_mutation_cleanup", lambda *_args, **_kwargs: None)
 
 
 def _patch_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1699,9 +1708,13 @@ def test_classified_headless_error_says_what_went_wrong_with_the_raw_detail(
         "The device running iCode doesn't seem to have a network connection. Check it first."
     )
     assert human["en"] == human["zh-Hans"] == (1, "", f"Error: {english}\n{detail_line}")
-    # Machine output keeps the raw text alone.
+    # Machine output keeps the raw diagnostic and the English repair hint.
     assert machine["en"][2] == machine["zh-Hans"][2]
-    assert json.loads(machine["en"][2]) == {"error": "Connection error.", "code": code, "session_id": "session-1"}
+    assert json.loads(machine["en"][2]) == {
+        "error": "Connection error. The device running iCode doesn't seem to have a network connection. Check it first.",
+        "code": code,
+        "session_id": "session-1",
+    }
 
 
 def test_legacy_headless_error_stays_english_and_sanitizes_detail_across_locales(

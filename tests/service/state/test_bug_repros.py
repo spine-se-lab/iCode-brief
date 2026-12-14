@@ -6,9 +6,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from pathlib import Path
-from unittest.mock import create_autospec
+from unittest.mock import create_autospec, patch
 
 import pytest
 
@@ -86,8 +87,9 @@ def test_active_session_guard_writes_owner_and_releases_lock(
         assert "cwd" not in owner
 
         assert contender.ensure(long_session_id) is False
+        parent = f", parent={owner['parent_name']}" if owner.get("parent_name") else ""
         assert contender.conflict_message(long_session_id) == (
-            f"Session '40d9a0483e08' is already open in another {APP_DISPLAY_NAME} instance (pid={os.getpid()})."
+            f"Session '40d9a0483e08' is already open in another {APP_DISPLAY_NAME} instance (pid={os.getpid()}{parent})."
         )
 
         guard.release()
@@ -367,15 +369,16 @@ async def test_session_restore_refuses_session_active_in_another_instance(tmp_pa
     await bus.subscribe(Error, collect_error)
     engine = assemble_agent_engine(bus, settings=Settings(), state_store=store)
     try:
-        await engine.on_session_restore(SessionRestore(session_id="busy"))
+        await engine.on_session_restore(transition_command := SessionRestore(session_id="busy"))
     finally:
         held.release()
         await engine.shutdown()
 
-    assert [e.code for e in errors] == ["session_in_use"]
-    assert "pid=12345" in errors[0].message
-    assert "host=" not in errors[0].message
-    assert "cwd=" not in errors[0].message
+    assert errors == []
+    assert transition_command.result.error.code == "session_in_use"
+    assert "pid=12345" in transition_command.result.error.message
+    assert "host=" not in transition_command.result.error.message
+    assert "cwd=" not in transition_command.result.error.message
     assert engine.session.session_id is None
 
 
@@ -404,57 +407,24 @@ async def test_session_restore_active_lock_conflict_fails_fast(tmp_path: Path) -
     await bus.subscribe(Error, collect_error)
     engine = assemble_agent_engine(bus, settings=Settings(), state_store=store)
     try:
-        with earlier_tests_heap_frozen():
-            start = time.monotonic()
-            await engine.on_session_restore(SessionRestore(session_id="busy"))
-            elapsed = time.monotonic() - start
+        assert not store.active_owner_path("busy").exists()
+        with (
+            patch.object(store, "load_session", wraps=store.load_session) as load_session,
+            patch.object(store, "load_chat_for_restore", wraps=store.load_chat_for_restore) as load_chat,
+        ):
+            with earlier_tests_heap_frozen():
+                start = time.monotonic()
+                await engine.on_session_restore(transition_command := SessionRestore(session_id="busy"))
+                elapsed = time.monotonic() - start
+            load_session.assert_not_called()
+            load_chat.assert_not_called()
     finally:
         held.release()
         await engine.shutdown()
 
-    assert [e.code for e in errors] == ["session_in_use"]
+    assert errors == []
+    assert transition_command.result.error.code == "session_in_use"
     assert elapsed < 1.0
-    assert engine.session.session_id is None
-
-
-@pytest.mark.asyncio
-async def test_session_restore_checks_active_lock_before_loading(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, engine_services
-) -> None:
-    """Restore must not load or heal a session owned by another live process."""
-    store = JsonFileStateStore(tmp_path)
-    await store.save_session(
-        "busy",
-        {
-            "messages": [Message("user", ["hello"])],
-            "compressed_msgs": [],
-        },
-        agent_profile="test",
-    )
-
-    held = FileLock(store.active_lock_path("busy"), timeout=1.0)
-    held.acquire()
-
-    bus = EventBus()
-    errors: list[Error] = []
-
-    async def collect_error(event: Error) -> None:
-        errors.append(event)
-
-    async def fail_load_session(session_id: str) -> object:
-        raise AssertionError(f"load_session should not run for active session {session_id}")
-
-    await bus.subscribe(Error, collect_error)
-    engine = assemble_agent_engine(bus, settings=Settings(), state_store=store)
-    monkeypatch.setattr(engine_services(engine).persistence, "load_session", fail_load_session)
-
-    try:
-        await engine.on_session_restore(SessionRestore(session_id="busy"))
-    finally:
-        held.release()
-        await engine.shutdown()
-
-    assert [e.code for e in errors] == ["session_in_use"]
     assert engine.session.session_id is None
 
 
@@ -484,8 +454,10 @@ async def test_session_restore_releases_target_lock_when_setup_fails(
 
     monkeypatch.setattr(engine_services(engine).persistence, "load_chat_for_restore", fail_load_chat_for_restore)
 
-    with pytest.raises(RuntimeError, match="checkpoint read failed"):
-        await engine.on_session_restore(SessionRestore(session_id="target"))
+    await engine.on_session_restore(transition_command := SessionRestore(session_id="target"))
+    assert transition_command.result is not None
+    assert transition_command.result.error is not None
+    assert re.search("checkpoint read failed", transition_command.result.error.message)
 
     assert not store.active_owner_path("target").exists()
     with FileLock(store.active_lock_path("target"), timeout=1.0):

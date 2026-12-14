@@ -43,8 +43,12 @@ from chrys.extensions import Extension, ToolContext, ToolError, TurnContext
 from chrys.foundation.branding import APP_DISPLAY_NAME
 from chrys.foundation.events.types import RuntimeExtensionDetails, Warning
 from chrys.foundation.i18n import msg
+from chrys.foundation.models.invocations import current_invocation_origin
 from chrys.foundation.platform import get_platform
 from chrys.foundation.tool_kinds import EXTENSION_ID_PATTERN, extension_kind
+from chrys.service.extension_callbacks import extension_callback
+from chrys.service.extension_model import model_context
+from chrys.service.extension_runtime import BoundRuntime
 
 if TYPE_CHECKING:
     from chrys.extensions import ContextDeclaration, ToolDeclaration, ToolHookDeclaration
@@ -284,8 +288,8 @@ class BoundToolHook:
 
     extension_id: str
     declaration: ToolHookDeclaration
-    context: ToolContext
-    """The ``ToolCall.context`` it gets: its own extension's folders, whichever tool is called."""
+    tool_context: Callable[[], ToolContext]
+    """Snapshot the current invocation with this extension's folders for one hook call."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -296,6 +300,7 @@ class BoundExtension:
     contexts: list[BoundContext]
     before_tool_hooks: list[BoundToolHook]
     after_tool_hooks: list[BoundToolHook]
+    runtime: BoundRuntime | None = None
 
     @property
     def details(self) -> RuntimeExtensionDetails:
@@ -311,23 +316,45 @@ class BoundExtension:
 def bind_extension(extension_id: str, extension: Extension, build: ToolBuild) -> BoundExtension:
     """Everything the extension declares, bound for one agent build."""
     fields = _context_fields(extension_id, build)
-    hook_context = ToolContext(**fields)
+    runtime = None
+    factory = extension.runtime_factory
+    if factory is not None or extension.observers:
+        runtime = BoundRuntime(
+            extension_id,
+            factory,
+            context=ToolContext(**fields),
+            observers=extension.observers,
+            required=bool(extension.before_tool_hooks or extension.after_tool_hooks),
+            tool_names=tuple(tool.name for tool in extension.tools),
+        )
+
+    def invocation_fields() -> dict[str, Any]:
+        origin = current_invocation_origin.get()
+        return {
+            **fields,
+            "runtime": runtime.instance() if runtime is not None else None,
+            "invocation_type": origin.kind if origin else None,
+            "invocation_id": origin.invocation_id if origin else None,
+        }
 
     def turn_context(prompt: str) -> TurnContext:
-        return TurnContext(prompt=prompt, **fields)
+        return TurnContext(prompt=prompt, **invocation_fields())
 
-    tool_context = partial(ToolContext, **fields)
+    def tool_context() -> ToolContext:
+        return ToolContext(**invocation_fields())
+
     return BoundExtension(
+        runtime=runtime,
         tools=[_bind(extension_id, declaration, tool_context, build.session_dir) for declaration in extension.tools],
         contexts=[
             BoundContext(extension_id, declaration, build.agent_name, build.session_id or None, turn_context)
             for declaration in extension.contexts
         ],
         before_tool_hooks=[
-            BoundToolHook(extension_id, declaration, hook_context) for declaration in extension.before_tool_hooks
+            BoundToolHook(extension_id, declaration, tool_context) for declaration in extension.before_tool_hooks
         ],
         after_tool_hooks=[
-            BoundToolHook(extension_id, declaration, hook_context) for declaration in extension.after_tool_hooks
+            BoundToolHook(extension_id, declaration, tool_context) for declaration in extension.after_tool_hooks
         ],
     )
 
@@ -354,6 +381,7 @@ def _context_fields(extension_id: str, build: ToolBuild) -> dict[str, Any]:
         "cwd": folders[0],
         "workspace_dirs": folders,
         "agent_name": build.agent_name,
+        "caller_name": build.caller_name if build.caller_name is not None else build.agent_name,
         "session_id": build.session_id or None,
         "_data_dir": partial(_private_dir, get_platform().config_dir / EXTENSION_DATA_DIR_NAME / extension_id),
         "_session_data_dir": (
@@ -394,10 +422,14 @@ def _bind(
     budget = declaration.max_result_tokens
 
     async def call(**arguments: Any) -> str:
-        if context_parameter is not None:
-            arguments[context_parameter] = context()
         try:
-            result = await func(**arguments)
+            with extension_callback():
+                if context_parameter is None:
+                    result = await func(**arguments)
+                else:
+                    with model_context(context(), extension_id, "tool") as ctx:
+                        arguments[context_parameter] = ctx
+                        result = await func(**arguments)
         except ToolError as exc:
             text = tool_error(str(exc.code) or "tool_error", str(exc.message))
         else:

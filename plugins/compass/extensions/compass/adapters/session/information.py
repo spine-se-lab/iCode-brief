@@ -2,7 +2,7 @@
 
 Each extension point converts its own host facts and records them here:
 context.capture_user_input, hooks.record_tool_result and
-middleware.capture.record_assistant_messages. Keep the host facts for audit;
+middleware.capture.after_model. Keep the host facts for audit;
 forward only understood, executed actions to Compass evidence. A tool result is
 not automatically proof of a repository fact.
 """
@@ -17,8 +17,10 @@ from typing import TYPE_CHECKING, Any
 
 from chrys.extensions import ToolContext, ToolError
 from chrys.foundation.models.invocations import InvocationOrigin
+
 from ...implementation.gate.controller import CompassGate
 
+from .comparison import ResultComparison
 from .storage import Artifacts
 
 if TYPE_CHECKING:
@@ -30,11 +32,15 @@ logger = logging.getLogger(__name__)
 class InformationInput:
     """Collect facts without modifying host execution, model options or gate policy."""
 
-    def __init__(self, gate: CompassGate, artifacts: Artifacts, profile: ModelProfile, *, extension_id: str = "compass") -> None:
+    def __init__(
+        self, gate: CompassGate, artifacts: Artifacts, profile: ModelProfile, *, extension_id: str = "compass"
+    ) -> None:
         self.gate = gate
         self.artifacts = artifacts
         self.path = gate.directory / "adapter-input.jsonl"
         self.extension_id = extension_id
+        self.maintenance_invocation: str | None = None
+        self.comparison = ResultComparison(gate.directory, artifacts)
         # Deliberately select identity fields; never serialize credentials, headers or options.
         self.model_identity = {
             "profile_id": profile.id,

@@ -47,6 +47,7 @@ class PlatformInfo:
     config_dir: Path  # ~/.chrys or %APPDATA%/chrys, by its real path (paths.real_path)
     data_dir: Path  # same as config_dir for now
     extra_shells: tuple[ShellInfo, ...] = ()  # additional shells (e.g. Git Bash on Windows)
+    logical_config_dir: Path | None = None  # ~/.chrys or %APPDATA%/chrys before symlink resolution
 
     # --- OS convenience properties ---
 
@@ -132,16 +133,10 @@ def _detect_os_version(system: str) -> str:
 def conventional_config_dir() -> Path:
     """``~/.chrys``, or ``%APPDATA%/chrys`` on Windows, as the user knows it — possibly a link.
 
-    ``CHRYS_CONFIG_DIR`` optionally selects an absolute process-start root.
     Files are opened through :attr:`PlatformInfo.config_dir`, which is this with
     its links followed; only a command acting on the entry itself, such as
     removing it, wants this name.
     """
-    if override := os.environ.get("CHRYS_CONFIG_DIR", "").strip():
-        root = Path(override).expanduser()
-        if not root.is_absolute():
-            raise ValueError("CHRYS_CONFIG_DIR must be an absolute path")
-        return root
     if platform.system().lower() == "windows":
         return Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming")) / "chrys"
     return Path.home() / ".chrys"
@@ -178,15 +173,17 @@ def detect_platform() -> PlatformInfo:
     # so a home or config folder reached through one (a symlink, or a junction
     # such as AppData moved to another drive) would fail each of them. Named by
     # its real path here, the folder is linkless for everything built on it.
-    config_dir = real_path(conventional_config_dir())
+    logical_config_dir = conventional_config_dir()
+    config_dir = real_path(logical_config_dir)
     return PlatformInfo(
         os_name=os_name,
         arch=arch,
         shell=shell,
         config_dir=config_dir,
         data_dir=config_dir,
-        extra_shells=extra_shells,
         os_version=os_version,
+        extra_shells=extra_shells,
+        logical_config_dir=logical_config_dir,
     )
 
 

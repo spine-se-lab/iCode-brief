@@ -10,7 +10,6 @@ from typing import Any
 
 from chrys.app.tui.screens.main.dialog_controllers import (
     AgentLoadDialogHandle,
-    ApprovalBypassDecision,
     ApprovalDialogHandle,
     ApprovalResponseWorker,
     ApprovalTimer,
@@ -20,8 +19,13 @@ from chrys.app.tui.screens.main.dialog_controllers import (
 )
 from chrys.app.tui.screens.main.ports import DialogGatewayView, StatusMessage
 from chrys.app.tui.widgets import PromptDraft
-from chrys.foundation.events.types import ApprovalRequest, ApprovalReviewed, HookConfirmationRequest, QuestionToUser
-from chrys.foundation.models.approval_reuse import ReuseChoice
+from chrys.foundation.events.types import (
+    ApprovalRequest,
+    ApprovalResponse,
+    ApprovalReviewed,
+    HookConfirmationRequest,
+    QuestionToUser,
+)
 from chrys.foundation.models.ask_user import AskUserAnswer
 from chrys.foundation.models.hook_confirmations import HookConfirmationAnswer
 
@@ -31,10 +35,9 @@ class UiGatewayCallbacks:
     """Non-UI dialog effects supplied by the screen owner."""
 
     debug: Callable[[str, str], None]
-    handle_approval_response: Callable[
-        [str, bool, str, dict[str, Any] | None, ReuseChoice], ApprovalResponseWorker | None
-    ]
+    handle_approval_response: Callable[[ApprovalResponse], ApprovalResponseWorker | None]
     publish_auto_fulfill_blocked: Callable[[ApprovalReviewed], Awaitable[None]]
+    publish_no_preview: Callable[[ApprovalRequest], Awaitable[None]]
     handle_ask_user_response: Callable[[str, tuple[AskUserAnswer, ...]], object]
     publish_hook_confirmation_answer: Callable[[str | None, str, HookConfirmationAnswer], object]
     question_inline_preferred: Callable[[], bool]
@@ -55,8 +58,8 @@ class UiGateway:
     async def build_approval_body(self, event: ApprovalRequest) -> object | None:
         return await self._view.build_approval_body(event)
 
-    def approval_body_bypass(self, body: object | None) -> ApprovalBypassDecision | None:
-        return self._view.approval_body_bypass(body)
+    def approval_body_no_preview(self, body: object | None) -> str:
+        return self._view.approval_body_no_preview(body)
 
     def show_approval_dialog(
         self,
@@ -102,15 +105,8 @@ class UiGateway:
     def update_tool_args(self, call_id: str, args: dict[str, Any]) -> None:
         self._view.update_tool_args(call_id, args)
 
-    def handle_approval_response(
-        self,
-        request_id: str,
-        approved: bool,
-        reason: str,
-        modified_args: dict[str, Any] | None = None,
-        remember_choice: ReuseChoice = "",
-    ) -> ApprovalResponseWorker | None:
-        return self._callbacks.handle_approval_response(request_id, approved, reason, modified_args, remember_choice)
+    def handle_approval_response(self, response: ApprovalResponse) -> ApprovalResponseWorker | None:
+        return self._callbacks.handle_approval_response(response)
 
     def run_worker(self, awaitable: Awaitable[Any], *, group: str) -> None:
         self._view.run_worker(awaitable, group=group)
@@ -120,6 +116,9 @@ class UiGateway:
 
     async def publish_auto_fulfill_blocked(self, event: ApprovalReviewed) -> None:
         await self._callbacks.publish_auto_fulfill_blocked(event)
+
+    async def publish_no_preview(self, event: ApprovalRequest) -> None:
+        await self._callbacks.publish_no_preview(event)
 
     def show_question_dialog(
         self,

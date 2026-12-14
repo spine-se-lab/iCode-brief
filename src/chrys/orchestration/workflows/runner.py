@@ -26,6 +26,13 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final
 
+from chrys.foundation.errors import (
+    format_exception_diagnostic,
+    format_exception_log_summary,
+    format_exception_traceback_for_log,
+    redact_sensitive_text,
+    redact_single_line_log_text,
+)
 from chrys.foundation.events.types import (
     WORKFLOW_NOTICE_DATA_DROPPED,
     WORKFLOW_OUTPUT_EMIT,
@@ -33,6 +40,7 @@ from chrys.foundation.events.types import (
     WorkflowOutputSummary,
 )
 from chrys.foundation.models.ask_user import AskUserAnswer, AskUserQuestion, validate_ask_user_answers
+from chrys.foundation.models.execution_validity import ExecutionValidityLatch
 from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.foundation.util.once_close import finish_close
 from chrys.orchestration.invoker.contracts import AbortCause
@@ -57,7 +65,7 @@ from chrys.service.workflows.outcomes import (
     REASON_SHUTDOWN,
     RunOutcome,
 )
-from chrys.service.workflows.protocol import ErrorCode, ProtocolError
+from chrys.service.workflows.protocol import LIMITS, ErrorCode, ProtocolError
 from chrys.service.workflows.scheduler import (
     Activate,
     ActivationState,
@@ -214,6 +222,7 @@ class WorkflowRunner:
         self._result: WorkflowRunResult | None = None
         self._deadline_task: asyncio.Task[None] | None = None
         self._worker_watch: asyncio.Task[None] | None = None
+        self._run_validity_latch = ExecutionValidityLatch(resources.parent_validity)
 
     @property
     def run_id(self) -> str:
@@ -278,13 +287,13 @@ class WorkflowRunner:
             raise
         except Exception as exc:
             # Even a failure before a scheduler input must leave a terminal record and a closed worker.
-            logger.exception("workflow run %s: the runner failed", self.run_id)
+            summary = self._log_exception(logging.ERROR, "workflow run %s: the runner failed", self.run_id, exc=exc)
             reason = REASON_INTERNAL_ERROR
             if isinstance(exc, WorkflowStorageFailed):
                 self._storage_failed(str(exc))
                 reason = ""
             else:
-                self._unexpected_failure(f"{type(exc).__name__}: {exc}")
+                self._unexpected_failure(summary)
             result = await self._abandon(reason)
             if result is None:
                 raise
@@ -331,6 +340,10 @@ class WorkflowRunner:
         if self._cause is None:
             self._reason = reason
             self._cause = _CANCEL_CAUSES.get(reason, AbortCause.USER_CANCEL)
+            # Invalidate the run latch synchronously before queueing the scheduler
+            # input so live nodes and their sub-agents cannot commit while waiting
+            # for the scheduler lock.
+            self._run_validity_latch.invalidate(self._cause.value)
             self._cancel_task = self._spawn(self._feed(self._scheduler.cancel))
         return self._cancel_task
 
@@ -486,6 +499,7 @@ class WorkflowRunner:
         self._terminal = decision
         if self._cause is None:
             self._cause = AbortCause.RUN_TERMINAL
+        self._run_validity_latch.invalidate(self._cause.value)
         current = asyncio.current_task()
         for task in self._tasks:
             if task is not current:
@@ -541,7 +555,8 @@ class WorkflowRunner:
             if exc.code == ErrorCode.ATTEMPT_TERMINATED and self._terminal is not None:
                 return
             error_class = _PYTHON_FAILURE_CLASSES.get(exc.code, ErrorClass.PYTHON_EXCEPTION)
-            message = exc.message if exc.code in _PYTHON_FAILURE_CLASSES else f"{exc.code}: {exc.message}"
+            detail = exc.message if exc.code in _PYTHON_FAILURE_CLASSES else f"{exc.code}: {exc.message}"
+            message = redact_single_line_log_text(detail, max_scan_chars=LIMITS.captured_output_bytes)
             await self._fail(ref, FailureReport(error_class, message))
         except AttemptTimeout as exc:
             await self._write_diagnostics(ref, "body", exc.stdout, exc.traceback)
@@ -577,13 +592,18 @@ class WorkflowRunner:
                 self._storage_failed(str(exc))
                 return
             except Exception as exc:
-                logger.warning(
-                    "workflow run %s: agent node %s could not open", self._run_id, ref.node_id, exc_info=True
+                summary = self._log_exception(
+                    logging.WARNING,
+                    "workflow run %s: agent node %s could not open",
+                    self._run_id,
+                    ref.node_id,
+                    exc=exc,
                 )
                 with contextlib.suppress(Exception):
                     await shell.close()
                 del self._shells[ref.activation_id]  # the next attempt builds a fresh shell under the same identity
-                await self._fail(ref, FailureReport(ErrorClass.AGENT_NON_TRANSIENT, f"{type(exc).__name__}: {exc}"))
+                failure = FailureReport(ErrorClass.AGENT_NON_TRANSIENT, summary)
+                await self._fail(ref, failure)
                 return
         try:
             result = await shell.run(
@@ -618,7 +638,10 @@ class WorkflowRunner:
             error_class = (
                 ErrorClass.VALUE_TOO_LARGE if exc.code == ErrorCode.VALUE_TOO_LARGE else ErrorClass.EVALUATION_ERROR
             )
-            await self._fail(ref, FailureReport(error_class, f"combine failed: {exc.message}"))
+            message = redact_single_line_log_text(
+                f"combine failed: {exc.message}", max_scan_chars=LIMITS.captured_output_bytes
+            )
+            await self._fail(ref, FailureReport(error_class, message))
         except AttemptTimeout as exc:
             await self._write_diagnostics(ref, "combine", exc.stdout, exc.traceback)
             await self._fail(ref, FailureReport(ErrorClass.EVALUATION_ERROR, "combine did not finish in time."))
@@ -635,7 +658,9 @@ class WorkflowRunner:
             return
         except WorkerRpcError as exc:
             await self._write_diagnostics(ref, "outgoing", exc.stdout, exc.traceback)
-            message = f"{exc.code}: {exc.message}"
+            message = redact_single_line_log_text(
+                f"{exc.code}: {exc.message}", max_scan_chars=LIMITS.captured_output_bytes
+            )
         except AttemptTimeout as exc:
             await self._write_diagnostics(ref, "outgoing", exc.stdout, exc.traceback)
             message = "edge condition did not finish in time."
@@ -657,7 +682,9 @@ class WorkflowRunner:
             return
         except WorkerRpcError as exc:
             await self._write_diagnostics(ref, "until", exc.stdout, exc.traceback, iteration=iteration)
-            message = f"{exc.code}: {exc.message}"
+            message = redact_single_line_log_text(
+                f"{exc.code}: {exc.message}", max_scan_chars=LIMITS.captured_output_bytes
+            )
         except AttemptTimeout as exc:
             await self._write_diagnostics(ref, "until", exc.stdout, exc.traceback, iteration=iteration)
             message = "loop condition did not finish in time."
@@ -685,7 +712,7 @@ class WorkflowRunner:
 
     async def _worker_lost(self, message: str) -> None:
         if not self._worker_error:
-            self._worker_error = message
+            self._worker_error = redact_single_line_log_text(message)
         await self._feed(self._scheduler.worker_lost)
 
     def _loop_settles(self, decision: LoopIteration) -> bool:
@@ -733,6 +760,7 @@ class WorkflowRunner:
         if iteration is None:
             snapshot = self._scheduler.snapshot(ref.activation_id)
             iteration = snapshot.iteration if snapshot is not None else 0
+        traceback = redact_sensitive_text(traceback, max_scan_chars=LIMITS.captured_output_bytes)
         await self._journal.store.offload(
             self._journal.store.write_node_diagnostics,
             ref.activation_id,
@@ -772,6 +800,7 @@ class WorkflowRunner:
         The loss is remembered either way: a terminal settled in the same batch (or already settled) no
         longer takes the fault as a scheduler input, and the run still finishes as ``storage_failed``.
         """
+        error = redact_single_line_log_text(error)
         if self._record_error is None:
             self._record_error = error
         if self._terminal is not None or self._deferred_fault is not None:
@@ -812,6 +841,7 @@ class WorkflowRunner:
                     invocation_id=invocation_id,
                     profile_name=binding.agent.display_name or binding.agent.name,
                 ),
+                run_validity=self._run_validity_latch.validity,
             )
             self._shells[ref.activation_id] = shell
         return shell
@@ -836,8 +866,19 @@ class WorkflowRunner:
         if isinstance(exc, WorkflowStorageFailed):
             self._storage_failed(str(exc))
         elif exc is not None:
-            logger.error("workflow run %s: task failed", self._run_id, exc_info=exc)
-            self._unexpected_failure(f"{type(exc).__name__}: {exc}")
+            summary = self._log_exception(logging.ERROR, "workflow run %s: task failed", self._run_id, exc=exc)
+            self._unexpected_failure(summary)
+
+    def _log_exception(self, level: int, prefix: str, *args: object, exc: BaseException) -> str:
+        summary = format_exception_log_summary(exc)
+        logger.log(level, f"{prefix}: %s", *args, summary)
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                f"{prefix} traceback:\n%s",
+                *args,
+                format_exception_traceback_for_log(exc, summary=summary),
+            )
+        return format_exception_diagnostic(exc)
 
     def _unexpected_failure(self, message: str) -> None:
         if not self._internal_error:
@@ -871,13 +912,14 @@ class WorkflowRunner:
             except WorkflowStorageFailed as exc:
                 self._storage_failed(str(exc))
             except Exception as exc:
-                self._unexpected_failure(f"{type(exc).__name__}: {exc}")
-                logger.warning(
+                summary = self._log_exception(
+                    logging.WARNING,
                     "workflow run %s: agent shell %s did not close cleanly",
                     self._run_id,
                     activation_id,
-                    exc_info=True,
+                    exc=exc,
                 )
+                self._unexpected_failure(summary)
         self._shells.clear()
         await self._collect_run_output()
         await self._worker.close()
@@ -893,17 +935,22 @@ class WorkflowRunner:
                     native = await self._worker.native_output()
                 payload["native"] = {"text": native.text, "dropped_bytes": native.dropped_bytes}
             except Exception as exc:
-                payload["error"] = f"Native output could not be collected: {exc}"
-                logger.warning("workflow run %s: native output unavailable", self._run_id, exc_info=True)
+                summary = self._log_exception(
+                    logging.WARNING, "workflow run %s: native output unavailable", self._run_id, exc=exc
+                )
+                payload["error"] = f"Native output could not be collected: {summary}"
         else:
             payload["error"] = "Native output unavailable because the worker was lost."
         try:
             await self._journal.store.offload(self._journal.store.write_run_output, payload)
-        except OSError, ValueError, TypeError:
-            logger.warning("workflow run %s: run output could not be written", self._run_id, exc_info=True)
+        except (OSError, ValueError, TypeError) as exc:
+            self._log_exception(
+                logging.WARNING, "workflow run %s: run output could not be written", self._run_id, exc=exc
+            )
 
     async def _abandon(self, reason: str) -> WorkflowRunResult | None:
         """The run cannot continue on its own terms: converge as a cancel for *reason* and still tear down."""
+        self._run_validity_latch.invalidate(_CANCEL_CAUSES.get(reason, AbortCause.OWNER_CLOSE).value)
         if self._terminal is None:
             if self._cause is None:
                 self._reason = reason
@@ -941,7 +988,7 @@ class WorkflowRunner:
         node_id = terminal.node_id or ""
         outcome = terminal.outcome
         if outcome is RunOutcome.WORKER_LOST:
-            error = self._worker_error or str(self._worker.lost or "worker lost")
+            error = self._worker_error or redact_single_line_log_text(str(self._worker.lost or "worker lost"))
         elif self._reason == REASON_INTERNAL_ERROR:
             error = self._internal_error or error
             if outcome is RunOutcome.COMPLETED:
@@ -954,9 +1001,11 @@ class WorkflowRunner:
         try:
             await self._checkpoint()
         except Exception as exc:
-            logger.exception("workflow run %s: final session checkpoint failed", self._run_id)
+            summary = self._log_exception(
+                logging.ERROR, "workflow run %s: final session checkpoint failed", self._run_id, exc=exc
+            )
             outcome = RunOutcome.STORAGE_FAILED
-            checkpoint_error = f"Session checkpoint could not be saved: {type(exc).__name__}: {exc}"
+            checkpoint_error = f"Session checkpoint could not be saved: {summary}"
             error = f"{checkpoint_error}\n{error}" if error else checkpoint_error
         await self._journal.finish(
             outcome,

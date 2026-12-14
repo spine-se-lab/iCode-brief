@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
-from chrys.foundation.platform.files import SecureFileError, secure_open_owner_only
+from chrys.foundation.platform.files import SecureFileError, secure_open_owner_only, unlink_with_retry
 from chrys.foundation.trajectory.ids import new_analytics_id
 from chrys.foundation.trajectory.keys import ensure_owner_only_directory
 from chrys.foundation.trajectory.lease import WRITER_LEASE_FILE_NAME, WriterLease
@@ -46,6 +46,7 @@ logger = logging.getLogger(__name__)
 TOMBSTONES_DIR_NAME: Final = ".tombstones"
 INTENT_SUFFIX: Final = ".intent"
 _TRAJECTORY_DIR_NAME: Final = "trajectory"
+_ERROR_SHARING_VIOLATION: Final = 32
 
 
 class DeleteOutcome:
@@ -130,9 +131,15 @@ def _remove_holding_lease(directory: Path) -> bool:
     pinned = {lease_path.parent: [lease_path.name], directory: [lease_path.parent.name]}
     deferred: list[Path] = []
 
-    def defer_pinned(function: Callable[..., object], path: str, error: BaseException) -> None:
+    def handle_remove_error(function: Callable[..., object], path: str, error: BaseException) -> None:
+        if function is os.unlink and getattr(error, "winerror", None) == _ERROR_SHARING_VIOLATION:
+            # Windows readers, including the sidebar's snapshot counter, can
+            # briefly hold a file without delete sharing. Retry with the lease held.
+            with contextlib.suppress(FileNotFoundError):
+                unlink_with_retry(path)
+            return
         not_empty = isinstance(error, OSError) and error.errno == errno.ENOTEMPTY
-        # Anything else still there (a file another program holds open) fails the removal here.
+        # Other failures still stop removal at the affected path.
         if function is not os.rmdir or not not_empty or pinned.get(Path(path)) != os.listdir(path):
             raise error
         deferred.append(Path(path))
@@ -140,7 +147,7 @@ def _remove_holding_lease(directory: Path) -> bool:
     with _writer_lease_taken(directory) as taken:
         if not taken:
             return False
-        shutil.rmtree(directory, onexc=defer_pinned)
+        shutil.rmtree(directory, onexc=handle_remove_error)
     # Bottom-up, as the removal reported them.
     for path in deferred:
         os.rmdir(path)
@@ -199,7 +206,7 @@ def sweep_tombstones(sessions_root: Path) -> int:
     next sweep. Errors never propagate — the sweep is housekeeping.
     """
     graveyard = tombstones_dir(sessions_root)
-    if not graveyard.is_dir():
+    if graveyard.is_symlink() or graveyard.is_junction() or not graveyard.is_dir():
         return 0
     removed = 0
     try:
@@ -209,9 +216,13 @@ def sweep_tombstones(sessions_root: Path) -> int:
         return 0
     for entry in entries:
         try:
-            if entry.name.endswith(INTENT_SUFFIX) and entry.is_file():
-                removed += _sweep_intent(entry, sessions_root)
-            elif entry.is_dir() and not entry.is_symlink():
+            if entry.name.endswith(INTENT_SUFFIX):
+                if entry.is_symlink() or entry.is_junction():
+                    logger.warning("Trajectory tombstone sweep skipped symlink delete intent %s", entry)
+                    continue
+                if entry.is_file():
+                    removed += _sweep_intent(entry, sessions_root)
+            elif not entry.is_symlink() and not entry.is_junction() and entry.is_dir():
                 removed += _sweep_tombstone(entry)
         except OSError:
             logger.debug("Trajectory tombstone sweep skipped %s", entry, exc_info=True)
@@ -221,17 +232,42 @@ def sweep_tombstones(sessions_root: Path) -> int:
 def pending_delete_intents(sessions_root: Path) -> frozenset[str]:
     """Session directory names with a recorded but unfinished delete intent."""
     graveyard = tombstones_dir(sessions_root)
-    if not graveyard.is_dir():
+    if graveyard.is_symlink() or graveyard.is_junction() or not graveyard.is_dir():
         return frozenset()
     names: set[str] = set()
     with contextlib.suppress(OSError):
         for entry in graveyard.iterdir():
-            if entry.name.endswith(INTENT_SUFFIX) and entry.is_file():
-                names.add(entry.name[: -len(INTENT_SUFFIX)])
+            if (
+                entry.name.endswith(INTENT_SUFFIX)
+                and not entry.is_symlink()
+                and not entry.is_junction()
+                and entry.is_file()
+            ):
+                name = entry.name[: -len(INTENT_SUFFIX)]
+                if _resolve_safe_intent_target(sessions_root, name) is not None:
+                    names.add(name)
     return frozenset(names)
 
 
 # ----------------------------------------------------------------- internals
+
+
+def _resolve_safe_intent_target(sessions_root: Path, name: str) -> Path | None:
+    if not name or name.startswith("."):
+        return None
+    if "/" in name or "\\" in name or "\x00" in name:
+        return None
+    candidate = Path(name)
+    if candidate.drive or candidate.root or candidate.parts != (name,):
+        return None
+    target = sessions_root / name
+    if target.is_symlink() or target.is_junction():
+        return None
+    resolved_root = sessions_root.resolve(strict=False)
+    resolved_target = target.resolve(strict=False)
+    if resolved_target == resolved_root or resolved_target.parent != resolved_root:
+        return None
+    return target
 
 
 def _sweep_tombstone(tombstone: Path) -> int:
@@ -240,7 +276,10 @@ def _sweep_tombstone(tombstone: Path) -> int:
 
 def _sweep_intent(intent: Path, sessions_root: Path) -> int:
     name = intent.name[: -len(INTENT_SUFFIX)]
-    target = sessions_root / name
+    target = _resolve_safe_intent_target(sessions_root, name)
+    if target is None:
+        logger.warning("Trajectory tombstone sweep skipped invalid delete intent %s", intent)
+        return 0
     if target.is_dir() and not _remove_holding_lease(target):
         return 0
     intent.unlink()

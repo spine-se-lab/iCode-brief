@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from chrys.foundation.config.settings import DEFAULT_ASK_USER_TIMEOUT_SECONDS
+from chrys.foundation.errors import format_exception_log_summary
 from chrys.foundation.events.types import (
     InvocationCompactionCommitted,
     InvocationCompactionFinished,
@@ -35,6 +36,11 @@ from chrys.foundation.events.types import (
     InvocationStarted,
     Warning,
 )
+from chrys.foundation.models.approval_evidence import (
+    InheritedApprovalContext,
+    current_approval_evidence,
+)
+from chrys.foundation.models.execution_validity import current_execution_validity
 from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.foundation.platform.files import (
     secure_unlink_owner_verified,
@@ -50,6 +56,7 @@ from chrys.foundation.tool_kinds import (
 from chrys.foundation.tool_result_metadata import tool_result_metadata_failure_state
 from chrys.foundation.trajectory.context import TRAJECTORY_CONTEXT_KWARG, trajectory_scope
 from chrys.foundation.trajectory.event_types import TraceCoverage
+from chrys.foundation.util.abandonable import run_abandonable
 from chrys.foundation.util.chrys_headers import RequestRole, RequestScope
 from chrys.foundation.util.filenames import safe_fs_name
 from chrys.foundation.util.once_close import finish_close
@@ -69,7 +76,7 @@ from chrys.kernel import (
 from chrys.orchestration.initialization import AgentInitialization, initialize_dependencies
 from chrys.orchestration.invoker.attempts import AgentRunKwargs, WireRecipe
 from chrys.orchestration.invoker.child_history import service_storage_side
-from chrys.orchestration.invoker.contracts import SubAgentFailureReason, SubAgentStatus, Unbind
+from chrys.orchestration.invoker.contracts import Ok, SubAgentFailureReason, SubAgentStatus, Unbind
 from chrys.orchestration.invoker.origin import BoundEmitter, current_invocation_origin, invocation_routing_key
 from chrys.orchestration.invoker.resources import Conversation, OperationLifetime, PreparedAgent, rollback_resources
 from chrys.orchestration.invoker.runtime import (
@@ -85,15 +92,18 @@ from chrys.orchestration.invoker.runtime import (
     create_ask_user,
     create_runtime,
     create_validation,
+    prepare_extensions,
 )
 from chrys.orchestration.sub_agents.kernel_policy import KernelSubAgentPolicy
 from chrys.service.agent_middleware import (
     ApprovalMiddleware,
+    AskUserMiddleware,
     SleepMiddleware,
     SubAgentEventMiddleware,
     SubAgentStatsMiddleware,
 )
 from chrys.service.agent_middleware.control.hook_commit import HookCommitMiddleware
+from chrys.service.approval.evidence import compute_scope_fingerprint
 from chrys.service.approval.policy import ApprovalMode, ApprovalPolicy
 from chrys.service.approval.turn_context import TurnContextHolder
 from chrys.service.context.compaction.last_words_state import DropRoundBreakerState
@@ -334,6 +344,7 @@ class SubAgentTools:
         mutation_tracker: MutationTracker | None = None,
         mutation_coordinator: MutationCoordinator | None = None,
         approval_mode: ApprovalMode = ApprovalMode.MANUAL,
+        allow_git_writes: Callable[[], bool] = lambda: True,
         approval_judge: ApprovalJudge | None = None,
         workspace_roots: list[str] | None = None,
         approval_log_dir: Path | None = None,
@@ -371,6 +382,7 @@ class SubAgentTools:
         self._mutation_tracker = mutation_tracker
         self._mutation_coordinator = mutation_coordinator
         self._approval_mode = approval_mode
+        self._allow_git_writes = allow_git_writes
         self._approval_judge = approval_judge
         self._workspace_roots = list(workspace_roots or [])
         self._approval_log_dir = approval_log_dir
@@ -643,6 +655,7 @@ class SubAgentTools:
             tool_build = tool_packs.ToolBuild(
                 tools=profile.tools,
                 agent_name=profile.name,
+                caller_name=tool_name,
                 runtime=runtime,
                 settings=settings,
                 session_id=self._session_id,
@@ -1007,6 +1020,7 @@ class SubAgentTools:
                     SharedRuntime(
                         client=client,
                         tools=tools,
+                        extensions=extensions,
                         providers=shared_providers,
                         name=profile.display_name or profile.name,
                         instructions=profile.instructions,
@@ -1191,6 +1205,24 @@ class SubAgentTools:
                     details={"tool_name": tool_name, "active": per_active, "limit": per_max},
                 )
 
+            parent_validity = current_execution_validity.get()
+            parent_evidence = current_approval_evidence.get()
+            parent_origin = current_invocation_origin.get()
+            parent_depth = (
+                parent_evidence.inherited_context.delegation_depth + 1
+                if parent_evidence is not None and parent_evidence.inherited_context is not None
+                else 1
+            )
+            acp_inherited_context = (
+                InheritedApprovalContext(
+                    kind="parent_delegation",
+                    origin_invocation_id=parent_origin.invocation_id if parent_origin is not None else "",
+                    parent_evidence=parent_evidence,
+                    delegation_depth=parent_depth,
+                )
+                if parent_evidence is not None
+                else None
+            )
             invocation_id = uuid4().hex[:12]
             origin = InvocationOrigin(
                 "sub_agent", self._session_id or "", invocation_id, current_invocation_origin.get()
@@ -1244,6 +1276,7 @@ class SubAgentTools:
                 event_bus=self._bus,
                 operation=operation,
                 human_failure_decisions=self._human_failure_decisions,
+                parent_validity=parent_validity,
             )
 
             def _audit_update_trail() -> list[Any]:
@@ -1299,8 +1332,13 @@ class SubAgentTools:
                     )
                     stderr_path = _acp_stderr_path(self._session_dir, log_writer, invocation_id)
                     try:
-                        initial_spec = resolve_acp_spec(
-                            config, runtime, stderr_path, workspace_roots=self._workspace_roots
+                        initial_spec = await run_abandonable(
+                            "icode-workspace-folders",
+                            resolve_acp_spec,
+                            config,
+                            runtime,
+                            stderr_path,
+                            workspace_roots=self._workspace_roots,
                         )
                     except AcpConfigError:
                         pass
@@ -1356,6 +1394,8 @@ class SubAgentTools:
                     trajectory_boundary_operation_id=(
                         sub_agent_trace.operation_id if sub_agent_trace is not None else None
                     ),
+                    validity=controller.validity,
+                    inherited_context=acp_inherited_context,
                 )
 
                 async def _adopt_translator(translator: Any) -> None:
@@ -1415,7 +1455,6 @@ class SubAgentTools:
                     await log_writer.write(
                         status="paused",
                         failure_reason=SubAgentFailureReason.ACP_TRANSPORT.value,
-                        last_error=ctrl.backend.last_error if ctrl is not None else "",
                         acp_state={
                             "agent_info": last_agent_info,
                             "attempts": attempts,
@@ -1442,8 +1481,7 @@ class SubAgentTools:
                     if not log_finalized:
                         terminal_written = await log_writer.write(
                             status="cancelled",
-                            result="cancelled",
-                            last_error="cancelled",
+                            failure_reason="cascade_aborted" if controller.cascade_requested else "",
                             ended=True,
                             acp_state={
                                 "agent_info": last_agent_info,
@@ -1503,14 +1541,18 @@ class SubAgentTools:
                             policy.backend.last_spec.command,
                             list(policy.backend.last_spec.args),
                         )
+                    # An answer that starts with "Error:" can still be a successful ACP result.
+                    succeeded = isinstance(controller.outcome, Ok)
+                    user_aborted = controller.status is SubAgentStatus.ABORTED and self._human_failure_decisions
                     terminal_written = await log_writer.write(
-                        status="completed" if hook_status == "ok" else "failed",
+                        status="completed" if succeeded else "failed",
                         result=result,
+                        failure_reason="sub_agent_aborted" if user_aborted else "",
                         ended=True,
                         acp_state={
                             "agent_info": last_agent_info,
                             "attempts": attempts,
-                            "successful_attempt": policy.backend.transport_ordinal if hook_status == "ok" else None,
+                            "successful_attempt": policy.backend.transport_ordinal if succeeded else None,
                             "stop_reason": policy.backend.stop_reason,
                             "translated_updates": _audit_update_trail(),
                             "stderr_log_path": str(stderr_path),
@@ -1522,6 +1564,8 @@ class SubAgentTools:
             except asyncio.CancelledError as exc:
                 hook_status = "cancelled"
                 hook_summary = "cancelled"
+                if controller.cascade_requested:
+                    sub_agent_failure_code = "cascade_aborted"
                 _commit_interrupted_parent_result(parent_metadata)
                 if policy is not None:
                     if controller is None:
@@ -1569,7 +1613,7 @@ class SubAgentTools:
                             )
                         terminal_written = await log_writer.write(
                             status="cancelled" if hook_status == "cancelled" else "failed",
-                            result=hook_summary,
+                            failure_reason=sub_agent_failure_code or "",
                             ended=True,
                             acp_state={
                                 "agent_info": last_agent_info,
@@ -1606,8 +1650,8 @@ class SubAgentTools:
                         )
                     except asyncio.CancelledError:
                         cleanup_cancelled = True
-                    except Exception:
-                        logger.exception("Failed to fire ACP sub-agent end hook")
+                    except Exception as exc:
+                        logger.error("Failed to fire ACP sub-agent end hook: %s", format_exception_log_summary(exc))
                 self._controllers.pop(invocation_id, None)
                 self._invocation_emitters.pop(invocation_id, None)
                 self._total_active -= 1
@@ -1702,6 +1746,8 @@ class SubAgentTools:
             hook_result_summary = ""
             sub_agent_hook_started = False
             approval_mw: ApprovalMiddleware | None = None
+            ask_user_mw: AskUserMiddleware | None = None
+            hook_commit_mw: HookCommitMiddleware | None = None
             controller: SubAgentToolShell | None = None
             policy: KernelSubAgentPolicy | None = None
             sub_event_mw: SubAgentEventMiddleware | None = None
@@ -1717,6 +1763,24 @@ class SubAgentTools:
             background_tasks = self._background_tasks
             stopped: list[BackgroundTask] = []
             try:
+                parent_validity = current_execution_validity.get()
+                parent_evidence = current_approval_evidence.get()
+                parent_origin = current_invocation_origin.get()
+                parent_depth = (
+                    parent_evidence.inherited_context.delegation_depth + 1
+                    if parent_evidence is not None and parent_evidence.inherited_context is not None
+                    else 1
+                )
+                child_inherited_context = (
+                    InheritedApprovalContext(
+                        kind="parent_delegation",
+                        origin_invocation_id=parent_origin.invocation_id if parent_origin is not None else "",
+                        parent_evidence=parent_evidence,
+                        delegation_depth=parent_depth,
+                    )
+                    if parent_evidence is not None
+                    else None
+                )
                 self._total_active += 1
                 total_counter_incremented = True
                 self._agent_active[tool_name] = per_active + 1
@@ -1744,6 +1808,7 @@ class SubAgentTools:
                     event_bus=self._bus,
                     operation=operation,
                     human_failure_decisions=self._human_failure_decisions,
+                    parent_validity=parent_validity,
                 )
                 conversation = await prepared.open(_open_operation)
                 unbind = conversation.bind_operation(controller)
@@ -1822,7 +1887,8 @@ class SubAgentTools:
                 )
                 sub_agent_hook_started = True
                 # After the start event, so the parent's card shows the child while its contexts answer.
-                context_warnings = await invocation_reminder.refresh_extension_context(prompt)
+                with trajectory_scope(sub_agent_trace.child_context if sub_agent_trace is not None else None):
+                    context_warnings = await prepare_extensions(conversation, origin, invocation_reminder, prompt)
                 if self._bus is not None:
                     for warning in context_warnings:
                         await self._bus.publish(warning)
@@ -1831,6 +1897,16 @@ class SubAgentTools:
                 loop_recorder = LoopRecorder(
                     capture_service_loop_messages=capture_service_loop_messages,
                     message_hasher=serialized_message_payload,
+                )
+                model_prov = self._model_provenance_by_tool.get(tool_name)
+                sub_session = invocation_agent.create_session(
+                    scope_fingerprint=compute_scope_fingerprint(
+                        provider=model_prov.provider if model_prov is not None else "",
+                        model=model_prov.model_id if model_prov is not None else "",
+                        base_url=model_prov.base_url_origin if model_prov is not None else "",
+                        agent_profile_fingerprint=tool_name,
+                        workspace_roots=self._workspace_roots,
+                    )
                 )
                 if self._bus is not None:
                     sub_event_mw = SubAgentEventMiddleware(
@@ -1852,17 +1928,17 @@ class SubAgentTools:
                     middleware.append(sub_event_mw)
                     # AskUser middleware — sub-agent ask_user calls show the
                     # same dialog as the main agent via the shared EventBus.
-                    middleware.append(
-                        create_ask_user(
-                            conversation,
-                            AskUserInputs(
-                                event_bus=self._bus,
-                                session_id=self._session_id,
-                                caller_name=self._display_names.get(tool_name, tool_name),
-                                timeout_seconds=self._ask_user_timeout_seconds,
-                            ),
-                        )
+                    ask_user_mw = create_ask_user(
+                        conversation,
+                        AskUserInputs(
+                            event_bus=self._bus,
+                            session_id=self._session_id,
+                            caller_name=self._display_names.get(tool_name, tool_name),
+                            timeout_seconds=self._ask_user_timeout_seconds,
+                            evidence_registry=sub_session.ask_user_evidence,
+                        ),
                     )
+                    middleware.append(ask_user_mw)
                     # Approval middleware — gates sub-agent tool calls with
                     # user approval via the same EventBus flow as the main agent.
                     # Reads current approval_mode/judge off self so mid-session
@@ -1880,6 +1956,7 @@ class SubAgentTools:
                                 caller_name=self._display_names.get(tool_name, tool_name),
                                 workspace_roots=self._workspace_roots,
                                 approval_mode=self._approval_mode,
+                                allow_git_writes=self._allow_git_writes,
                                 approval_judge=self._approval_judge,
                                 approval_log_dir=self._approval_log_dir,
                                 workspace_cwd=self._workspace_cwd,
@@ -1892,17 +1969,21 @@ class SubAgentTools:
                                 ),
                                 turn_context=self._turn_context,
                                 extension_hooks=self._extension_hooks.get(tool_name),
+                                inherited_context=child_inherited_context,
+                                ask_user_registry=sub_session.ask_user_evidence,
                             ),
                         )
                         approval_mw.bind_publisher(emitter)
                         middleware.append(approval_mw)
+                        approval_mw.set_approval_mode(self._approval_mode)
                         self._live_approvals.append(approval_mw)
                     sleep_mw = SleepMiddleware(
                         self._bus, session_id=self._session_id, background_tasks=self._background_tasks
                     )
                     middleware.append(sleep_mw)
                     # Innermost: runs the version the event middleware's hooks checked, or nothing.
-                    middleware.append(HookCommitMiddleware())
+                    hook_commit_mw = HookCommitMiddleware()
+                    middleware.append(hook_commit_mw)
                 if sub_event_mw is None:
                     middleware.append(SubAgentStatsMiddleware(log_stats))
                 # Wire usage callback so token counts flow to TUI via
@@ -1984,7 +2065,6 @@ class SubAgentTools:
                     middleware.append(per_invocation_usage)
 
                 run_kwargs: AgentRunKwargs = {}
-                sub_session = invocation_agent.create_session()
                 run_kwargs["session"] = sub_session
                 # Per-invocation channel for the chrys ToolLoopLayer — parallel
                 # sub-agents share one client stack, so the recorder must ride
@@ -2057,7 +2137,10 @@ class SubAgentTools:
                     stream=stream,
                     stream_attempt_timeout=stream_attempt_timeout,
                     shows_answer_text=self._shows_answer_text,
+                    approval_middleware=approval_mw,
+                    ask_user_middleware=ask_user_mw,
                     sleep_middleware=sleep_mw,
+                    hook_commit_middleware=hook_commit_mw,
                     pass_start_hooks=(
                         *((begin_web_pass,) if begin_web_pass is not None else ()),
                         _begin_hosted_pass,
@@ -2141,9 +2224,7 @@ class SubAgentTools:
                     await _finish_cancellation_cleanup(controller.finalize_cancellation())
                 elif log_writer is not None:
                     with contextlib.suppress(Exception):
-                        terminal_written = await log_writer.write(
-                            status="cancelled", result="cancelled", last_error="cancelled", ended=True
-                        )
+                        terminal_written = await log_writer.write(status="cancelled", ended=True)
                         if terminal_written and parent_result_metadata is not None:
                             parent_result_metadata.sub_agent_log_file = log_writer.log_file_name
                             parent_result_metadata.sub_agent_audit_complete = True
@@ -2159,7 +2240,6 @@ class SubAgentTools:
                             status="setup_failed",
                             result=hook_result_summary,
                             failure_reason="setup_failed",
-                            last_error=hook_result_summary,
                             ended=True,
                         )
                         if terminal_written and parent_result_metadata is not None:

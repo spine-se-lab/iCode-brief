@@ -13,12 +13,21 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Coroutine
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from chrys.foundation.models.execution_validity import (
+    ALWAYS_VALID,
+    ExecutionValidity,
+    ExecutionValidityLatch,
+    PassExecutionBinding,
+)
 from chrys.foundation.util.once_close import finish_close
 
 from .attempts import AttemptTaskHandle
 from .contracts import AbortCause, OperationBinding, PreparedClosed, Unbind
+
+if TYPE_CHECKING:
+    from chrys.service.extension_runtime import ExtensionScope
 
 logger = logging.getLogger(__name__)
 
@@ -132,10 +141,17 @@ class PassResources(ResourceScope):
     hooks still execute inside the caller's existing pass try boundary.
     """
 
-    def __init__(self, handle: AttemptTaskHandle, start_hooks: tuple[Callable[[], None], ...]) -> None:
+    def __init__(
+        self,
+        handle: AttemptTaskHandle,
+        start_hooks: tuple[Callable[[], None], ...],
+        *,
+        execution_binding: PassExecutionBinding | None = None,
+    ) -> None:
         super().__init__()
         self.handle = handle
         self._start_hooks = start_hooks
+        self.execution_binding = execution_binding or PassExecutionBinding(validity=ALWAYS_VALID)
 
     def begin(self) -> None:
         for hook in self._start_hooks:
@@ -160,8 +176,27 @@ class Conversation(ResourceScope):
     def __init__(self, *, on_closed: Callable[[Conversation], None] | None = None) -> None:
         super().__init__()
         self._on_closed = on_closed
+        self.extension_scope: ExtensionScope | None = None
         self._operation: OperationBinding | None = None
         self._pass: OperationBinding | None = None
+        self._validity_latch = ExecutionValidityLatch()
+
+    @property
+    def validity(self) -> ExecutionValidity:
+        """Read-only execution validity scoped to this conversation's lifetime."""
+        return self._validity_latch.validity
+
+    def invalidate(self, reason: str = "owner_close") -> bool:
+        """Synchronously invalidate this conversation and every pass running under it."""
+        return self._validity_latch.invalidate(reason)
+
+    def attach_parent_validity(self, parent: ExecutionValidity | None) -> None:
+        """Chain this conversation's lifetime beneath a session or run validity latch."""
+        self._validity_latch.attach_parent(parent)
+
+    async def aclose(self) -> None:
+        self._validity_latch.invalidate("owner_close")
+        await super().aclose()
 
     def bind_operation(self, binding: OperationBinding) -> Unbind:
         if self.closing:
@@ -245,6 +280,15 @@ class PreparedAgent(ResourceScope):
     def _forget_conversation(self, conversation: Conversation) -> None:
         if conversation in self._conversations:
             self._conversations.remove(conversation)
+
+    def invalidate_conversations(self, reason: str = "owner_close") -> None:
+        """Synchronously invalidate every open conversation before async close begins."""
+        for conversation in tuple(self._conversations):
+            conversation.invalidate(reason)
+
+    async def aclose(self) -> None:
+        self.invalidate_conversations("owner_close")
+        await super().aclose()
 
     async def _close(self) -> None:
         opening = tuple(self._opening)

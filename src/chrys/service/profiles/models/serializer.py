@@ -6,13 +6,13 @@ from __future__ import annotations
 
 import logging
 from dataclasses import MISSING, fields
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.text.yaml_io import dump_yaml
+from chrys.service.profiles.file_scan import is_filename_safe_profile_name
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from chrys.service.profiles.models.schema import ModelProfile
 
 logger = logging.getLogger(__name__)
@@ -48,11 +48,22 @@ def _user_profiles_dir() -> Path:
     return get_platform().config_dir / "models"
 
 
+def _require_filename_safe_id(profile_id: str) -> None:
+    """Refuse ids that would resolve ``<id>.yaml`` outside the models directory."""
+    if not is_filename_safe_profile_name(profile_id):
+        msg = f"Model profile id {profile_id!r} is not filename-safe; use a bare id, not a path"
+        raise ValueError(msg)
+
+
 def save_profile(profile: ModelProfile) -> Path:
     """Serialize *profile* to YAML and write to ``~/.chrys/models/{id}.yaml``.
 
     Returns the path written.
+
+    Raises:
+        ValueError: If ``profile.id`` is not filename-safe.
     """
+    _require_filename_safe_id(profile.id)
     target_dir = _user_profiles_dir()
     target_dir.mkdir(parents=True, exist_ok=True)
     path = target_dir / f"{profile.id}.yaml"
@@ -63,12 +74,26 @@ def save_profile(profile: ModelProfile) -> Path:
     return path
 
 
-def delete_profile(profile_id: str) -> bool:
+def delete_profile(profile_id: str, *, path: Path | None = None) -> bool:
     """Delete the model profile YAML file for *profile_id*.
 
+    When *path* is given, that exact file is removed — the on-disk filename may
+    differ from the id (the loader accepts ``.yml`` files and an ``id`` field
+    that does not match the filename stem).  The target must live in the user
+    profiles directory; anything elsewhere is refused.  When *path* is omitted,
+    the canonical ``<id>.yaml`` name is used.
+
     Returns True if the file existed and was removed, False otherwise.
+
+    Raises:
+        ValueError: If ``profile_id`` is not filename-safe.
     """
-    path = _user_profiles_dir() / f"{profile_id}.yaml"
+    _require_filename_safe_id(profile_id)
+    directory = _user_profiles_dir()
+    if path is None:
+        path = directory / f"{profile_id}.yaml"
+    elif path.parent != directory:
+        return False
     if path.is_file():
         path.unlink()
         logger.debug("Deleted model profile %s", path)

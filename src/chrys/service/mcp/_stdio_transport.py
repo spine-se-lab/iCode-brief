@@ -20,14 +20,15 @@ import shutil
 import stat
 import subprocess
 import sys
+import unicodedata
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from types import TracebackType
 from typing import Any, TextIO, cast
 
-from chrys.foundation.i18n.formatting import sanitize_legacy_block, sanitize_legacy_scalar
-from chrys.foundation.platform.files import surrogate_safe_text
+from chrys.foundation.errors import format_exception_log_summary, format_exception_traceback_for_log
+from chrys.foundation.i18n.formatting import sanitize_legacy_block
 from chrys.foundation.platform.runtime_paths import (
     is_windows_store_python_stub,
     path_env_key,
@@ -60,9 +61,8 @@ MAX_BANNER_LINE_CHARS = 200
 MAX_STDIO_STDERR_BYTES_CAPTURED = 16 * 1024
 
 # The full tail lives on ``MCPConnectionError.stderr_tail`` (structured
-# consumers and tests read it there); the error *message* — which is what the
-# warning toast, the MCP Test dialog and runtime details currently show —
-# previews only the last few lines, each capped like banner lines.
+# consumers and tests read it there). The MCP Test dialog and runtime details
+# preview the last few lines; the warning toast reports only their count.
 MAX_STDIO_STDERR_PREVIEW_LINES = 10
 
 # Display cap for filesystem-derived paths (executable, cwd) in error messages.
@@ -148,14 +148,19 @@ class _StdioFailureDiagnostics:
     effective_cwd: str = ""
 
 
-def _display_path(value: str) -> str:
-    """Make a raw filesystem path safe for a single-line message.
+_ESCAPED_PATH_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 
-    Paths come from ``os.fsdecode`` and config, so they may carry lone
-    surrogates (not UTF-8 encodable) or control characters (which could forge
-    extra diagnostic lines).  The raw value stays on the exception attribute.
-    """
-    text = sanitize_legacy_scalar(surrogate_safe_text(value))
+
+def format_stdio_path(path: str) -> str:
+    """Escape control, bidi, line-separator, and surrogate characters for single-line display."""
+    return "".join(
+        ascii(char)[1:-1] if unicodedata.category(char) in _ESCAPED_PATH_CATEGORIES else char for char in path
+    )
+
+
+def _display_path(value: str) -> str:
+    """Bound the path in error messages. The exception attribute keeps the raw value."""
+    text = format_stdio_path(value)
     if len(text) > MAX_STDIO_PATH_DISPLAY_CHARS:
         text = text[: MAX_STDIO_PATH_DISPLAY_CHARS - 1] + "…"
     return text
@@ -560,12 +565,13 @@ async def tolerant_stdio_client(
                             if not warned_once:
                                 warned_once = True
                                 logger.warning(
-                                    "MCP stdio server emitted non-JSON line on stdout (dropped): %r",
-                                    line[:200],
+                                    "MCP stdio server emitted non-JSON line on stdout (dropped, %d chars)",
+                                    len(line),
                                 )
                             else:
                                 logger.debug(
-                                    "MCP stdio server emitted non-JSON line on stdout (dropped): %r", line[:200]
+                                    "MCP stdio server emitted non-JSON line on stdout (dropped, %d chars)",
+                                    len(line),
                                 )
                             continue
 
@@ -578,7 +584,13 @@ async def tolerant_stdio_client(
                             # it (in practice — once the pending request
                             # times out under our injected
                             # ``request_timeout`` floor).
-                            logger.exception("Failed to parse JSONRPC message from server")
+                            summary = format_exception_log_summary(exc)
+                            logger.error("Failed to parse JSONRPC message from server: %s", summary)
+                            if logger.isEnabledFor(logging.DEBUG):
+                                logger.debug(
+                                    "JSONRPC parse failure traceback:\n%s",
+                                    format_exception_traceback_for_log(exc, summary=summary),
+                                )
                             await read_stream_writer.send(exc)
                             continue
 

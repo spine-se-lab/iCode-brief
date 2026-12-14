@@ -118,7 +118,21 @@ class Selection:
 # rule below rather than by a filesystem-wide watch.
 ARCHITECTURE_RULES = (
     TestRule("tests/architecture/test_hygiene_workspace_plans.py", ("src/chrys/**",)),
+    TestRule("tests/architecture/test_hygiene_workspace_reads.py", ("src/chrys/**",)),
     TestRule("tests/architecture/test_analytics_facts.py", ("src/chrys/service/analytics/**",)),
+    TestRule(
+        "tests/architecture/test_approval_runtime_boundaries.py",
+        (
+            "src/chrys/foundation/models/execution_validity.py",
+            "src/chrys/foundation/models/approval_evidence.py",
+            "src/chrys/kernel/**",
+            "src/chrys/service/approval/**",
+            "src/chrys/service/agent_middleware/control/approval.py",
+            "src/chrys/orchestration/engine/build/builder.py",
+            "src/chrys/orchestration/sub_agents/tools.py",
+            "src/chrys/orchestration/workflows/agent_node_build.py",
+        ),
+    ),
     TestRule(
         "tests/architecture/test_chrys_test.py",
         ("AGENTS.md", "README.md", "scripts/chrys_test.py", "tests/architecture/**", ".github/workflows/**"),
@@ -141,7 +155,7 @@ ARCHITECTURE_RULES = (
         ("src/chrys/app/tui/**", "src/chrys/foundation/i18n/**"),
     ),
     TestRule("tests/architecture/test_hygiene_lazy_imports.py", ("src/chrys/**",)),
-    TestRule("tests/architecture/test_hygiene_llm_client_owners.py", ("src/chrys/**", "src/compass/**")),
+    TestRule("tests/architecture/test_hygiene_llm_client_owners.py", ("src/chrys/**",)),
     TestRule("tests/architecture/test_hygiene_pillow_formats.py", ("src/chrys/**",)),
     TestRule("tests/architecture/test_hygiene_reminder_sources.py", ("src/chrys/**",)),
     TestRule("tests/architecture/test_hygiene_session_surface.py"),
@@ -151,6 +165,7 @@ ARCHITECTURE_RULES = (
     TestRule("tests/architecture/test_hygiene_tui_bindings.py", ("src/chrys/app/tui/**",)),
     TestRule("tests/architecture/test_hygiene_tui_locale_controller.py"),
     TestRule("tests/architecture/test_hygiene_tui_prose.py", ("src/chrys/app/tui/**",)),
+    TestRule("tests/architecture/test_hygiene_tui_tab_strips.py"),
     TestRule("tests/architecture/test_hygiene_user_turn_events.py", ("src/chrys/app/tui/**",)),
     TestRule("tests/architecture/test_layering.py", ("src/chrys/**",)),
     TestRule("tests/architecture/test_network_egress.py"),
@@ -218,7 +233,6 @@ REGULAR_RULES = (
         "tests/orchestration/workflows/test_session_workspace.py",
         ("tests/support/fixtures/workspace_legacy/workflow-*.json",),
     ),
-    TestRule("tests/integration/compass", ("plugins/compass/**",)),
     TestRule("tests/app/tui/support/test_clipboard_process.py", ("src/chrys/foundation/platform/clipboard_worker.py",)),
     TestRule("tests/service/mcp/test_cache_e2e.py", ("tests/service/mcp/mcp_cache_probe_server.py",)),
     TestRule("tests/orchestration/engine/build/test_initialization.py", ("tests/support/mcp_reload_probe_server.py",)),
@@ -226,6 +240,8 @@ REGULAR_RULES = (
     TestRule("tests/service/approval/test_formal_core.py", ("src/chrys/service/approval/principles.json",)),
     TestRule("tests/app/tui/screens/test_approval_review_reason.py", ("src/chrys/service/approval/principles.json",)),
     TestRule("tests/foundation/test_documentation.py", ("pyproject.toml", "docs/index.yaml")),
+    # Calibration is imported dynamically by its tests.
+    TestRule("tests/app/tui/support/test_gc_freeze_calibration.py", ("scripts/calibrate_gc_freeze.py",)),
     # Builds a wheel in a subprocess: the build hook compiles the PO into it.
     TestRule(
         "tests/integration/test_distribution_artifacts.py",
@@ -245,6 +261,7 @@ REGULAR_RULES = (
             "tests/support/mcp_reload_probe_server.py",
         ),
     ),
+    TestRule("tests/app/acp/test_settings_reload_full.py", ("tests/support/mcp_reload_probe_server.py",)),
     TestRule("tests/app/tui/screens/test_reload_mcp.py", ("tests/support/mcp_reload_probe_server.py",)),
     TestRule("tests/service/mcp/test_stdio_cwd.py", ("tests/service/mcp/mcp_cwd_server.py",)),
     TestRule("tests/orchestration/engine/test_settings_reload.py", ("tests/support/mcp_reload_probe_server.py",)),
@@ -269,7 +286,15 @@ REGULAR_RULES = (
     TestRule("tests/support/test_workflow_previews.py", _WORKFLOW_WORKER_HOST),
     TestRule("tests/service/workflows/test_py39_harness.py", _WORKFLOW_WORKER_HOST),
     TestRule("tests/service/agent_middleware/test_reminder_lifecycle.py", _REMINDER_PIPELINE),
-    TestRule("tests/service/llm/test_client_contracts.py", _LLM_CLIENT_SOURCES),
+    TestRule(
+        "tests/service/llm/test_client_contracts.py",
+        (
+            *_LLM_CLIENT_SOURCES,
+            "src/chrys/foundation/platform/**",
+            "src/chrys/foundation/text/**",
+            "src/chrys/kernel/**",
+        ),
+    ),
     TestRule("tests/service/llm/test_persisted_names.py", ("src/chrys/service/llm/**",)),
     TestRule("tests/app/features/buddy", ("src/chrys/app/features/buddy/sprites/*.toml",)),
     # The install scripts run in a subprocess.
@@ -284,6 +309,75 @@ REGULAR_RULES = (
             "src/chrys/app/tui/widgets/editor/**",
             "src/chrys/app/tui/screens/dialogs/editor.py",
         ),
+    ),
+    # Reads vendored engine sources and sandbox package files by path.
+    TestRule(
+        "tests/service/sandbox/test_backend.py",
+        (
+            "third_party/jiuwenbox/src/jiuwenbox/server/sandbox_manager.py",
+            "third_party/jiuwenbox/src/jiuwenbox/server/policy_engine.py",
+            "third_party/jiuwenbox/src/jiuwenbox/models/sandbox.py",
+            "src/chrys/service/sandbox/__init__.py",
+            "src/chrys/service/sandbox/types.py",
+            "src/chrys/service/sandbox/client.py",
+            "src/chrys/service/sandbox/backend.py",
+        ),
+    ),
+    # Scans the source tree for engine imports and reads the dependency pins by path.
+    TestRule(
+        "tests/service/sandbox/test_supervisor.py",
+        ("src/chrys/**", "pyproject.toml", "uv.lock", "third_party/jiuwenbox/src/jiuwenbox/server/launcher.py"),
+    ),
+    # These tests import vendored runtime modules; third_party/ is not a module root.
+    TestRule(
+        "tests/service/sandbox/test_root_sandbox_identity.py",
+        (
+            "third_party/jiuwenbox/src/jiuwenbox/server/runtime/process.py",
+            "third_party/jiuwenbox/src/jiuwenbox/supervisor/sandbox_daemon.py",
+        ),
+    ),
+    TestRule(
+        "tests/service/sandbox/test_exec_cancel_closes_ipc.py",
+        (
+            "third_party/jiuwenbox/src/jiuwenbox/server/runtime/process.py",
+            "third_party/jiuwenbox/src/jiuwenbox/supervisor/sandbox_daemon.py",
+        ),
+    ),
+    TestRule(
+        "tests/service/sandbox/test_daemon_cancel_and_timeout.py",
+        ("third_party/jiuwenbox/src/jiuwenbox/supervisor/sandbox_daemon.py",),
+    ),
+    TestRule(
+        "tests/service/sandbox/test_daemon_ipc_exec_retry.py",
+        (
+            "third_party/jiuwenbox/src/jiuwenbox/server/runtime/process.py",
+            "third_party/jiuwenbox/src/jiuwenbox/supervisor/sandbox_daemon.py",
+        ),
+    ),
+    # These tests import the vendored HTTP server; third_party/ is not a module root.
+    TestRule(
+        "tests/service/sandbox/test_server_auth.py",
+        ("third_party/jiuwenbox/src/jiuwenbox/server/auth.py",),
+    ),
+    TestRule(
+        "tests/service/sandbox/test_server_cors.py",
+        ("third_party/jiuwenbox/src/jiuwenbox/server/app.py",),
+    ),
+    # These import modules across the vendored engine, and those import each other.
+    *(
+        TestRule(f"tests/service/sandbox/{name}.py", ("third_party/jiuwenbox/src/jiuwenbox/**",))
+        for name in (
+            "test_daemon_orphan_sweep",
+            "test_daemon_process_tree",
+            "test_disk_floor_watcher",
+            "test_guarded_proxy_protocol",
+            "test_guarded_proxy_timeout",
+            "test_hidden_host_dirs",
+            "test_launcher_host_exit",
+            "test_offline_network",
+            "test_sandbox_runtime_fixes",
+            "test_sensitive_binds",
+        )
     ),
 )
 

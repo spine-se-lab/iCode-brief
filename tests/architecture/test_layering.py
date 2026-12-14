@@ -1186,7 +1186,12 @@ def test_build_assignment_guard_accepts_candidate_wiring() -> None:
 def _current_record_assignment_lines(source: str, *, module: str) -> list[int]:
     """Only installation, refresh, and close may replace the current records."""
     allowed = {
-        "orchestration/engine/loader.py": {"install", "release_current", "apply_skill_refresh"},
+        "orchestration/engine/loader.py": {
+            "install",
+            "release_current",
+            "apply_skill_refresh",
+            "apply_extension_failures",
+        },
         "orchestration/engine/state/current_agent.py": {"__init__"},
     }
     violations: list[int] = []
@@ -1366,7 +1371,7 @@ def test_manifest_guard_keeps_aliases_local_and_distinguishes_new_values(source:
     assert _manifest_mutation_lines(source) == []
 
 
-@pytest.mark.parametrize("method", ["commit_build", "apply_skill_refresh", "shutdown"])
+@pytest.mark.parametrize("method", ["commit_build", "apply_skill_refresh", "apply_extension_failures", "shutdown"])
 def test_current_record_guard_rejects_engine_writer_methods(method: str) -> None:
     source = f"def {method}(self):\n    self._current.loaded = None\n"
     assert _current_record_assignment_lines(source, module="orchestration/engine/engine.py") == [2]
@@ -1781,6 +1786,10 @@ def test_background_tasks_have_declared_owners() -> None:
             "loader injection notification set",
         ),
         ("engine", "AgentEngine", "_release"): (1, "engine release task"),
+        ("engine", "AgentEngine", "shutdown"): (
+            1,
+            "a shutdown cancelled before the release returns the sandbox claim, drained with finish_close",
+        ),
         ("execution", "ExecutionLease", "_notify_execution"): (
             1,
             "lease snapshot chain; each publication awaits its predecessor, drained at run completion and owner shutdown",
@@ -1800,6 +1809,10 @@ def test_background_tasks_have_declared_owners() -> None:
         ("loader", "AgentLoader", "_finish_workspace_install"): (
             1,
             "the committed workspace event is drained with finish_close before releasing the rebuild permit",
+        ),
+        ("state/controls", "RuntimeControls", "_rebuild_workspace"): (
+            1,
+            "a saved workspace choice warning is drained with finish_close before releasing the rebuild permit",
         ),
         ("loader", "AgentLoader", "start_outbox_recovery"): (1, "session outbox recovery task"),
         ("workspaces", "SessionWorkspaces", "warn_membership_write"): (
@@ -1838,7 +1851,7 @@ def test_background_tasks_have_declared_owners() -> None:
             1,
             "the fork and its project mapping, drained with finish_close so a cancelled caller still leaves the fork mapped",
         ),
-        ("side_questions", "SideQuestions", "request"): (
+        ("side_questions", "SideQuestions", "_start"): (
             1,
             "tracked request; user cancellation, rollback or session end cancels it with a bounded cleanup grace period",
         ),
@@ -1846,9 +1859,9 @@ def test_background_tasks_have_declared_owners() -> None:
             1,
             "separately tracked commit; quiesce invalidates queued writes under the session write lock",
         ),
-        ("state/controls", "RuntimeControls", "on_workspace_change"): (
+        ("workspaces", "_StopGate", "__init__"): (
             1,
-            "the terminal reply is drained after the workspace permit is released, even on cancellation",
+            "owned by the workspace request that started it; its first write, its install or its end cancels it",
         ),
         ("state/controls", "RuntimeControls", "on_settings_reload"): (
             1,

@@ -7,13 +7,17 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import traceback
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
-from chrys.foundation.errors import clean_error_message, failure_facts
+from chrys.foundation.errors import (
+    clean_error_message,
+    failure_facts,
+    format_exception_log_summary,
+    format_exception_traceback_for_log,
+)
 from chrys.foundation.errors.display import display_fields
 from chrys.foundation.events.types import (
     AgentThinking,
@@ -33,6 +37,7 @@ from chrys.foundation.retry import (
     StreamStall,
 )
 from chrys.foundation.trajectory.envelope import Link, LinkRelation
+from chrys.foundation.trajectory.metadata import read_analytics_item_id
 from chrys.foundation.util.time import parse_created_at
 from chrys.kernel import (
     RESPONSE_READY_KWARG,
@@ -89,6 +94,7 @@ from chrys.service.agent_middleware.events.hosted_tools import (
     HostedToolStartOp,
     HostedToolStatusOp,
     PresentationSinkOperation,
+    last_answer_segment_id,
     next_hosted_run_generation,
 )
 from chrys.service.agent_middleware.events.tool_events import ToolEventRetrySnapshot
@@ -106,7 +112,7 @@ if TYPE_CHECKING:
     from chrys.foundation.events.bus import EventBus
     from chrys.foundation.models.invocations import ContentStatus
     from chrys.foundation.trajectory.context import TrajectoryContext
-    from chrys.kernel import AgentResponse, ChatResponse, LoopRecorder
+    from chrys.kernel import AgentResponse, ChatResponse, LoopRecorder, Message
     from chrys.service.agent_middleware.events.extension_hooks import ExtensionToolHooks
     from chrys.service.agent_middleware.injection import InjectionMiddleware, QueuedInjection
     from chrys.service.context.compaction import UnifiedContextStrategy
@@ -311,6 +317,7 @@ class TurnBindings:
         )
 
         self.backend = KernelConversation(
+            emitter=lambda: self._emitter,
             owner=conversation,
             session=session,
             attempts=self._attempts,
@@ -369,6 +376,7 @@ class TurnBindings:
         # response even when Stop prevents ``run()``/``resume()`` from
         # reaching their normal reset paths.
         self.inputs.pending_continuation_token = None
+        self._session.clear_response_continuation()
         self._interrupt.reset()
 
     def _begin_hosted_baseline(self) -> None:
@@ -426,6 +434,7 @@ class TurnBindings:
                     text=operation.text,
                     is_final=True,
                     structured_output_completed=operation.structured_output_completed,
+                    segment_id=operation.answer_segment_id,
                     **self._assistant_message_event_kwargs(),
                     session_id=self._session_id,
                 )
@@ -543,8 +552,15 @@ class TurnBindings:
         if wire_retry_policy is not None:
             client_kwargs["wire_retry_policy"] = wire_retry_policy
         client_kwargs[RESPONSE_READY_KWARG] = self._response_ready
+
+        def take_consumed() -> list[Message]:
+            messages = self._injection.drain_consumed_injection_messages()
+            for message in messages:
+                self.approval.consume_guidance(read_analytics_item_id(message.additional_properties))
+            return messages
+
         client_kwargs["consumed_injection_message_probe"] = ConsumedInjectionMessageProbe(
-            drain_consumed_injection_messages=self._injection.drain_consumed_injection_messages,
+            drain_consumed_injection_messages=take_consumed,
             commit_consumed_injections=self._injection.commit_logical_call,
         )
         # Chain order is pinned (first = outermost): everything sits inside tool_events,
@@ -629,9 +645,15 @@ class TurnBindings:
         """Start presentation and validation inside the backend pass try."""
         self._bound_emitter = self._invocation_publishers.bind(request.origin)
         self.approval.bind_publisher(self._emitter)
+        self.approval.bind_pass(resources.execution_binding)
+        self._ask_user.bind_validity(resources.execution_binding.validity)
+        self._sleep.bind_validity(resources.execution_binding.validity)
+        self._interrupt.bind_validity(resources.execution_binding.validity)
+        self._hook_commit.bind_validity(resources.execution_binding.validity)
         self.tool_events.bind_origin(request.origin)
         if request.intent is RunIntent.FRESH:
             self.inputs.pending_continuation_token = None
+            self._session.clear_response_continuation()
         self.state.running = True
         self.state.was_interrupted = False
         self.state.run_failed = False
@@ -677,15 +699,19 @@ class TurnBindings:
         if self.backend.active_abort_cause is AbortCause.STEER:
             # An accepted steer gives the pass up however it ends (here while
             # sub-agents stopped first): the turn goes on, so nothing says it failed.
-            logger.warning("Steered pass failed before the steer stopped it: %s", clean_error_message(e))
+            logger.warning(
+                "Steered pass failed before the steer stopped it: %s",
+                format_exception_log_summary(e),
+            )
             return
         self.state.run_failed = True
         self.state.last_error = clean_error_message(e)
-        tb = traceback.format_exc()
+        summary = format_exception_log_summary(e)
+        tb = format_exception_traceback_for_log(e, summary=summary) if logger.isEnabledFor(logging.DEBUG) else None
         # What the failed pass showed stays; its open segment ends before the error.
         await self._finish_content("failed")
         err_msg = self.state.last_error
-        logger.error("Turn error: %s", err_msg)
+        logger.error("Turn error: %s", summary)
         if self._hosted_bridge is not None:
             await self._hosted_bridge.attempt_rejected(err_msg)
         strategy = self._compaction_strategy
@@ -703,7 +729,8 @@ class TurnBindings:
                 facts=failure_facts(e),
             )
         )
-        logger.debug("Turn traceback:\n%s", tb)
+        if tb is not None:
+            logger.debug("Turn traceback:\n%s", tb)
 
     async def finished(self) -> None:
         # The answer the pass showed, taken before a steer's boundary drops it
@@ -743,6 +770,11 @@ class TurnBindings:
                 self._invocation_publishers.unbind(self._bound_emitter.origin)
             self._bound_emitter = None
             self.approval.bind_publisher(None)
+            self.approval.bind_pass(None)
+            self._ask_user.bind_validity(None)
+            self._sleep.bind_validity(None)
+            self._interrupt.bind_validity(None)
+            self._hook_commit.bind_validity(None)
 
     async def _reject_hosted_cards(self) -> None:
         """End the hosted cards of a pass stopped before they finished."""
@@ -866,6 +898,7 @@ class TurnBindings:
                 origin=self._emitter.origin,
                 text=final_text,
                 is_final=True,
+                segment_id=last_answer_segment_id(result.messages[-1].contents) if result.messages else None,
                 **event_kwargs,
                 session_id=self._session_id,
             )

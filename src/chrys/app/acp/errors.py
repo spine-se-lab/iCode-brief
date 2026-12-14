@@ -17,7 +17,7 @@ from typing import Any
 from acp import RequestError
 
 from chrys.app.acp.json_values import json_text, to_json_object
-from chrys.foundation.errors.display import DISPLAY_WITH_HINT
+from chrys.foundation.errors.display import with_display_hint
 from chrys.foundation.events.types import Error
 from chrys.foundation.i18n import MessageRef
 from chrys.foundation.i18n.formatting import format_message
@@ -31,6 +31,18 @@ _INVALID_PARAMS = "Invalid params"
 _MAX_MESSAGE_CHARS = 500
 
 
+def one_line(text: str) -> str:
+    """*text* with every line break folded to a space, so a cut cannot swallow the rest.
+
+    ``details`` for a YAML error quotes the offending source line, so the text really
+    is multiline.  A JSON-RPC ``message`` is one line and is printed as one, so the
+    break has to go before the 500-character cut: cutting at a break would drop the
+    explanation that follows it.  ``splitlines()`` draws the same boundaries
+    :func:`summary` splits on, so a break it would have honoured cannot survive here.
+    """
+    return " ".join(text.splitlines())
+
+
 def summary(text: str) -> str:
     """The first non-blank line of *text*, cut to a length a one-line message can show; empty for blank text.
 
@@ -42,19 +54,45 @@ def summary(text: str) -> str:
     return line[: _MAX_MESSAGE_CHARS - 1].rstrip() + "…"
 
 
+def fits_message(text: str) -> bool:
+    """Whether *text* survives the one-line cut whole, so a caller can send no shorter wording.
+
+    Measured through the same two steps :func:`summary` cuts with — the JSON-safe
+    text first, then the folded lines — because those are the boundaries the wire
+    message is made of.  A caller that keeps a full sentence only while this holds
+    can rely on ``message`` being exactly that sentence; past it, the cut would
+    spend the budget on whatever the sentence happens to start with.
+    """
+    return len(one_line(json_text(text))) <= _MAX_MESSAGE_CHARS
+
+
 def _detailed(code: int, generic: str, data: dict[str, Any]) -> RequestError:
-    details = data.get("details")
-    message = summary(details) if isinstance(details, str) else ""
-    return RequestError(code, message or generic, to_json_object(data))
+    """A JSON-RPC error whose message is ``data["message"]`` if given, else ``data["details"]``.
+
+    ``details`` holds the whole text and can exceed what a one-line message may
+    show, so a caller that has a deliberately shorter wording passes it as
+    ``message``.  That key is a hint for this function only: it never reaches
+    the client in ``data``, and *data* itself is left unmodified.
+    """
+    payload = dict(data)
+    explicit = payload.pop("message", None)
+    details = payload.get("details")
+    if isinstance(explicit, str):
+        text = summary(one_line(explicit))
+    elif isinstance(details, str):
+        text = summary(one_line(details))
+    else:
+        text = ""
+    return RequestError(code, text or generic, to_json_object(payload))
 
 
 def internal_error(data: dict[str, Any]) -> RequestError:
-    """-32603, whose message is ``data["details"]`` when it has one."""
+    """-32603, whose message is ``data["message"]``, else ``data["details"]``, when it has one."""
     return _detailed(INTERNAL_ERROR_CODE, _INTERNAL_ERROR, data)
 
 
 def invalid_params(data: dict[str, Any]) -> RequestError:
-    """-32602, whose message is ``data["details"]`` when it has one."""
+    """-32602, whose message is ``data["message"]``, else ``data["details"]``, when it has one."""
     return _detailed(INVALID_PARAMS_CODE, _INVALID_PARAMS, data)
 
 
@@ -63,9 +101,7 @@ def english_hint(display_message: MessageRef | None, display_hint: MessageRef | 
     if display_message is None:
         return None
     message = format_message(display_message)
-    if display_hint is None:
-        return message
-    return format_message(DISPLAY_WITH_HINT.bind(message=message, hint=format_message(display_hint)))
+    return with_display_hint(message, format_message(display_hint) if display_hint is not None else None)
 
 
 def failure_fields(

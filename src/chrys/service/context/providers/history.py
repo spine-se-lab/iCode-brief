@@ -13,7 +13,8 @@ import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from chrys.foundation.models.history_markers import HistoryMarkerKind
+from chrys.foundation.models.approval_evidence import SUMMARY_COVERS_MESSAGE_COUNT_KEY
+from chrys.foundation.models.history_markers import TURN_INDEX_KEY, HistoryMarkerKind
 from chrys.foundation.models.turns import is_continuation_message
 from chrys.foundation.trajectory.metadata import ensure_analytics_item_id
 from chrys.foundation.util.time import utc_iso
@@ -67,7 +68,6 @@ class CompressedBlock:
 # Sentinel keys for identifying special messages in history
 # ---------------------------------------------------------------------------
 _TURN_ID_KEY = "_turn_id"
-TURN_INDEX_KEY = "_turn"
 _TURN_KEY = TURN_INDEX_KEY
 TURN_STARTED_AT_KEY = "_turn_started_at"
 """On a turn marker: when the pass it closes began, as the user sent its message or pressed Continue or Retry."""
@@ -204,6 +204,7 @@ def _compress_state(
     )
     summary_msg.additional_properties[HistoryMarkerKind.KEY] = HistoryMarkerKind.SUMMARY
     summary_msg.additional_properties[_BLOCK_ID_KEY] = compressed_context_id
+    summary_msg.additional_properties[SUMMARY_COVERS_MESSAGE_COUNT_KEY] = len(replaced)
     # It stands in for the whole folded range from the next request on, so it
     # is stamped where it is minted rather than at the turn-ending save.
     ensure_analytics_item_id(summary_msg.additional_properties)
@@ -296,12 +297,8 @@ class CompressibleHistoryProvider(HistoryProvider):
 
     # ---- HistoryProvider abstract methods ----
 
-    async def get_messages(
-        self, session_id: str | None, *, state: dict[str, Any] | None = None, **kwargs: Any
-    ) -> list[Message]:
-        if state is None:
-            return []
-        messages = state.get("messages", [])
+    @staticmethod
+    def _replayable(message: Message) -> bool:
         # Filter out turn markers (structural metadata), excluded messages
         # (compacted tool-call groups whose summaries replace them), and
         # crash-leftover synthetic ``continue`` nudges — a state-RESIDENT
@@ -311,13 +308,21 @@ class CompressibleHistoryProvider(HistoryProvider):
         # model on every subsequent run.  Injections are NOT filtered: they
         # are real user input.
         # Compressed summaries ARE kept because the LLM needs to see them.
-        return [
-            m
-            for m in messages
-            if not _is_turn_marker(m)
-            and not m.additional_properties.get(_EXCLUDED_KEY, False)
-            and not is_continuation_message(m)
-        ]
+        return (
+            not _is_turn_marker(message)
+            and not message.additional_properties.get(_EXCLUDED_KEY, False)
+            and not is_continuation_message(message)
+        )
+
+    def _has_replayable_messages(self, state: dict[str, Any]) -> bool:
+        return any(self._replayable(m) for m in state.get("messages", ()))
+
+    async def get_messages(
+        self, session_id: str | None, *, state: dict[str, Any] | None = None, **kwargs: Any
+    ) -> list[Message]:
+        if state is None:
+            return []
+        return [m for m in state.get("messages", ()) if self._replayable(m)]
 
     async def save_messages(
         self,

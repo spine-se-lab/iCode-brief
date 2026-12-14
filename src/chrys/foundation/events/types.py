@@ -25,6 +25,7 @@ from chrys.foundation.models.hook_confirmations import (
 )
 from chrys.foundation.models.hook_executions import HookExecutionView
 from chrys.foundation.models.invocations import ContentChannel, ContentStatus, InvocationOrigin
+from chrys.foundation.models.session_surface import SessionSurface
 from chrys.foundation.models.side_questions import SideQuestionEntry
 from chrys.foundation.models.todos import TodoItem
 from chrys.foundation.models.workflow_session import (
@@ -43,6 +44,9 @@ if TYPE_CHECKING:
     # the real dataclass it carries.  ``from __future__ import annotations``
     # (top of file) keeps all annotations as strings, so this import never
     # executes at runtime.
+    import asyncio
+
+    from chrys.foundation.models.workspace_operations import WorkspaceDefinitionEdit
     from chrys.service.mutations.types import RestoreResult
     from chrys.service.state.store import SessionReplay
     from chrys.service.workspaces.registry import RegistrySnapshot
@@ -166,11 +170,20 @@ class UserMessage(Event):
 
 @dataclass
 class SideQuestionRequested(Event):
-    """Ask once beside the main turn, without adding to its history."""
+    """Ask once beside the main turn, without adding to its history.
+
+    ``thread_id`` empty asks a brand-new side question (the thread root is
+    this request's ``request_id``); non-empty follows up on that thread, which
+    the engine admits only while it knows the thread. ``queued`` is the
+    engine's receipt: the request entered the single pending slot instead of
+    starting to run, because another side question is still running.
+    """
 
     request_id: str = ""
     question: str = ""
+    thread_id: str = ""
     accepted: bool = field(default=False, compare=False)
+    queued: bool = field(default=False, compare=False)
 
 
 @dataclass
@@ -192,6 +205,13 @@ class SideQuestionHistoryRequested(Event):
     entries: tuple[SideQuestionEntry, ...] = field(default=(), compare=False)
     accepted: bool = field(default=False, compare=False)
     failed: bool = field(default=False, compare=False)
+    presence_only: bool = field(default=False, compare=False)
+    """Only whether any entry exists: ``entries`` then holds at most one, unordered."""
+
+
+@dataclass(kw_only=True)
+class InvocationSideQuestionStarted(InvocationEvent):
+    """A queued side question dequeued and began running on the backend."""
 
 
 @dataclass(kw_only=True)
@@ -320,26 +340,28 @@ class UserRollback(Event):
     selected_paths: list[str] | None = None
     """Paths to include when ``revert_changes`` is True.
 
-    Either ``None`` ("revert every path in the plan") or a non-empty
-    list restricting the revert to those paths.  The rollback modal
-    sends a concrete list when the user leaves files checked, and
-    ``None`` when ``revert_changes`` is False.  ``[]`` is not a supported
-    input — the modal collapses the "no files checked" case into
-    ``revert_changes=False, selected_paths=None``; any empty list arriving
-    from a server-side caller is treated as ``None`` by the engine.
-    Ignored when ``revert_changes`` is False.
+    ``None`` reverts every eligible path in the plan; an explicit list
+    restricts the revert to those paths (``[]`` reverts no files while still
+    discarding the turns).  Ignored when ``revert_changes`` is False.
     """
+
+    result: SessionTransitionResult | None = field(default=None, init=False, compare=False, repr=False)
 
 
 @dataclass
 class ApprovalResponse(Event):
-    """User responds to an approval request."""
+    """Settlement of an approval wait. Only an explicit choice represents a user decision."""
 
     request_id: str = ""
     approved: bool = False
     reason: str = ""
     modified_args: dict[str, Any] | None = None
     remember_choice: ReuseChoice = ""
+    no_preview: bool = False
+    """Nobody was asked: the frontend could not work out what the write would change (``ApprovalRequest.may_fail_unasked``)."""
+
+    outcome: Literal["user", "judge", "timeout", "cancelled", "error"] = "user"
+    """Existing direct replies are user choices. Adapters must tag unanswered requests."""
 
 
 @dataclass
@@ -433,9 +455,23 @@ class WorkspaceChange(Event):
     primary_cwd: str = ""
     workspace_operation: WorkspaceOperation = field(default_factory=default_workspace_operation)
     workspace_id: str | None = None
+    """For ALIGN_MEMBERSHIP, the installed workspace ID the requester observed; None means Unspecified."""
     require_leave_confirmation: bool = True
     confirmation: WorkspaceConfirmation | None = None
     workspace_snapshot: RegistrySnapshot | None = None
+    delete_workspace: Workspace | None = None
+    """Delete this exact definition at the live workspace's install boundary."""
+    edit_workspace: WorkspaceDefinitionEdit | None = None
+    """Save this edit when the runtime can adopt it."""
+    report_error: bool = True
+    """Let the TUI requester present the result; False leaves presentation to its calling dialog.
+
+    Terminal failures are returned only in result, never broadcast separately.
+    """
+    stop: asyncio.Event | None = None
+    """Set by the requester to abandon the change. It acts only until the change first writes the registry or installs."""
+
+    result: SessionTransitionResult | None = field(default=None, init=False, compare=False, repr=False)
 
 
 @dataclass
@@ -470,11 +506,12 @@ class SetApprovalMode(Event):
     The engine updates ``ApprovalMiddleware`` and echoes ``ApprovalModeUpdated``
     so the TUI can refresh the badge from the authoritative backend state.
     ``persist`` controls whether the mode is also written as the global default;
-    ACP standard session-mode changes are session-scoped and set this false.
+    ACP session-mode changes set this false. A frontend that owns an ordered
+    settings writer can request "frontend" and save the confirmed mode itself.
     """
 
     mode: str = ""  # "manual" | "auto" | "bypass"
-    persist: bool = True
+    persist: bool | Literal["frontend"] = True
 
 
 @dataclass
@@ -593,6 +630,8 @@ class InvocationMessage(InvocationEvent):
     text: str = ""
     is_final: bool = True
     structured_output_completed: bool = False
+    segment_id: str | None = None
+    """The last readable answer segment in the accepted snapshot, if it was projected."""
 
 
 @dataclass
@@ -973,6 +1012,17 @@ class ApprovalRequest(Event):
     verdict flags it (the ACP server always does; the TUI does by default), or
     show it at once with an "Evaluating" spinner.
     """
+    may_fail_unasked: bool = False
+    """A frontend that cannot work out what the write would change may answer ``no_preview`` instead of asking.
+
+    Only where the agent may read that file without asking: the call's error tells what is in it.
+    """
+
+    human_only: bool = False
+    """Require a person even when the request is forwarded to another approval host."""
+
+    file_referent: str | None = None
+    """Resolved target read through a file symlink during an external write."""
 
 
 @dataclass
@@ -1001,6 +1051,11 @@ class ApprovalModeUpdated(Event):
     """
 
     mode: str = ""  # "manual" | "auto" | "bypass"
+    saved_as_default: bool = False
+    """This update also committed the global default for future launches."""
+    save_in_frontend: bool = False
+    """The requesting frontend owns the write for this confirmed choice."""
+    prejudge_warning: Warning | None = None
 
 
 @dataclass
@@ -1082,6 +1137,18 @@ class CompactionFinished(Event):
     last_words: str = ""
     format_violation: str = ""
     failure_reason: str = ""
+
+
+@dataclass
+class InvocationContextUpdate(InvocationEvent):
+    """A newly delivered extension version. Never includes the model-only body."""
+
+    agent_name: str = ""
+    extension_id: str = ""
+    key: str = ""
+    version: int = 0
+    action: str = ""
+    display: str | None = None
 
 
 @dataclass
@@ -1294,6 +1361,8 @@ class Error(Event):
     display_message: MessageRef | None = None
     display_hint: MessageRef | None = None
     """Shown after ``display_message``; never without it."""
+    session_owner_generation: str | None = None
+    """Public lock generation for a contested chat restore from a takeover-capable TUI."""
     facts: FailureFacts | None = None
     """What a failure that raised is (a turn's model or runtime failure); None for Chrys's own refusals and checks."""
     refused_input: RefusedInput | None = None
@@ -1456,6 +1525,8 @@ class AgentLoadFailed(Event):
     """Locale-neutral display reference for future migrated failure producers."""
     display_hint: MessageRef | None = None
     """Shown after ``display_message``; never without it."""
+    report_error: bool = True
+    """Whether the load UI owns the error presentation."""
 
 
 @dataclass
@@ -1543,6 +1614,8 @@ class SessionNew(Event):
     primary_cwd: str = ""
     confirmation: WorkspaceConfirmation | None = None
 
+    result: SessionTransitionResult | None = field(default=None, init=False, compare=False, repr=False)
+
 
 @dataclass
 class SessionRestore(Event):
@@ -1561,7 +1634,7 @@ class SessionRestore(Event):
     # so ACP clients can narrow, swap, or clear scope on load.
     working_dirs: list[str] | None = None
     workspace_snapshot: RegistrySnapshot | None = None
-    """Registry snapshot already read at the entry point for this open."""
+    """Snapshot used by the entry point. A changed membership or primary directory requires a new open."""
     opened_cwd: str = ""
     """Validated workspace primary directory supplied by the TUI precheck for the same snapshot."""
 
@@ -1569,6 +1642,8 @@ class SessionRestore(Event):
     workspace_id: str | None = None
     require_leave_confirmation: bool = True
     confirmation: WorkspaceConfirmation | None = None
+
+    result: SessionTransitionResult | None = field(default=None, init=False, compare=False, repr=False)
 
 
 @dataclass
@@ -1584,13 +1659,15 @@ class SessionClear(Event):
 
     One fenced backend transition: prompt admission is closed for the whole
     operation, the deletion is acknowledged by ``SessionDeleted`` before the
-    fresh session starts, and a failed deletion keeps the current session
-    intact and reports ``Error(code="session_clear_failed")`` — the fresh
-    session is never started in that case.  ``session_id`` must be the
-    engine's active session.
+    fresh session starts. A failed deletion never starts a fresh session;
+    ``result.error`` reports the failure without a terminal broadcast. Before
+    deletion starts the archive is intact; after it starts, files may already
+    have been partially deleted. ``session_id`` must be the engine's active session.
     """
 
     session_id: str | None = ""
+
+    result: SessionTransitionResult | None = field(default=None, init=False, compare=False, repr=False)
 
 
 @dataclass
@@ -1620,6 +1697,10 @@ class SessionSaved(Event):
     """A session has been auto-saved (backend → frontend, triggers history refresh)."""
 
     session_id: str | None = ""
+    updated_at: datetime | None = None
+    """The persisted ordering time. A save can preserve the previous value."""
+    last_surface: SessionSurface | None = None
+    """The persisted surface; ``None`` when the session records none (it then counts as TUI)."""
 
 
 @dataclass
@@ -1670,6 +1751,7 @@ class RollbackResult(Event):
     """
 
     session_id: str | None = ""
+    reached_target: bool = False
     target_turn: int = 0
     """Number of turns kept after the rollback (0 = session start)."""
 
@@ -1718,6 +1800,9 @@ class RollbackResult(Event):
     plan (e.g. another chrys session has an active command in this
     tree).  Per-path hazards are exclusions, never warnings."""
 
+    untouched_paths: list[str] = field(default_factory=list)
+    """Absolute plan paths the file restore never attempted."""
+
 
 @dataclass
 class SessionDeleted(Event):
@@ -1764,19 +1849,27 @@ class WorkspaceUpdated(Event):
     workspace: Workspace | None = None  # Set only when the session belongs to a workspace.
 
 
-@dataclass(kw_only=True)
-class WorkspaceChangeFinished(Event):
-    """Terminal reply to an in-place change with workspace intent, including no-ops.
+@dataclass(frozen=True)
+class SessionTransitionResult:
+    """Immutable terminal outcome written once to the original transition command.
 
-    A current membership, explicit workspace operation or confirmation gives
-    the request workspace intent. Ordinary directory changes in Unspecified
-    use WorkspaceUpdated on success. This reply's error is for the requester
-    waiting on request_id. A standalone Error is for user-facing presentation.
+    ``committed`` records irreversible writes, deletions or runtime handoffs
+    that occurred or may have partially occurred; it does not imply success.
+    ``runtime_session_id`` is ``None`` when no live runtime remains afterwards.
+    Callers read ``error`` (and any payload) from the original command instance
+    instead of matching broadcast events. ``request_id`` associates logs and
+    tests with that request. Payloads carry the same event data as the observer
+    events (and share instances when published together).
     """
 
     request_id: str
+    session_id: str | None = None
+    committed: bool = False
+    runtime_session_id: str | None = None
+    error: Error | Warning | None = None
+    rollback: RollbackResult | None = None
     workspace_update: WorkspaceUpdated | None = None
-    error: Error | None = None
+    missing_cwd: str | None = None
 
 
 @dataclass

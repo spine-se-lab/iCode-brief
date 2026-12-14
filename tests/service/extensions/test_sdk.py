@@ -173,11 +173,21 @@ def test_tool_error_carries_its_message_and_code() -> None:
 def test_a_test_context_creates_only_the_folders_it_was_given(tmp_path: Path) -> None:
     bare = ToolContext.for_testing(tmp_path)
     assert (bare.cwd, bare.workspace_dirs, bare.session_id, bare.agent_name) == (tmp_path, (tmp_path,), None, "test")
+    assert bare.caller_name == bare.agent_name
+    assert bare.invocation_type is bare.invocation_id is None
     assert bare.session_data_dir is None
     with pytest.raises(RuntimeError, match="Pass data_dir="):
         _ = bare.data_dir
 
-    full = ToolContext.for_testing(tmp_path, data_dir=tmp_path / "data", session_data_dir=tmp_path / "session")
+    full = ToolContext.for_testing(
+        tmp_path,
+        data_dir=tmp_path / "data",
+        session_data_dir=tmp_path / "session",
+        caller_name="review",
+        invocation_type="sub_agent",
+        invocation_id="call-1",
+    )
+    assert (full.caller_name, full.invocation_type, full.invocation_id) == ("review", "sub_agent", "call-1")
     assert not (tmp_path / "data").exists()
     assert full.data_dir == tmp_path / "data"
     assert full.data_dir.is_dir()
@@ -315,7 +325,16 @@ def test_a_timeout_is_a_positive_number_of_seconds(declare: Any, timeout: Any) -
 
 
 def test_a_turn_context_is_a_tool_context_with_the_turn_prompt(tmp_path: Path) -> None:
-    turn = TurnContext.for_testing(tmp_path, prompt="Ship it", agent_name="Code", session_id="s1")
+    turn = TurnContext.for_testing(
+        tmp_path,
+        prompt="Ship it",
+        agent_name="Code",
+        session_id="s1",
+        caller_name="node",
+        invocation_type="workflow_node",
+        invocation_id="abc",
+    )
+    assert (turn.caller_name, turn.invocation_type, turn.invocation_id) == ("node", "workflow_node", "abc")
     assert isinstance(turn, ToolContext)
     assert (turn.prompt, turn.cwd, turn.workspace_dirs, turn.agent_name, turn.session_id) == (
         "Ship it",
@@ -364,3 +383,36 @@ def test_importing_the_sdk_loads_no_other_icode_module() -> None:
         stdin=subprocess.DEVNULL,
     ).stdout
     assert loaded.strip() == "['chrys', 'chrys.extensions']"
+
+
+def test_context_update_keys_text_and_presentation() -> None:
+    from chrys.extensions import ContextUpdate, withdraw
+
+    assert withdraw("results.1") == ContextUpdate("results.1", None)
+    for key in ("", "a/b", "a" * 65):
+        with pytest.raises(ValueError):
+            ContextUpdate(key, "status")
+    with pytest.raises(ValueError):
+        ContextUpdate("test", " ")
+    for display in ("line\nbreak", "x" * 161, "a\x1bb"):
+        with pytest.raises(ValueError):
+            ContextUpdate("test", "status", display)
+
+
+def test_runtime_factory_validation_and_injection(tmp_path: Path) -> None:
+    extension = Extension()
+
+    async def create(ctx: ToolContext) -> object:
+        return object()
+
+    with pytest.raises(TypeError, match="async def"):
+        extension.runtime(lambda ctx: None)
+    with pytest.raises(ValueError, match="timeout"):
+        extension.runtime(timeout=0)(create)
+    assert extension.runtime(timeout=3)(create) is create
+    with pytest.raises(ValueError, match="only one runtime"):
+        extension.runtime(create)
+    value = object()
+    assert ToolContext.for_testing(tmp_path, runtime=value).runtime is value
+    assert TurnContext.for_testing(tmp_path, runtime=value).runtime is value
+    assert ToolContext.for_testing(tmp_path).runtime is None

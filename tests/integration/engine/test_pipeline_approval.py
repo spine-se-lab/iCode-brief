@@ -21,11 +21,11 @@ from chrys.app.tui.screens.main.dialog_controllers import ApprovalQueueControlle
 from chrys.foundation.events.types import (
     ApprovalCancelled,
     ApprovalRequest,
+    ApprovalResponse,
     ApprovalReviewed,
     SetApprovalMode,
     UserMessage,
 )
-from chrys.foundation.models.approval_reuse import ReuseChoice
 from chrys.foundation.models.history_markers import HistoryMarkerKind
 from chrys.foundation.tool_kinds import KIND_SKILL
 from chrys.service.approval.judge import ApprovalJudge, JudgeVerdict
@@ -49,7 +49,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from pathlib import Path
 
-    from chrys.app.tui.screens.main.dialog_controllers import ApprovalBypassDecision, ApprovalDialogHandle
+    from chrys.app.tui.screens.main.dialog_controllers import ApprovalDialogHandle
 
 # ---------------------------------------------------------------------------
 # S4: Approval auto-approve with rollback
@@ -292,8 +292,8 @@ class _DeferringApprovalPort:
     async def build_approval_body(self, event: ApprovalRequest) -> object | None:
         return None
 
-    def approval_body_bypass(self, body: object | None) -> ApprovalBypassDecision | None:
-        return None
+    def approval_body_no_preview(self, body: object | None) -> str:
+        return ""
 
     def show_approval_dialog(
         self,
@@ -330,15 +330,8 @@ class _DeferringApprovalPort:
     def update_tool_args(self, call_id: str, args: dict[str, Any]) -> None:
         self.surfaced.append(f"args {call_id}")
 
-    def handle_approval_response(
-        self,
-        request_id: str,
-        approved: bool,
-        reason: str,
-        modified_args: dict[str, Any] | None = None,
-        remember_choice: ReuseChoice = "",
-    ) -> None:
-        self.surfaced.append(f"response {request_id}")
+    def handle_approval_response(self, response: ApprovalResponse) -> None:
+        self.surfaced.append(f"response {response.request_id}")
 
     def run_worker(self, awaitable: Awaitable[Any], *, group: str) -> None:
         self.surfaced.append(f"worker {group}")
@@ -347,6 +340,9 @@ class _DeferringApprovalPort:
 
     async def publish_auto_fulfill_blocked(self, event: ApprovalReviewed) -> None:
         self.surfaced.append(f"blocked {event.request_id}")
+
+    async def publish_no_preview(self, event: ApprovalRequest) -> None:
+        self.surfaced.append(f"no preview {event.request_id}")
 
 
 class TestInterruptWhileTheJudgeReviews:

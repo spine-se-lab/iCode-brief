@@ -34,6 +34,7 @@ from chrys.foundation.events.types import (
 )
 from chrys.foundation.i18n import msg
 from chrys.foundation.models.execution import ExecutionSnapshot
+from chrys.foundation.trajectory.context import trajectory_scope
 from chrys.foundation.util.once_close import finish_close
 from chrys.orchestration.engine.execution import (
     BARE_RETRY,
@@ -222,6 +223,7 @@ class TurnCoordinator:
         """Create the service for one execution attempt."""
         return TurnRunner(
             current=self._current,
+            loader=self._loader,
             session=self._session,
             turn_state=self._turn_state,
             history=self._history,
@@ -724,6 +726,9 @@ class TurnCoordinator:
             # Latched for the run task before any wait: a pass not yet running never starts, and
             # one a steer gives up meanwhile (its cause stays STEER) ends the turn instead of going on.
             self._turn_state.lease.request_pre_executor_interrupt(interrupt_task)
+            # Invalidate the active parent pass synchronously BEFORE awaiting sub-agent cascade,
+            # preserving any already-latched STEER cause while blocking all descendant commits.
+            executor.backend.invalidate_active(AbortCause.USER_CANCEL.value)
         if self._current.loaded is not None and self._current.loaded.sub_agent_tools is not None:
             await self._current.loaded.sub_agent_tools.cascade_abort_all()
         if (
@@ -1160,6 +1165,12 @@ class TurnCoordinator:
     async def _settle_fresh_cleanup(self, cleanup: _FreshTurnCleanup) -> bool:
         """Drain the owned cleanup's trajectory, save, and frontend result together."""
         try:
+            loaded = self._current.loaded
+            if loaded is not None and cleanup.removed_item_ids:
+                scope = loaded.conversation.extension_scope
+                if scope is not None:
+                    with trajectory_scope(self._trajectory_recorder.context()):
+                        await scope.withdraw(loaded.bindings.inputs.origin, inputs=cleanup.removed_item_ids)
             # Snapshot capture reads disk, so commit the cleaned boundary first.
             saved = await self._writer.save_current_session(raise_on_error=True)
             if cleanup.retired_turn is not None:

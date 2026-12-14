@@ -1,19 +1,17 @@
 # Working directory
 
-The working directory is the default directory iCode uses for file operations and command execution. Before asking the agent to modify files, save any unsaved content to disk and record existing changes with a Git commit. This makes it easier to distinguish the agent's changes and restore the previous state if needed.
+The working directory is the default location iCode uses for file operations and shell commands. Before asking an agent to edit code, save unsaved files and commit existing Git changes so you can easily review or revert edits.
 
 ## Choose a working directory at startup
 
-In a terminal, enter the working directory and start iCode:
+Navigate to your working directory and launch iCode:
 
 ```shell
 cd <working-directory>
 icode
 ```
 
-iCode uses the directory it was started in as the working directory.
-
-You can also specify a working directory with `-C` or `--workdir`, without first entering the working directory:
+Or specify the directory with `-C` / `--workdir` without changing directories first:
 
 ```shell
 icode -C <working-directory>
@@ -21,55 +19,90 @@ icode -C <working-directory>
 
 ## Change the working directory during a session
 
-When the agent is idle, click the current working directory path at the right end of the conversation area's bottom border, or enter `/chdir` in the input field to open the "Change Directory" dialog. Browse to and select the target directory. To create a new folder, click the folder it should go in, click "New Folder", enter a name, and press Enter; the new folder is then selected. If you have used the target working directory recently, select it from the "Recent" group on the "Favorites" tab.
+When the agent is idle, click the current directory path at the bottom-right of the conversation area, or run `/chdir` to open the **Change Directory** dialog (you can also create a new folder there or pick from **Recent** under **Favorites**).
 
-If you know the target path, enter the following command in the input field to switch directly:
+If you know the target path, switch directly:
 
 ```text
 /chdir <working-directory>
 ```
 
-`<working-directory>` can be an absolute path or a path relative to the current working directory. If the target does not exist or is not a directory, iCode displays an error and keeps the current working directory.
+`<working-directory>` can be absolute or relative. If it does not exist or is not a directory, iCode shows an error and keeps the current directory.
 
-After the switch, the new working directory path appears at the right end of the conversation area's bottom border. The agent uses the new working directory as the default location for subsequent file reads, commands, and other operations.
+After switching, iCode reloads the active agent along with memory and skills from the new directory (skills load only when "Load working directory skills" is enabled). See [Configure memory](../configuration/memory.md) and [Install and use skills](../extensions/skills.md).
 
-When switching working directories, iCode reloads the current agent and loads memory and skills from the new working directory (its skills only while “Load working directory skills” is on). For configuration details, see [Configure memory](../configuration/memory.md) and [Install and use skills](../extensions/skills.md).
-
-Switching working directories does not create a new session; the current conversation history is preserved. When working on an unrelated project, first enter `/new` to create a new session, then switch working directories in that session. This avoids recording the working directory change in the original session or mixing context from different projects.
+Switching directories in an Unspecified session preserves conversation history. When moving to an unrelated project, run `/new` first to avoid mixing project context.
 
 ## Workspaces
 
-A workspace groups a primary folder and reference folders under a name. A session either belongs to a workspace or is Unspecified: an Unspecified session uses only its working directory, as sessions always have. This release can open workspaces that are already registered; creating and managing workspaces comes in a later release.
+A workspace gives a name to a **primary folder**, optional **reference folders**, and their associated sessions. A session either belongs to a workspace or is **Unspecified** (using only its own working directory).
 
-To start in a workspace, pass its name or ID with `--workspace`. `icode run` accepts the same option. It cannot be combined with `-C`.
+### Create, switch, and manage workspaces
+
+1. Click the workspace label in the bottom status bar, or run `/workspace switch` to open the workspace picker.
+2. Choose **New workspace…**, enter a name, select the primary folder, and use **Add folder…** for any reference folders (each reference folder must exist and cannot match, contain, or be inside the primary folder or another reference folder; duplicate folder sets are not allowed).
+3. Click **Create**. If the current conversation already has messages or saved `/btw` answers, choose **Move this session**, **New session**, or **Cancel**.
+
+Common actions:
+
+- **Switch**: Pick a workspace from the picker or run `/workspace switch <name>`. Choose **Unspecified** to leave the workspace while staying in the current directory.
+- **Edit and delete**: Click **Edit** on a row to rename the workspace or add/remove reference folders (create a new workspace to use a different primary folder). Click **Delete** to remove a workspace—its folders and conversations are kept, and its sessions become Unspecified.
+- **Browse in the sidebar**: The right sidebar opens on the **Workspace** page by default, grouping sessions by workspace (including sessions with only saved `/btw` answers). Hover over the status bar's workspace label to inspect the primary and reference folders.
+- **Session and folder behavior**:
+  - Sessions run in the primary folder and can also access reference folders. Missing reference folders are skipped with a warning.
+  - `/new`, `/clear`, and forking keep the session in its workspace.
+  - Using `/chdir` to leave the primary folder asks for confirmation; moving the session makes it Unspecified, or you can open a new Unspecified session in the target folder instead.
+  - Resuming a workspace session whose primary folder is missing prompts for a replacement folder and opens the session as Unspecified. Starting with `--workspace` when the primary folder is missing reports an error and exits.
+
+### Manage workspaces from the command line
+
+Start directly in a workspace by name or ID with `--workspace` (also supported by `icode run`; prioritizes an exact full ID at startup and cannot be combined with `-C`; passing `-C` pointing to a workspace's primary folder still preserves workspace membership and reference folders for sessions belonging to that workspace):
 
 ```shell
 icode --workspace <workspace-name>
 ```
 
-iCode opens the session in the workspace's primary folder, and the agent can also work in its reference folders. A reference folder that does not exist when the workspace opens is left out.
+Manage workspaces via the CLI without opening the TUI (`new` uses the current directory as the primary folder; workspace selectors accept a case-insensitive name, full ID, or unique ID prefix and must match a single workspace unambiguously; open sessions pick up changes on next open):
 
-`/new`, `/clear` and forking keep the session in its workspace. Switching with `/chdir` to any other folder, a reference folder included, leaves the workspace. If the session already has messages, iCode asks whether to move this session to the new folder or start a new session there.
+```shell
+icode workspace list
+icode workspace list --json
+icode workspace new <name>
+icode workspace rename <workspace> <new-name>
+icode workspace add-folder <workspace> <path>
+icode workspace remove-folder <workspace> <path>
+icode workspace delete <workspace>
+```
 
-If the primary folder no longer exists when you resume a workspace session, iCode asks you to choose a replacement folder, and the session continues there as Unspecified. If you started iCode with `--workspace`, it reports the missing folder and exits.
+### Workspace commands in the terminal and editor
 
-If a folder link in a workspace now points somewhere else, reopen the workspace to use the new target.
+In the TUI, type `/workspace ` (with a trailing space) for action and name suggestions, with the active workspace marked **◦** (see [Slash commands](../../reference/tui-slash-commands.md)):
 
-If your workspace list was saved by a newer version of iCode, this version shows a warning and does not save workspace changes.
+| Command | Effect |
+| --- | --- |
+| `/workspace` | Show usage and available actions |
+| `/workspace switch` | Open the picker in the terminal, or list workspaces and primary folders in an ACP editor |
+| `/workspace switch <name>` | Switch to the named workspace (in an ACP editor, its primary folder must be the current directory) |
+| `/workspace switch Unspecified` | Switch to Unspecified while keeping the working directory (the terminal also accepts the localized label) |
+| `/workspace new <name>` | Create a workspace with the current directory as its primary folder |
+| `/workspace rename <new name>` | Rename the current workspace |
+| `/workspace add-folder <path>` | Add a reference folder to the current workspace |
+| `/workspace remove-folder <path>` | Remove a reference folder from the current workspace |
+| `/workspace delete <name>` | Delete the named workspace immediately (folders and sessions are kept) |
+
+Notes:
+
+- **Names and paths**: Enter names and paths with spaces directly without quotes. Relative paths resolve against the current working directory; absolute paths and `~` are supported. Names are matched case-insensitively and must be unique.
+- **Reserved names**: **Unspecified** and its localized labels are reserved. If an existing workspace uses one, find its full ID via `icode workspace list --json` and rename it with `icode workspace rename <id> <new-name>`.
+- **ACP editors**: To switch to a workspace with a different primary folder in an ACP editor, open that folder, start a new conversation, and run `/workspace switch <name>`. Creating a workspace in an ACP editor moves the current session into it.
 
 ## If the working directory is deleted or moved
 
-If the working directory is deleted or moved outside iCode, for example in a file manager or another terminal, iCode cannot keep using it:
+If the working directory is deleted or moved outside iCode:
 
-- A task that is already running continues. Commands and file operations that need the working directory fail, and the agent tells you that the directory no longer exists.
-- When the task ends, or when you send a message, iCode shows the "Working Folder Not Found" dialog. Click "Choose Folder…" and select a folder; the "Change Directory" dialog opens at the nearest folder that still exists. iCode switches to the selected folder and keeps the current conversation.
-- A message you sent stays in the input field. Send it again after switching.
-- If you close the dialog without choosing a folder, it appears again the next time you send a message. You can also switch with `/chdir`, or move the folder back to where it was.
-
-When you resume a session whose working directory no longer exists, iCode asks you to choose a folder to open the session in. If you cancel during startup with `-s`, you can retry or choose **Start new session**.
-
-If the agent fails to load after iCode has closed the previous session, change directories or switch models to start a new conversation, or try opening the saved session again. The new conversation is Unspecified and starts in the previous folder, or in the startup folder if the previous folder no longer exists.
-
-If you resume the current session in a replacement folder, its running background commands stay in the task list and stop when you close the session or exit iCode.
-
-If you start iCode from a directory that no longer exists, iCode shows an error and exits. Enter an existing directory, or pass `-C` with the full path of the working directory, such as `icode -C ~/projects/my-app`.
+- Any running task continues, though commands and file operations that depend on the working directory fail.
+- When the task finishes or you send a message, iCode displays **Working Folder Not Found**. Click **Choose Folder…** to pick a replacement directory while keeping the conversation and your input draft.
+- Closing the dialog without choosing a folder re-prompts on your next message; you can also switch with `/chdir` or restore the original folder.
+- Background commands already running stay in the task list when resuming in a replacement folder and stop when you close the session or exit iCode.
+- Resuming a saved session whose folder is missing prompts you to pick a replacement folder; canceling during `icode -s` lets you retry or choose **Start new session**.
+- Starting iCode from a missing directory exits with an error. Switch to an existing directory or pass `-C` (for example, `icode -C ~/projects/my-app`).

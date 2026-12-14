@@ -34,7 +34,7 @@ from chrys.app.tui.widgets.chat.messages import (
 from chrys.app.tui.widgets.chat.scroll_controller import ManualScrollGcGuard
 from chrys.app.tui.widgets.chat.toc_model import TurnTocModel
 from chrys.app.tui.widgets.chat.tool_call import ToolGroup
-from chrys.foundation.errors.display import DISPLAY_WITH_HINT
+from chrys.foundation.errors.display import with_display_hint
 from chrys.foundation.events.types import InvocationContentDelta
 from chrys.foundation.i18n import MessageRef
 from chrys.foundation.patches.textual_precompose import precompose_tree
@@ -209,6 +209,11 @@ class TranscriptRetryOp:
 
 
 @dataclass(frozen=True, slots=True)
+class TranscriptNoticeOp:
+    message: str
+
+
+@dataclass(frozen=True, slots=True)
 class TranscriptWarningOp:
     """A non-terminal warning that must not stop running tools."""
 
@@ -231,6 +236,7 @@ type AgentTranscriptOp = (
     | TranscriptResumedOp
     | TranscriptAnswerWithdrawnOp
     | TranscriptRetryOp
+    | TranscriptNoticeOp
     | TranscriptWarningOp
 )
 
@@ -835,9 +841,11 @@ class AgentTranscriptSurface(VerticalScroll, can_focus=True):
         elif isinstance(operation, TranscriptRetryOp):
             message = self._render_message(operation.message)
             if operation.hint is not None:
-                message = render_str(
-                    widget_localizer(self),
-                    DISPLAY_WITH_HINT.bind(message=message, hint=self._render_message(operation.hint)),
+                localizer = widget_localizer(self)
+                message = with_display_hint(
+                    message,
+                    self._render_message(operation.hint),
+                    render=lambda reference: render_str(localizer, reference),
                 )
             if operation.compaction:
                 self._live.show_compaction_retry(
@@ -846,6 +854,8 @@ class AgentTranscriptSurface(VerticalScroll, can_focus=True):
             else:
                 await self._live.prepare_retry()
                 await self._live.add_retry(message, operation.attempt, operation.max_attempts, operation.delay_seconds)
+        elif isinstance(operation, TranscriptNoticeOp):
+            await self._live.add_system(operation.message)
         elif isinstance(operation, TranscriptWarningOp):
             await self._live.add_system(self._render_message(operation.message), warning=True)
 
@@ -916,7 +926,7 @@ class AgentTranscriptSurface(VerticalScroll, can_focus=True):
         if not event.process:
             event.member.fold_member_guide(self)
 
-    async def remove_trailing_status(self) -> None:
+    async def remove_trailing_status(self, *, replacing: bool = False) -> None:
         status = self.failed_turn_status()
         if isinstance(status, (ErrorMessage, InterruptedMessage, RetryMessage)):
             await remove_shielded(status)
@@ -946,6 +956,10 @@ class AgentTranscriptSurface(VerticalScroll, can_focus=True):
 
     def direct_children(self) -> list[Widget]:
         return list(self.children)
+
+    def last_transcript_content(self) -> Widget | None:
+        """Every direct child on this surface is transcript content."""
+        return next(reversed(self.children), None)
 
     def transcript_content_children(self) -> list[Widget]:
         return list(self.children)

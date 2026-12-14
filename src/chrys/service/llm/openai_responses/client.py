@@ -75,13 +75,24 @@ class ResponsesVariant:
     encrypted_reasoning: bool
     # Usage reports DeepSeek's prompt-cache hits.
     reports_prompt_cache_hits: bool
+    # Trailing-turn assistant steps require a non-empty ``reasoning_text``
+    # item when tools are in play (DeepSeek thinking mode rejects missing
+    # or empty ``reasoning_text`` with HTTP 400).
+    pad_trailing_reasoning: bool = False
 
 
 OPENAI_RESPONSES = ResponsesVariant(
-    hosted_provider="openai", stateless=False, encrypted_reasoning=True, reports_prompt_cache_hits=False
+    hosted_provider="openai",
+    stateless=False,
+    encrypted_reasoning=True,
+    reports_prompt_cache_hits=False,
 )
 DEEPSEEK_RESPONSES = ResponsesVariant(
-    hosted_provider="deepseek-openai", stateless=True, encrypted_reasoning=False, reports_prompt_cache_hits=True
+    hosted_provider="deepseek-openai",
+    stateless=True,
+    encrypted_reasoning=False,
+    reports_prompt_cache_hits=True,
+    pad_trailing_reasoning=True,
 )
 
 
@@ -154,7 +165,7 @@ class ResponsesApiClient(WireClient):
             messages, options, model=self.model, variant=self.VARIANT, origin=self.reasoning_origin()
         )
         set_prompt_cache_key(request, options, session_id=self._prompt_cache_session())
-        self._finalize_request(request)
+        self._finalize_projection(request, messages, _context_item, field="input")
         return request
 
     def _prompt_cache_session(self) -> str | None:
@@ -321,3 +332,7 @@ def _service_error(error: Exception) -> ChatClientException:
             f"Responses API request was blocked by a content filter: {error}", inner_exception=error
         )
     return ChatClientException(f"Responses API request failed: {error}", inner_exception=error)
+
+
+def _context_item(text: str) -> dict[str, Any]:
+    return {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}

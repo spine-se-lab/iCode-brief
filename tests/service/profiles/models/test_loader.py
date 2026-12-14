@@ -9,6 +9,7 @@ import logging
 from pathlib import Path
 
 import pytest
+import yaml
 
 from chrys.service.profiles.models.loader import (
     ModelProfileLoadError,
@@ -269,6 +270,46 @@ def test_invalid_numeric_field_raises_load_error(tmp_path: Path) -> None:
 
     with pytest.raises(ModelProfileLoadError, match="http_read_timeout"):
         load_profile_from_yaml(p)
+
+
+@pytest.mark.parametrize("field", ["http_connect_timeout", "http_read_timeout"])
+@pytest.mark.parametrize("value", [".nan", ".inf", "-.inf", "0", "-1", "-0.5"])
+def test_timeouts_must_be_finite_and_positive(tmp_path: Path, field: str, value: str) -> None:
+    """YAML ``.nan``/``.inf`` and non-positive timeouts fail the load with the field named.
+
+    ``.nan`` compares false against every bound, so an unbounded coercion let it
+    reach the SDK, which then failed the first request with an opaque error.
+    """
+
+    p = _write(tmp_path / "bad.yaml", f"name: Bad\n{field}: {value}\n")
+
+    with pytest.raises(ModelProfileLoadError, match=f"'{field}' must be a finite positive number"):
+        load_profile_from_yaml(p)
+
+
+@pytest.mark.parametrize("value", ["0.5", "10", "300.0"])
+def test_positive_finite_timeouts_load_verbatim(tmp_path: Path, value: str) -> None:
+    p = _write(tmp_path / "ok.yaml", f"name: Ok\nhttp_read_timeout: {value}\n")
+
+    assert load_profile_from_yaml(p).http_read_timeout == float(value)
+
+
+@pytest.mark.parametrize("value", [-1, -2, -100])
+def test_negative_retry_count_fails_the_load(tmp_path: Path, value: int) -> None:
+    """A negative SDK retry budget is refused here, not by the SDK's own resolution."""
+
+    p = _write(tmp_path / "bad.yaml", f"name: Bad\nhttp_max_retries: {value}\n")
+
+    with pytest.raises(ModelProfileLoadError, match="'http_max_retries' must be an integer >= 0"):
+        load_profile_from_yaml(p)
+
+
+def test_zero_retry_count_loads(tmp_path: Path) -> None:
+    """Zero retries is the documented way to disable them; only negatives are refused."""
+
+    p = _write(tmp_path / "ok.yaml", "name: Ok\nhttp_max_retries: 0\n")
+
+    assert load_profile_from_yaml(p).http_max_retries == 0
 
 
 def test_load_profiles_from_dir_skips_invalid_numeric_fields(tmp_path: Path) -> None:
@@ -557,3 +598,101 @@ async def test_handwritten_optional_fields_load_at_startup_and_build_a_client(tm
     await client.aclose()
     assert ("http_headers" in caplog.text) == bool(headers)
     assert "private-header-value" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "unsafe_id",
+    [
+        "../escape",
+        "sub/dir",
+        "a\\b",
+        "/abs",
+        "C:\\drive",
+        "a:b",
+        "CON",
+        "NUL",
+        "COM1",
+        " padded",
+        "..",
+        ".",
+    ],
+)
+def test_loader_rejects_filename_unsafe_id_from_yaml(tmp_path: Path, unsafe_id: str) -> None:
+    """An explicit ``id`` field in the YAML that is not filename-safe must fail load."""
+    path = tmp_path / "m.yaml"
+    path.write_text(yaml.safe_dump({"name": "M", "id": unsafe_id}), encoding="utf-8")
+    with pytest.raises(ModelProfileLoadError) as excinfo:
+        load_profile_from_yaml(path)
+    assert excinfo.value.field == "id"
+    assert excinfo.value.log_reason is not None
+    assert "filename-safe" in str(excinfo.value).lower() or "bare filename" in str(excinfo.value).lower()
+
+
+def test_loader_rejects_empty_id_from_yaml(tmp_path: Path) -> None:
+    """An empty ``id`` fails the nonempty check before the filename-safe check."""
+    path = tmp_path / "m.yaml"
+    path.write_text(yaml.safe_dump({"name": "M", "id": ""}), encoding="utf-8")
+    with pytest.raises(ModelProfileLoadError, match="must be nonempty text") as excinfo:
+        load_profile_from_yaml(path)
+    assert excinfo.value.field == "id"
+
+
+def test_loader_rejects_filename_unsafe_id_from_filename_stem(tmp_path: Path) -> None:
+    """If the YAML has no ``id`` field and the filename stem is itself unsafe, load fails.
+
+    macOS and Linux both permit ``local:dev.yaml`` as a filename, so a profile
+    that omits ``id`` would otherwise get the unsafe id ``local:dev``.
+    """
+    path = tmp_path / "local:dev.yaml"
+    path.write_text("name: Local\n", encoding="utf-8")
+    with pytest.raises(ModelProfileLoadError) as excinfo:
+        load_profile_from_yaml(path)
+    assert excinfo.value.field == "id"
+    assert "local:dev" in str(excinfo.value)
+
+
+def test_loader_sets_log_reason_on_id_failure(tmp_path: Path) -> None:
+    """The log_reason on id validation failure must be actionable."""
+    path = tmp_path / "bad.yaml"
+    path.write_text("name: B\nid: CON\n", encoding="utf-8")
+    with pytest.raises(ModelProfileLoadError) as excinfo:
+        load_profile_from_yaml(path)
+    assert excinfo.value.log_reason is not None
+    lower = excinfo.value.log_reason.lower()
+    assert "<safe-id>.yaml" in lower
+    assert "explicit" in lower
+
+
+def test_loader_accepts_normal_ids(tmp_path: Path) -> None:
+    """Sanity check: legitimate bare ids continue to load."""
+    for stem in ("my-model", "gpt4o-mini", "deepseek_r1", "Claude.Opus.4", "foo bar"):
+        p = tmp_path / f"{stem}.yaml"
+        p.write_text("name: OK\n", encoding="utf-8")
+        loaded = load_profile_from_yaml(p)
+        assert loaded.id == stem
+
+
+def test_scan_warning_does_not_echo_rejected_id(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A rejected id must not be echoed into the scan warning.
+
+    Users sometimes paste an endpoint carrying credentials into ``id``.  The
+    scan warning is written to the log verbatim, so it may only carry the fixed
+    reason and the migration hint.
+    """
+    secret = "fake-secret-marker-7f3a"
+    bad_path = _write(
+        tmp_path / "profile.yaml",
+        f"name: B\nid: 'https://user:pw@example.test/v1?key={secret}'\n",
+    )
+
+    with caplog.at_level("WARNING"):
+        profiles = load_profiles_from_dir(tmp_path)
+
+    assert profiles == []
+    assert f"Skipping invalid model profile {bad_path}" in caplog.text
+    assert "<safe-id>.yaml" in caplog.text
+    assert secret not in caplog.text
+    assert "example.test" not in caplog.text

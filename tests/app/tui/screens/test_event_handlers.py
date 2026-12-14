@@ -77,6 +77,7 @@ def test_approval_mode_updated_updates_state_header_and_notification() -> None:
     notifications: list[tuple[str, str, str, float | None]] = []
     debug_log: list[tuple[str, str]] = []
     screen = SimpleNamespace(
+        is_mounted=True,
         _debug=lambda key, message="": debug_log.append((key, message)),
         header_approval_mode=ApprovalMode.MANUAL,
         notify=lambda message, *, title, severity="information", timeout=3, markup=False: notifications.append(
@@ -94,7 +95,7 @@ def test_approval_mode_updated_updates_state_header_and_notification() -> None:
 
 
 async def test_startup_migration_uses_one_system_line(monkeypatch: pytest.MonkeyPatch) -> None:
-    handler = make_backend_handler(SimpleNamespace())
+    handler = make_backend_handler(SimpleNamespace(is_mounted=True))
     messages = []
 
     async def add_system(message: str) -> None:
@@ -112,7 +113,7 @@ def test_settings_reloaded_reprojects_notification_settings() -> None:
     # only installed new settings must trigger a re-projection or an external
     # document edit would never reach it.
     calls: list[str] = []
-    screen = SimpleNamespace(_refresh_notification_settings=lambda: calls.append("refreshed"))
+    screen = SimpleNamespace(is_mounted=True, _refresh_notification_settings=lambda: calls.append("refreshed"))
     handler = make_backend_handler(screen)
 
     asyncio.run(handler.on_settings_reloaded(SettingsReloaded()))
@@ -126,7 +127,7 @@ def test_settings_reloaded_reprojects_the_verify_command_word_list() -> None:
     # only installed a new value must push it through or actions keep being
     # classified against the previous document until the screen is rebuilt.
     calls: list[str] = []
-    screen = SimpleNamespace(_refresh_trajectory_verify_commands=lambda: calls.append("reprojected"))
+    screen = SimpleNamespace(is_mounted=True, _refresh_trajectory_verify_commands=lambda: calls.append("reprojected"))
     handler = make_backend_handler(screen)
 
     asyncio.run(handler.on_settings_reloaded(SettingsReloaded()))
@@ -172,7 +173,9 @@ def _make_pause_handler(agent_running: bool) -> tuple[BackendEventHandler, list[
     def _query_one(_cls):
         return _FakePanel()
 
-    screen = SimpleNamespace(_state=MainScreenState(run=RunState(agent_running=agent_running)), query_one=_query_one)
+    screen = SimpleNamespace(
+        is_mounted=True, _state=MainScreenState(run=RunState(agent_running=agent_running)), query_one=_query_one
+    )
     handler = make_backend_handler(screen)
     return handler, calls
 
@@ -240,7 +243,9 @@ def test_a_withdrawn_answer_leaves_the_view_that_shows_it(origin: InvocationOrig
         def sub_agent_answer_withdrawn(self, invocation_id: str, segment_ids: tuple[str, ...]) -> None:
             calls.append(("sub_agent", invocation_id, segment_ids))
 
-    screen = SimpleNamespace(_state=MainScreenState(run=RunState()), query_one=lambda _cls: _FakePanel())
+    screen = SimpleNamespace(
+        is_mounted=True, _state=MainScreenState(run=RunState()), query_one=lambda _cls: _FakePanel()
+    )
     handler = make_backend_handler(screen)
 
     asyncio.run(handler.on_answer_withdrawn(InvocationAnswerWithdrawn(origin=origin, segment_ids=("seg-1",))))
@@ -304,6 +309,8 @@ def _make_compaction_handler(agent_running: bool) -> tuple[BackendEventHandler, 
     calls: list[tuple] = []
 
     class _FakeWidget:
+        resuming = False
+
         async def add_compaction_start(self, compaction_id: str) -> None:
             calls.append(("add", compaction_id))
 
@@ -323,7 +330,9 @@ def _make_compaction_handler(agent_running: bool) -> tuple[BackendEventHandler, 
 
     widget = _FakeWidget()
     screen = SimpleNamespace(
-        _state=MainScreenState(run=RunState(agent_running=agent_running)), query_one=lambda _cls: widget
+        is_mounted=True,
+        _state=MainScreenState(run=RunState(agent_running=agent_running)),
+        query_one=lambda _cls: widget,
     )
     handler = make_backend_handler(screen)
     return handler, calls
@@ -415,7 +424,7 @@ def test_on_context_compressed_forwards_turn_range_to_sidebar() -> None:
             return sidebar
         raise AssertionError(f"unexpected query_one({cls.__name__})")
 
-    screen = SimpleNamespace(query_one=query_one, _update_toc=lambda: calls.append(("toc",)))
+    screen = SimpleNamespace(is_mounted=True, query_one=query_one, _update_toc=lambda: calls.append(("toc",)))
     handler = make_backend_handler(screen)
 
     asyncio.run(
@@ -441,7 +450,7 @@ def test_on_context_pressure_surfaces_user_visible_warning() -> None:
     def notify(message: str, *, title: str, severity: str, **_kwargs: object) -> None:
         notifications.append((message, title, severity))
 
-    screen = SimpleNamespace(notify=notify, _debug=lambda *args: debug_calls.append(args))
+    screen = SimpleNamespace(is_mounted=True, notify=notify, _debug=lambda *args: debug_calls.append(args))
     handler = make_backend_handler(screen)
 
     asyncio.run(
@@ -479,7 +488,7 @@ def test_on_context_pressure_does_not_suppress_later_sub_agent_invocations() -> 
     def notify(message: str, **_kwargs: object) -> None:
         notifications.append(message)
 
-    screen = SimpleNamespace(notify=notify, _debug=lambda *_args: None)
+    screen = SimpleNamespace(is_mounted=True, notify=notify, _debug=lambda *_args: None)
     handler = make_backend_handler(screen)
 
     for invocation_id in ("inv-1", "inv-2"):
@@ -513,7 +522,9 @@ def test_sub_agent_invocation_start_forwards_display_name() -> None:
             calls.append((parent_call_id, invocation_id, agent_name, sub_agent_log_file, tool_name))
 
     panel = _FakePanel()
-    screen = SimpleNamespace(_state=MainScreenState(run=RunState(agent_running=True)), query_one=lambda _cls: panel)
+    screen = SimpleNamespace(
+        is_mounted=True, _state=MainScreenState(run=RunState(agent_running=True)), query_one=lambda _cls: panel
+    )
     handler = make_backend_handler(screen)
 
     asyncio.run(
@@ -539,7 +550,9 @@ def test_sub_agent_interrupted_tool_result_preserves_canonical_status() -> None:
             calls.append(kwargs)
 
     panel = _FakePanel()
-    screen = SimpleNamespace(_state=MainScreenState(run=RunState(agent_running=True)), query_one=lambda _cls: panel)
+    screen = SimpleNamespace(
+        is_mounted=True, _state=MainScreenState(run=RunState(agent_running=True)), query_one=lambda _cls: panel
+    )
     handler = make_backend_handler(screen)
 
     asyncio.run(
@@ -618,7 +631,7 @@ def test_on_retry_attempt_calls_prepare_retry_before_add_retry() -> None:
         pass
 
     screen = SimpleNamespace(
-        _state=MainScreenState(run=RunState(agent_running=True)), query_one=_query_one, _debug=_debug
+        is_mounted=True, _state=MainScreenState(run=RunState(agent_running=True)), query_one=_query_one, _debug=_debug
     )
     handler = make_backend_handler(screen)
 
@@ -670,7 +683,10 @@ def test_on_retry_attempt_compaction_scope_uses_detail_without_parsing_message()
         raise AssertionError(f"unexpected query_one({cls.__name__})")
 
     screen = SimpleNamespace(
-        _state=MainScreenState(run=RunState(agent_running=True)), query_one=_query_one, _debug=lambda *_: None
+        is_mounted=True,
+        _state=MainScreenState(run=RunState(agent_running=True)),
+        query_one=_query_one,
+        _debug=lambda *_: None,
     )
     handler = make_backend_handler(screen)
 
@@ -726,7 +742,10 @@ def test_retry_attempt_display_message_localizes_banner_and_keeps_english_bytes(
             raise AssertionError(f"unexpected query_one({cls.__name__})")
 
         screen = SimpleNamespace(
-            _state=MainScreenState(run=RunState(agent_running=True)), query_one=_query_one, _debug=lambda *_: None
+            is_mounted=True,
+            _state=MainScreenState(run=RunState(agent_running=True)),
+            query_one=_query_one,
+            _debug=lambda *_: None,
         )
         return make_backend_handler(screen, locale_controller=locale_controller), banners, cards
 
@@ -781,7 +800,10 @@ def test_on_retry_attempt_skipped_when_not_running() -> None:
         raise AssertionError("query_one must not be called when the agent is not running")
 
     screen = SimpleNamespace(
-        _state=MainScreenState(run=RunState(agent_running=False)), query_one=_query_one, _debug=lambda *_: None
+        is_mounted=True,
+        _state=MainScreenState(run=RunState(agent_running=False)),
+        query_one=_query_one,
+        _debug=lambda *_: None,
     )
     handler = make_backend_handler(screen)
 
@@ -828,6 +850,7 @@ def test_consumed_injection_unlocks_even_if_chat_render_fails() -> None:
         raise AssertionError(f"unexpected query_one({cls})")
 
     screen = SimpleNamespace(
+        is_mounted=True,
         query_one=query_one,
         _update_toc=lambda: calls.append("update_toc"),
         _debug=lambda *_args: calls.append("debug"),
@@ -881,6 +904,7 @@ def _make_injection_outcome_screen(calls: list[object]) -> SimpleNamespace:
         raise AssertionError(f"unexpected query_one({cls})")
 
     return SimpleNamespace(
+        is_mounted=True,
         query_one=query_one,
         _state=MainScreenState(run=RunState(agent_running=True)),
         _session_title=SimpleNamespace(set_terminal_title_for_user_message=lambda text: calls.append(("title", text))),
@@ -947,13 +971,14 @@ def test_matching_consumed_injection_result_unlocks_and_clears_pending() -> None
 
 
 def test_backend_handler_defers_agent_message_while_user_bubble_is_rendering() -> None:
-    state = MainScreenState()
+    state = MainScreenState(run=RunState(agent_running=True))
     state.render_gate.begin()
 
     def query_one(_cls: object) -> object:
         raise AssertionError("agent message should be deferred")
 
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=state,
         query_one=query_one,
     )
@@ -961,6 +986,7 @@ def test_backend_handler_defers_agent_message_while_user_bubble_is_rendering() -
     event = InvocationMessage(text="fast", is_final=True, origin=InvocationOrigin("turn", "", "turn-test", None))
 
     asyncio.run(handler.on_agent_message(event))
+    assert state.run.final_reply_received
 
     replayed: list[object] = []
 
@@ -1009,6 +1035,7 @@ def test_final_agent_message_keeps_gate_and_prestamps_terminal_absorb(
 
     gc_messages = _GcMessages()
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=MainScreenState(run=RunState(agent_running=True)),
         _gc_messages=gc_messages,
         _session_title=fake_session_title(mark_terminal_title_completed=lambda: order.append("completed")),
@@ -1050,14 +1077,23 @@ def test_final_agent_message_tells_when_its_turn_began() -> None:
             text: str,
             *,
             structured_output_completed: bool = False,
+            answer_segment_id: str | None = None,
             created_at: datetime | None = None,
             turn_started_at: datetime | None = None,
         ) -> None:
-            rendered.append({"text": text, "created_at": created_at, "turn_started_at": turn_started_at})
+            rendered.append(
+                {
+                    "text": text,
+                    "answer_segment_id": answer_segment_id,
+                    "created_at": created_at,
+                    "turn_started_at": turn_started_at,
+                }
+            )
 
     status = _FakeStatusBar()
     panel = _FakeChatPanel()
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=MainScreenState(run=RunState(agent_running=True, started_at=began)),
         _gc_messages=[],
         _session_title=fake_session_title(),
@@ -1070,12 +1106,18 @@ def test_final_agent_message_tells_when_its_turn_began() -> None:
     asyncio.run(
         handler.on_agent_message(
             InvocationMessage(
-                text="done", is_final=True, origin=InvocationOrigin("turn", "", "turn-test", None), timestamp=finished
+                text="done",
+                is_final=True,
+                segment_id="answer",
+                origin=InvocationOrigin("turn", "", "turn-test", None),
+                timestamp=finished,
             )
         )
     )
 
-    assert rendered == [{"text": "done", "created_at": finished, "turn_started_at": began}]
+    assert rendered == [
+        {"text": "done", "answer_segment_id": "answer", "created_at": finished, "turn_started_at": began}
+    ]
 
 
 def test_final_agent_message_render_failure_releases_turn_without_absorb() -> None:
@@ -1104,6 +1146,7 @@ def test_final_agent_message_render_failure_releases_turn_without_absorb() -> No
     running: list[bool] = []
     gc_messages: list[object] = []
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=MainScreenState(run=RunState(agent_running=True)),
         _gc_messages=gc_messages,
         _session_title=fake_session_title(),
@@ -1135,7 +1178,7 @@ def test_prior_run_terminal_message_cannot_stop_new_retry() -> None:
     def query_one(_cls: object) -> object:
         raise AssertionError("stale terminal event must not touch the current retry UI")
 
-    screen = SimpleNamespace(_state=state, query_one=query_one)
+    screen = SimpleNamespace(is_mounted=True, _state=state, query_one=query_one)
     handler = make_backend_handler(screen)
 
     asyncio.run(
@@ -1151,6 +1194,7 @@ def test_prior_run_terminal_message_cannot_stop_new_retry() -> None:
 
     assert state.run.agent_running is True
     assert state.run.generation == 2
+    assert not state.run.final_reply_received
 
 
 async def test_terminal_render_completion_cannot_stop_successor_generation() -> None:
@@ -1184,6 +1228,7 @@ async def test_terminal_render_completion_cannot_stop_successor_generation() -> 
 
     completed: list[None] = []
     screen = SimpleNamespace(
+        is_mounted=True,
         _state=state,
         _gc_messages=gc_messages,
         _session_title=fake_session_title(mark_terminal_title_completed=lambda: completed.append(None)),
@@ -1203,7 +1248,9 @@ async def test_terminal_render_completion_cannot_stop_successor_generation() -> 
         )
     )
     await render_started.wait()
+    assert state.run.final_reply_received
     state.run.generation = 2
+    assert not state.run.final_reply_received
     state.run.agent_running = True
     release_render.set()
     await terminal
@@ -1225,6 +1272,7 @@ def test_todo_list_updated_sets_todo_state_and_debug_logs() -> None:
 
     debug_calls: list[tuple[str, str]] = []
     screen = SimpleNamespace(
+        is_mounted=True,
         _debug=lambda key, message="": debug_calls.append((key, message)),
     )
     handler = make_backend_handler(screen)
@@ -1266,3 +1314,28 @@ async def test_consumed_injection_does_not_clear_a_draft_reclaimed_while_its_bub
     await handler.on_injection_outcome(UserInjectResult(text="sent", injection_id="old", consumed=True))
     assert "unlock_and_clear" not in calls
     assert pending.injection_id == ("new" if requeue else None)
+
+
+async def test_extension_context_shows_only_the_optional_line(monkeypatch):
+    from chrys.foundation.events.types import InvocationContextUpdate
+
+    handler = make_backend_handler(SimpleNamespace(is_mounted=True))
+    messages = []
+
+    async def add_system(message):
+        messages.append(message)
+
+    monkeypatch.setattr(handler._ui(), "add_system", add_system)
+    origin = InvocationOrigin("turn", "", "turn", None)
+    for display in (None, "1 pending"):
+        await handler.on_context_update(InvocationContextUpdate(origin=origin, extension_id="tracker", display=display))
+    for parent in (origin, InvocationOrigin("workflow_node", "", "node", None)):
+        await handler.on_context_update(
+            InvocationContextUpdate(
+                origin=InvocationOrigin("sub_agent", "", "child", parent),
+                agent_name="Scout",
+                extension_id="tracker",
+                display="0 pending",
+            )
+        )
+    assert messages == ["tracker · 1 pending", "Scout · tracker · 0 pending"]

@@ -26,7 +26,7 @@ from chrys.app.parsing import (
 from chrys.foundation.branding import APP_COMMAND, APP_DISPLAY_NAME
 from chrys.foundation.config.settings_store import LoadedSettings
 from chrys.foundation.config.spec import Source
-from chrys.foundation.errors.display import DISPLAY_WITH_HINT
+from chrys.foundation.errors.display import with_display_hint
 from chrys.foundation.events.types import Event, Warning
 from chrys.foundation.i18n import DisplaySequence, MessageRef, msg
 from chrys.foundation.i18n.formatting import format_message, sanitize_terminal_block
@@ -44,13 +44,15 @@ from chrys.orchestration.session_host import (
     SessionNotFoundError,
     collect_workspace_warnings,
 )
+from chrys.orchestration.startup import start_idle_mutation_cleanup
 from chrys.service.approval.policy import ApprovalMode
+from chrys.service.profiles.file_scan import ProfileDirScan, unreadable_notes
 from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.profiles.models.resolver import (
-    format_available_profile_labels,
     loaded_with_active_model_profile,
     resolve_profile_selector,
 )
+from chrys.service.profiles.models.schema import ModelProfile
 from chrys.service.workspaces.paths import MissingWorkspacePrimary
 from chrys.service.workspaces.registry import WorkspaceRegistryError
 
@@ -80,6 +82,15 @@ _MODEL_PROFILE_NOT_FOUND = msg(
 _MODEL_PROFILE_NOT_FOUND_WITH_AVAILABLE = msg(
     "run.model_profile_not_found_with_available",
     fallback="Model profile not found: {model}. Available model profiles: {available}",
+)
+_MODEL_PROFILE_UNREADABLE = msg(
+    "run.model_profile_unreadable",
+    fallback="Model profile not found: {model}. Could not read these profile files: {files}",
+)
+_MODEL_PROFILE_NOT_FOUND_WITH_AVAILABLE_AND_UNREADABLE = msg(
+    "run.model_profile_not_found_with_available_and_unreadable",
+    fallback="Model profile not found: {model}. Available model profiles: {available}. "
+    "Could not read these profile files: {files}",
 )
 
 
@@ -161,20 +172,36 @@ def _apply_active_model_selection(
     if not model:
         return loaded, None
     registry = ModelProfileRegistry()
-    registry.load_all()
+    target, scan = registry.read_profiles()
+    registry.install_profiles(target, scan)
     profile = resolve_profile_selector(registry, model)
     if profile is None:
-        error_message = f"Model profile not found: {model}"
-        available = format_available_profile_labels(registry)
-        if available:
-            error_message = f"{error_message}. Available model profiles: {available}"
-            profiles = sorted(registry.list_profiles(), key=lambda item: item.name.casefold())
-            labels = DisplaySequence(f"{item.name} ({item.id})" for item in profiles)
-            display_message = _MODEL_PROFILE_NOT_FOUND_WITH_AVAILABLE.bind(model=model, available=labels)
-        else:
-            display_message = _MODEL_PROFILE_NOT_FOUND.bind(model=model)
-        raise ModelProfileNotFoundError(error_message, display_message=display_message)
+        raise _model_profile_not_found(model, registry, scan)
     return loaded_with_active_model_profile(loaded, profile, Source.CLI), registry
+
+
+def _model_profile_not_found(
+    model: str, registry: ModelProfileRegistry, scan: ProfileDirScan[ModelProfile]
+) -> ModelProfileNotFoundError:
+    """The error for a model selector nothing resolved, naming any file that could not be read.
+
+    Two profiles may share a display name, and then the ids in the list are the only
+    way to pick one; naming the unreadable file instead of the list hides that choice.
+    """
+    notes = unreadable_notes(scan)
+    profiles = sorted(registry.list_profiles(), key=lambda item: item.name.casefold())
+    labels = DisplaySequence(f"{item.name} ({item.id})" for item in profiles)
+    if profiles and notes is not None:
+        display_message = _MODEL_PROFILE_NOT_FOUND_WITH_AVAILABLE_AND_UNREADABLE.bind(
+            model=model, available=labels, files=notes
+        )
+    elif notes is not None:
+        display_message = _MODEL_PROFILE_UNREADABLE.bind(model=model, files=notes)
+    elif profiles:
+        display_message = _MODEL_PROFILE_NOT_FOUND_WITH_AVAILABLE.bind(model=model, available=labels)
+    else:
+        display_message = _MODEL_PROFILE_NOT_FOUND.bind(model=model)
+    return ModelProfileNotFoundError(format_message(display_message), display_message=display_message)
 
 
 def _write_result(result: HeadlessRunResult, *, as_json: bool, duration: float) -> None:
@@ -329,6 +356,12 @@ async def run_command(args: argparse.Namespace, holder: PreparedRuntimeHolder) -
             else:
                 progress.warnings(delta)
                 progress.restored(host.session_id or "")
+        # A fresh run has no session backups yet. A restored run has already taken its active lock.
+        start_idle_mutation_cleanup(
+            prepared.loaded,
+            host.sessions_root,
+            opened_identity=host.sessions_root_identity,
+        )
         try:
 
             def workspace_warning(event: Event) -> None:
@@ -426,18 +459,16 @@ def main(argv: list[str] | None = None) -> int:
             message = headless.exception_message(exc)
         else:
             message = runtime.localizer.render(event.display_message)
-            if event.display_hint is not None:
-                message = runtime.localizer.render(
-                    DISPLAY_WITH_HINT.bind(message=message, hint=runtime.localizer.render(event.display_hint))
-                )
             if event.code == "executor_error":
                 # The display says what went wrong; the raw text is the evidence.
                 detail = event.message.strip() or None
+        if event.display_hint is not None:
+            render = runtime.localizer.render if runtime is not None and not args.json else format_message
+            message = with_display_hint(message, render(event.display_hint), render=render)
         if event.code == "session_cwd_missing":
             hint = _localized_or_english(_SESSION_CWD_MISSING_HINT.bind(), as_json=args.json, runtime=runtime)
-            message = _localized_or_english(
-                DISPLAY_WITH_HINT.bind(message=message, hint=hint), as_json=args.json, runtime=runtime
-            )
+            render = runtime.localizer.render if runtime is not None and not args.json else None
+            message = with_display_hint(message, hint, render=render)
         headless.write_error(
             message,
             as_json=args.json,

@@ -36,11 +36,9 @@ pytestmark = CI_LINUX_ONLY
 
 
 _EXCHANGE_WALKER_ALLOWLIST = {
-    # Scans ONE finalized ChatResponse, not transcript exchange boundaries.
-    # Call IDs are audit metadata only; no tool-result pairing is performed.
-    # iter_exchanges skips call-free replies, which Compass must retain.
-    # Pinned by test_public_capture_keeps_call_free_replies_without_pairing_tools.
-    (Path("src/compass/adapters/icode/information.py"), "InformationInput.assistant_messages"),
+    # The SDK projects one message at a time and compares snapshots for retries.
+    # It preserves execution IDs verbatim. ContextPlan owns boundaries and pairing.
+    (Path("src/chrys/service/extension_context.py"), "_RequestSnapshot.capture"),
     # Annotation-occurrence scanner: walks persisted group-annotation runs, not
     # exchanges; result classification only delimits occurrence ends.
     (Path("src/chrys/kernel/compaction.py"), "_partial_tool_call_groups"),
@@ -78,6 +76,11 @@ _EXCHANGE_WALKER_ALLOWLIST = {
     # group partition_groups already cut from iter_exchanges output; which
     # group's call a result answers comes from pair_results (_result_owners).
     (Path("src/chrys/service/llm/openai_responses/replay.py"), "_plan_group"),
+    # Single-response linear prefix projection: snapshots already-emitted
+    # assistant narration and provider-hosted tool parts before each target
+    # local call by object identity; makes no exchange-boundary or pairing
+    # decision.
+    (Path("src/chrys/kernel/evidence.py"), "project_pending_response_prefixes"),
 }
 
 

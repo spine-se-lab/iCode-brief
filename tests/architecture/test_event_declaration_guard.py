@@ -50,6 +50,13 @@ _INVOCATION_PAYLOAD_IDS = {
 }
 
 
+def _invocation_payload_ids(name: str) -> set[str]:
+    # The extension names the producer of a context key. Only origin routes the update.
+    if name == "InvocationContextUpdate":
+        return _INVOCATION_PAYLOAD_IDS | {"extension_id"}
+    return _INVOCATION_PAYLOAD_IDS
+
+
 # Supported grammar (the finite declaration contract for foundation/events):
 # Module: string docstrings; Import/ImportFrom, with future annotations first;
 # at most one import-only if TYPE_CHECKING without else; top-level classes;
@@ -70,7 +77,8 @@ _INVOCATION_PAYLOAD_IDS = {
 # declaration validated by this same grammar. No class-name exceptions.
 # Derived Session correlation: WorkflowRunRequest/WorkflowRunAccepted must
 # redeclare session_id with exactly the declaration below; init=False remains
-# unsupported elsewhere. Their pinned __post_init__ derives it from the target.
+# unsupported elsewhere except the five exactly pinned transition-result fields.
+# Their pinned __post_init__ derives it from the target.
 # Methods: only the registered InvocationEvent sealing methods and Workflow
 # initializers, undecorated, all present, and pinned by SHA-256 of ast.dump.
 # Accepted boundaries, not chased by either line: an import alias for a grammar
@@ -95,6 +103,14 @@ _SUPPORTED_EVENT_METHODS = {
 _DERIVED_SESSION_EVENTS = {"WorkflowRunRequest", "WorkflowRunAccepted"}
 _DERIVED_SESSION_DECLARATION = ast.dump(
     ast.parse("session_id: str | None = field(default=None, init=False)").body[0], include_attributes=False
+)
+
+_SESSION_TRANSITION_EVENTS = {"UserRollback", "SessionRestore", "SessionNew", "SessionClear", "WorkspaceChange"}
+_SESSION_TRANSITION_RESULT_DECLARATION = ast.dump(
+    ast.parse(
+        "result: SessionTransitionResult | None = field(default=None, init=False, compare=False, repr=False)"
+    ).body[0],
+    include_attributes=False,
 )
 
 
@@ -309,6 +325,7 @@ def _declared_event_fields(node: ast.ClassDef, classes: dict[str, ast.ClassDef])
     declared: set[str] = set()
     methods: set[str] = set()
     derived_session = False
+    transition_result = False
     for statement in node.body:
         if _is_docstring(statement) or isinstance(statement, ast.Pass):
             continue
@@ -331,6 +348,12 @@ def _declared_event_fields(node: ast.ClassDef, classes: dict[str, ast.ClassDef])
             )
             derived_session = True
             continue
+        if node.name in _SESSION_TRANSITION_EVENTS and "result" in names:
+            assert ast.dump(statement, include_attributes=False) == _SESSION_TRANSITION_RESULT_DECLARATION, (
+                f"{node.name}: transition result declaration mismatch"
+            )
+            transition_result = True
+            continue
         if "__slots__" in names:
             value = statement.value
             assert isinstance(value, ast.Tuple | ast.List | ast.Set) and all(
@@ -351,6 +374,8 @@ def _declared_event_fields(node: ast.ClassDef, classes: dict[str, ast.ClassDef])
     assert methods == required, (
         f"line {node.lineno}: {node.name}: required event methods: missing {sorted(required - methods)}"
     )
+    if node.name in _SESSION_TRANSITION_EVENTS:
+        assert transition_result, f"{node.name}: transition result declaration missing"
     if node.name in _DERIVED_SESSION_EVENTS:
         assert derived_session, f"{node.name}: derived session_id declaration missing"
     return declared
@@ -387,7 +412,7 @@ def _check_invocation_event_family(source: str) -> None:
         identities = {
             field for field in fields - (envelope & {"event_id", "session_id"}) if field.endswith(("_id", "_ids"))
         }
-        assert identities <= _INVOCATION_PAYLOAD_IDS, f"{name}: route facts through origin, not a second identity"
+        assert identities <= _invocation_payload_ids(name), f"{name}: route facts through origin, not a second identity"
         if name == "InvocationEvent" or "origin" in _declared_event_fields(node, classes):
             origins = [
                 field
@@ -602,7 +627,7 @@ def _check_runtime_invocation_event_family(module: ModuleType, classes: dict[str
                 for field in effective - (envelope & {"event_id", "session_id"})
                 if field.endswith(("_id", "_ids"))
             }
-            assert identities <= _INVOCATION_PAYLOAD_IDS, f"{name}: runtime second payload identity"
+            assert identities <= _invocation_payload_ids(name), f"{name}: runtime second payload identity"
         else:
             if name in _INVOCATION_COMMAND_FIELDS:
                 assert fields - envelope == _INVOCATION_COMMAND_FIELDS[name], f"{name}: runtime command fields"
@@ -1052,6 +1077,11 @@ class InvocationEvent(Event):
         ),
         pytest.param(
             '@dataclass\nclass Bare(InvocationEvent): sibling_id: str = ""', "second payload identity", id="payload-id"
+        ),
+        pytest.param(
+            '@dataclass\nclass Bare(InvocationEvent): extension_id: str = ""',
+            "second payload identity",
+            id="extension-id-outside-context-update",
         ),
         pytest.param(
             '@dataclass\nclass Mix: extra: str = ""\n'
@@ -1529,3 +1559,23 @@ def test_syntax_counterexamples_visible_at_runtime(
     exec(compile(source, "<syntax-runtime>", "exec", dont_inherit=True), vars(module))
     with pytest.raises(AssertionError, match=reason):
         _check_runtime_invocation_event_family(module, _top_level_event_classes(source), source)
+
+
+@pytest.mark.parametrize("event_name", sorted(_SESSION_TRANSITION_EVENTS))
+@pytest.mark.parametrize("mutation", ["missing", "init", "compare", "repr", "default"])
+def test_event_guard_pins_request_local_transition_result(event_name: str, mutation: str) -> None:
+    tree = ast.parse((SRC / "foundation/events/types.py").read_text(encoding="utf-8"))
+    node = next(item for item in tree.body if isinstance(item, ast.ClassDef) and item.name == event_name)
+    field = next(
+        item
+        for item in node.body
+        if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name) and item.target.id == "result"
+    )
+    if mutation == "missing":
+        node.body.remove(field)
+    else:
+        assert isinstance(field.value, ast.Call)
+        keyword = next(item for item in field.value.keywords if item.arg == mutation)
+        keyword.value = ast.Constant(True)
+    with pytest.raises(AssertionError, match="transition result declaration"):
+        _check_invocation_event_family(ast.unparse(ast.fix_missing_locations(tree)))

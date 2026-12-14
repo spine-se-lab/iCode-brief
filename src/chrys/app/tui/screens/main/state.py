@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections import deque
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field, replace
@@ -23,6 +24,8 @@ from chrys.foundation.models.execution import ExecutionSnapshot
 from chrys.foundation.platform import safe_getcwd
 from chrys.service.approval.policy import ApprovalMode
 
+logger = logging.getLogger(__name__)
+
 if TYPE_CHECKING:
     from chrys.app.tui.widgets.chrome.prompt_draft import ChatDraft
     from chrys.foundation.config.settings_store import SettingsHandle
@@ -38,10 +41,12 @@ if TYPE_CHECKING:
         UnansweredInputDropped,
         WorkspaceUpdated,
     )
+    from chrys.foundation.models.workspace import Workspace
     from chrys.orchestration.engine.engine import AgentEngine
     from chrys.service.profiles.agents.registry import AgentProfileRegistry
     from chrys.service.profiles.models.registry import ModelProfileRegistry
     from chrys.service.state.store import StateStore
+    from chrys.service.workspaces.registry import WorkspaceRegistry
 
     DeferredTurnEvent = (
         InvocationMessage
@@ -72,6 +77,16 @@ class MainScreenServices:
     engine_provider: Callable[[], AgentEngine] | None = None
     workspace_mru_max_entries: int = DEFAULT_WORKSPACE_MRU_MAX_ENTRIES
 
+    @property
+    def workspaces(self) -> WorkspaceRegistry:
+        """Use the same registry that stores this chat's membership."""
+        if self.state_store is None:
+            raise RuntimeError("Workspace services require a state store")
+        registry = self.state_store.workspace_registry
+        if registry is None:
+            raise RuntimeError("State store does not provide a workspace registry")
+        return registry
+
     def apply_workspace(
         self, view: WorkspaceViewState, event: SessionReady | SessionRestored | WorkspaceUpdated
     ) -> bool:
@@ -86,8 +101,8 @@ class MainScreenServices:
             if event.workspace is not None
             else roots
         )
-        view.workspace_id = event.workspace.id if event.workspace is not None else None
-        view.workspace_name = event.workspace.name if event.workspace is not None else ""
+        view.membership = event.workspace
+        view.workspace_known = True
         return changed
 
     def execution(self) -> ExecutionSnapshot:
@@ -152,10 +167,16 @@ class RunState:
     has_messages: bool = False
     generation: int = 0
     started_at: datetime | None = None
+    final_reply_generation: int | None = None
+    """The run whose final reply arrived, even while its transcript still renders."""
     # Only the screen writes this: set when a run starts, consumed when it
     # stops. Backend handlers clear ``agent_running`` before the screen sees
     # the stop, so that flag cannot tell the screen a run just ended.
     turn_end_check_pending: bool = False
+
+    @property
+    def final_reply_received(self) -> bool:
+        return self.final_reply_generation == self.generation
 
 
 @dataclass
@@ -192,6 +213,25 @@ class RuntimeState:
             del self.hook_snapshots[key]
 
 
+class TransitionClaim:
+    """Exclusive ownership token for one in-flight TUI foreground transition."""
+
+    __slots__ = ("_session", "token")
+
+    def __init__(self, session: SessionViewState, token: object) -> None:
+        self._session = session
+        self.token = token
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, *_exc: object) -> None:
+        self.release()
+
+    def release(self) -> None:
+        self._session.release_transition(self)
+
+
 @dataclass
 class SessionViewState:
     """Session lifecycle flags owned by the UI."""
@@ -200,7 +240,40 @@ class SessionViewState:
     # A restore preflight owns its UI until it releases it or a backend load takes over.
     load_owner: object | None = None
     creating_new_session: bool = False
-    failed_new_session_id: str | None = None
+    # Serializes foreground TUI transitions from check-and-claim until settlement finishes.
+    _foreground_claim: TransitionClaim | None = field(default=None, init=False, repr=False, compare=False)
+    on_transition_change: Callable[[], None] | None = field(default=None, init=False, repr=False, compare=False)
+    clipboard_dir_dirty: bool = field(default=False, init=False, repr=False, compare=False)
+
+    @property
+    def foreground_transition(self) -> object | None:
+        claim = self._foreground_claim
+        return claim.token if claim is not None else None
+
+    def _notify_transition_change(self) -> None:
+        callback = self.on_transition_change
+        if callback is None:
+            return
+        try:
+            callback()
+        except Exception:
+            logger.exception("on_transition_change callback failed")
+
+    def try_claim_transition(self, token: object | None = None) -> TransitionClaim | None:
+        """Atomically claim the foreground transition slot, refusing overwrite or re-entry."""
+        if self._foreground_claim is not None:
+            return None
+        claimed = token if token is not None else object()
+        claim = TransitionClaim(self, claimed)
+        self._foreground_claim = claim
+        self._notify_transition_change()
+        return claim
+
+    def release_transition(self, claim: TransitionClaim) -> None:
+        """Release the foreground transition slot only if *claim* still owns it."""
+        if self._foreground_claim is claim:
+            self._foreground_claim = None
+            self._notify_transition_change()
 
 
 @dataclass
@@ -217,11 +290,15 @@ class WorkspaceViewState:
 
     current_cwd: str = field(default_factory=safe_getcwd)
     current_git_branch: str = ""
-    workspace_id: str | None = None
-    workspace_name: str = ""
+    membership: Workspace | None = None
+    workspace_known: bool = False
     roots: list[str] = field(default_factory=lambda: [safe_getcwd()])
     session_roots: list[str] = field(default_factory=lambda: [safe_getcwd()])
     """Session directories alone; workspace scope changes must not touch the workspace MRU."""
+
+    @property
+    def workspace_id(self) -> str | None:
+        return self.membership.id if self.membership is not None else None
 
 
 @dataclass
@@ -482,3 +559,8 @@ class MainScreenState:
     submit: SubmitCoordinator = field(default_factory=SubmitCoordinator)
     render_gate: TurnRenderGate = field(default_factory=TurnRenderGate)
     pending_injection: PendingInjectionState = field(default_factory=PendingInjectionState)
+
+    @property
+    def transition_busy(self) -> bool:
+        """Whether a foreground session/workspace transition or agent load owns the UI."""
+        return self.run.agent_loading or self.session.foreground_transition is not None

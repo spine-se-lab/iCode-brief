@@ -3,28 +3,30 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from weakref import WeakValueDictionary
 
-from chrys.extensions import ToolContext, ToolError, TurnContext
+from chrys.extensions import ToolContext, ToolError
 from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.orchestration.invoker.origin import current_invocation_origin
+
 from ...implementation.gate.controller import STATE as STATE
 from ...implementation.gate.controller import CompassGate, GateError
 from ...implementation.provenance import dump
 
 from ..context import capture_user_input
-from .config import load_brief_options
 from ..middleware.delivery import CompassBriefDeliveryMiddleware
+from ..model import SelectedModel
+from .config import load_brief_options
 from .diagnostics import MaintenanceDiagnostics
 from .information import InformationInput
-from ..model import SelectedModel
 from .storage import Artifacts
 
 if TYPE_CHECKING:
+    from chrys.kernel import ContextProvider
     from chrys.service.profiles.models.schema import ModelProfile
 
 _SESSIONS: WeakValueDictionary[tuple[Path, str], ToolCompass] = WeakValueDictionary()
@@ -35,9 +37,14 @@ def tool_session(context: ToolContext) -> ToolCompass:
     origin = current_invocation_origin.get()
     if origin is None or origin.kind != "turn" or origin.session_id != context.session_id:
         raise ToolError("Compass tools require the current main session.")
-    directory = context.session_data_dir
-    runtime = _SESSIONS.get((directory, context.session_id or "")) if directory else None
-    if runtime is None or runtime.closed:
+    runtime = context.runtime
+    if (
+        not isinstance(runtime, ToolCompass)
+        or runtime.closed
+        or not runtime.attached
+        or runtime.session_id != context.session_id
+        or runtime.directory != context.session_data_dir
+    ):
         raise ToolError("Compass is not attached to this session.")
     return runtime
 
@@ -48,25 +55,46 @@ def command_session(directory: Path | None, session_id: str | None) -> ToolCompa
     return runtime if runtime is not None and not runtime.closed else None
 
 
+class _Inactive:
+    """Non-main invocations never open the parent session directory."""
+
+    async def aclose(self) -> None:
+        pass
+
+
+async def open_runtime(context: ToolContext) -> ToolCompass | _Inactive:
+    if context.invocation_type != "turn":
+        return _Inactive()
+    return ToolCompass(context.cwd, context.session_data_dir, session_id=context.session_id)
+
+
 class ToolCompass:
-    def __init__(
-        self,
-        profile: ModelProfile,
-        cwd: Path,
-        directory: Path | None,
-        report_usage: Callable[[Mapping[str, Any]], None] | None = None,
-        *,
-        session_id: str | None,
-        extension_id: str = "compass",
-        model_factory: Callable[..., SelectedModel] = SelectedModel,
-        delivery_factory: Callable[..., CompassBriefDeliveryMiddleware] = CompassBriefDeliveryMiddleware,
-    ) -> None:
-        """*model_factory* and *delivery_factory* are what the manifest names; the defaults serve direct tests."""
+    def __init__(self, cwd: Path, directory: Path | None, *, session_id: str | None) -> None:
         if directory is None:
             raise ValueError("Compass requires a persistent session directory")
         self.directory = directory
         self.session_id = session_id or ""
         self.cwd = Path(cwd)
+        self.closed = False
+        self.attached = False
+        self.capture: ContextProvider | None = None
+        self._previous: ToolCompass | None = None
+
+    async def attach(
+        self,
+        profile: ModelProfile,
+        report_usage: Callable[[Mapping[str, Any]], None] | None = None,
+        *,
+        extension_id: str = "compass",
+        model_factory: Callable[..., SelectedModel] = SelectedModel,
+        delivery_factory: Callable[..., CompassBriefDeliveryMiddleware] = CompassBriefDeliveryMiddleware,
+    ) -> None:
+        """Bind the build's model once, after the host has activated this runtime."""
+        if self.closed:
+            raise ToolError("Compass session is closed.")
+        if self.attached:
+            return
+        directory = self.directory
         try:
             headers = json.loads(profile.http_headers or "{}")
         except ValueError:
@@ -74,23 +102,34 @@ class ToolCompass:
         secrets = [profile.api_key, *(headers.values() if isinstance(headers, dict) else ())]
         self.diagnostics = MaintenanceDiagnostics(directory, self._diagnostic_state, secrets)
         self.model = model_factory(profile, report_usage, self.diagnostics)
-        self.artifacts = Artifacts()
-        options = load_brief_options()
-        delivery_mode = options.pop("delivery_mode")
-        self.gate = CompassGate(
-            model=self.model,
-            artifacts=self.artifacts,
-            directory=directory,
-            cwd=self.cwd,
-            session_id=self.session_id,
-            phase="icode",
-            events=self.diagnostics,
-            **options,
-        )
-        self.delivery = delivery_factory(self.gate, current_invocation_origin.get, mode=delivery_mode)
-        self.information = InformationInput(self.gate, self.artifacts, self.model.profile, extension_id=extension_id)
-        self.closed = False
-        self._previous: ToolCompass | None = None
+        try:
+            self.artifacts = Artifacts()
+            options = load_brief_options()
+            delivery_mode = options.pop("delivery_mode")
+            self.gate = CompassGate(
+                model=self.model,
+                artifacts=self.artifacts,
+                directory=directory,
+                cwd=self.cwd,
+                session_id=self.session_id,
+                phase="icode",
+                events=self.diagnostics,
+                **options,
+            )
+            self.delivery = delivery_factory(self.gate, current_invocation_origin.get, mode=delivery_mode)
+            self.information = InformationInput(
+                self.gate, self.artifacts, self.model.profile, extension_id=extension_id
+            )
+            self.gate.bind()
+        except BaseException:
+            self.closed = True
+            await self.model.aclose()
+            raise
+        self.attached = True
+        # Only the TUI command runs outside an active extension callback.
+        key = (self.directory, self.session_id)
+        self._previous = _SESSIONS.get(key)
+        _SESSIONS[key] = self
 
     def _diagnostic_state(self):
         session = self.gate.session
@@ -100,24 +139,6 @@ class ToolCompass:
             "core": session.contribute_session_state() if session else None,
             "maintenance": asdict(session.maintenance_status()) if session else None,
         }
-
-    def bind(self) -> None:
-        self.gate.bind()
-        self._previous = _SESSIONS.get((self.directory, self.session_id))
-        _SESSIONS[(self.directory, self.session_id)] = self
-
-    def context_callback(
-        self,
-        callback: Callable[[TurnContext], Awaitable[str | None]],
-        origin: Callable[[], InvocationOrigin],
-    ) -> Callable[[TurnContext], Awaitable[str | None]]:
-        """Bind capture to this main build only; context runs before tool invocation scope."""
-
-        async def capture(context: TurnContext) -> str | None:
-            capture_user_input(self.information, context.prompt, origin(), context)
-            return await callback(context)
-
-        return capture
 
     def capture_user_input(self, text: str, origin: InvocationOrigin) -> None:
         """Keep host-supplied original text, once per native user turn (including retries)."""
@@ -145,8 +166,15 @@ class ToolCompass:
         return dump(await self.gate.review_brief())
 
     async def aclose(self) -> None:
-        async with self.gate.lock:
+        if not self.attached:
             self.closed = True
+            return
+        async with self.gate.lock:
+            if self.closed:
+                return
+            self.closed = True
+            self.capture = None
+            self.information.comparison.flush()
             self.gate.closed = True
             key = (self.directory, self.session_id)
             if _SESSIONS.get(key) is self:

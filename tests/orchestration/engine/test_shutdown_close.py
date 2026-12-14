@@ -17,6 +17,7 @@ import chrys.orchestration.engine.build.builder as agent_builder_module
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.events.bus import EventBus
 from chrys.foundation.events.types import ApprovalAutoFulfillBlocked, SessionNew, UserInject, UserMessage, UserRetry
+from chrys.foundation.models.approval_evidence import AskUserEvidenceRegistry
 from chrys.foundation.models.invocations import PassHandle
 from chrys.foundation.trajectory.event_types import EventType
 from chrys.kernel import FunctionTool, Message
@@ -54,6 +55,8 @@ from tests.support.components import plan_workspace
 from tests.support.loaded_agents import install_loaded_agent, make_loaded_agent, reminder_resources
 from tests.support.turn_services import make_turn_retry
 
+pytestmark = pytest.mark.usefixtures("frozen_earlier_heap")
+
 
 def _approval_context() -> MagicMock:
     ctx = MagicMock()
@@ -80,8 +83,17 @@ class _FakeExecutor:
     def __init__(self, approval_middleware: ApprovalMiddleware) -> None:
         self.approval_middleware = approval_middleware
         self.history_state: dict = {}
+        self.service_prefix = None
+        self.scope_fingerprint: str | None = None
+        self.ask_user_evidence = AskUserEvidenceRegistry()
         self.running = False
         self.closed = False
+
+    def set_service_prefix(self, state: object) -> None:
+        self.service_prefix = state
+
+    def clear_response_continuation(self) -> None:
+        pass
 
     async def close(self) -> None:
         self.closed = True
@@ -102,6 +114,9 @@ class _FakeExecutor:
     @property
     def approval(self):
         return self
+
+    def set_approval_mode(self, _mode: object) -> None:
+        pass
 
     @property
     def tool_events(self):
@@ -145,6 +160,9 @@ class _BareExecutor:
     @property
     def approval(self):
         return self
+
+    def set_approval_mode(self, _mode: object) -> None:
+        pass
 
     @property
     def tool_events(self):
@@ -823,3 +841,42 @@ async def test_new_session_reuses_mcp_cache_and_final_shutdown_closes_it(tmp_pat
         await engine.shutdown()
 
     assert fake_mcp.exit_count == 1
+
+
+async def test_engine_shutdown_cancels_pending_baseline_learning(monkeypatch, tmp_path):
+    from chrys.service.approval import session_learning
+    from tests.support.waiting import wait_for
+
+    engine = assemble_agent_engine(EventBus(), settings=Settings())
+    learner = engine.turns.turn_state.baseline_learner
+    started, cleaned, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    model_tasks = []
+
+    async def stalled(*args, checkpoint, paused):
+        model_tasks.append(asyncio.current_task())
+        started.set()
+        try:
+            await release.wait()
+        finally:
+            cleaned.set()
+
+    monkeypatch.setattr(session_learning, "learn_examples", stalled)
+    reads = []
+
+    def snapshot(*args):
+        reads.append(args)
+        return [object()]
+
+    monkeypatch.setattr(session_learning, "saved_examples", snapshot)
+    profile = ModelProfile(id="review", name="Review", provider="mock")
+    learner.submit(tmp_path, tmp_path, "0123456789ab", profile, content_hash="a" * 64)
+    try:
+        await wait_for(started.is_set)
+        await asyncio.wait_for(engine.shutdown(), timeout=5)
+        assert cleaned.is_set() and model_tasks[0].cancelled()
+        await learner.close()
+        learner.submit(tmp_path, tmp_path, "0123456789ab", profile, content_hash="a" * 64)
+        assert len(reads) == len(model_tasks) == 1
+    finally:
+        release.set()
+        await learner.close()

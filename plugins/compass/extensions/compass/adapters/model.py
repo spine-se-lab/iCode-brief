@@ -1,17 +1,23 @@
-"""Maintenance through the selected iCode model profile, without another credential."""
+"""Short checks use the current iCode callback model. Long calls keep the selected profile."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Callable, Mapping
+from contextvars import ContextVar, Token
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
+from chrys.extensions import Model, ModelMessage
+from chrys.foundation.text.tokenizer import MixedLanguageTokenizer
 from chrys.foundation.trajectory.context import side_call_scope
 from chrys.kernel import Message
 from chrys.service.llm.clients import create_client
 from chrys.service.llm.one_shot import get_final_response
 from chrys.service.profiles.models.options import effective_chat_options
+
+from ..implementation.model_calls.policy import ModelCallError
 from ..implementation.ports import ModelReply
 from ..implementation.provenance import dump
 
@@ -19,6 +25,33 @@ from .session.diagnostics import MaintenanceDiagnostics
 
 if TYPE_CHECKING:
     from chrys.service.profiles.models.schema import ModelProfile
+
+
+# Keep one small comparison within an equal share of the host's per-turn
+# extension budget. The host still owns admission across all extensions.
+_REQUEST_SHARE = 65536 // 8
+_TOKENIZER = MixedLanguageTokenizer()
+
+
+def _host_limit(title: str, instructions: str, prompt: str) -> int | None:
+    """Select the transport before dispatch. A repair stays on the same transport."""
+    if title == "CompassRecordSearch":
+        cap = 1024  # at most five IDs and short relevance notes
+    elif title == "RequirementCheck" and prompt.startswith("INPUT:\n"):
+        try:
+            payload, end = json.JSONDecoder().raw_decode(prompt, len("INPUT:\n"))
+        except ValueError:
+            return None
+        pairs = payload.get("pairs") if isinstance(payload, dict) else None
+        if not isinstance(pairs, list) or not 1 <= len(pairs) <= 2:
+            return None
+        # An appended repair prompt cannot redirect a failed request to a private client.
+        prompt = prompt[:end]
+        cap = 4096
+    else:
+        return None
+    cost = _TOKENIZER.count_tokens(instructions + "\n\n" + prompt) + 6 + cap
+    return cap if cost <= _REQUEST_SHARE else None
 
 
 class SelectedModel:
@@ -34,11 +67,97 @@ class SelectedModel:
         self.client = None
         self.closed = False
         self.lock = asyncio.Lock()
+        self._host: ContextVar[Model | None] = ContextVar("compass_callback_model", default=None)
+
+    def bind(self, model: Model | None) -> Token[Model | None]:
+        """Caller uses the returned token as a context manager for this callback only."""
+        return self._host.set(model)
 
     async def complete(
         self,
         *,
         system_prompt: str,
+        user_prompt: str,
+        response_schema: Mapping[str, Any],
+        max_output_tokens: int,
+        timeout_seconds: float,
+    ) -> ModelReply:
+        if self.closed:
+            raise RuntimeError("Compass model is closed")
+        instructions = system_prompt + "\nReturn a JSON object matching this schema:\n" + dump(response_schema)
+        host = self._host.get()
+        if host is not None:
+            limit = _host_limit(response_schema.get("title", ""), instructions, user_prompt)
+            if limit is not None:
+                return await self._host_complete(
+                    host,
+                    instructions,
+                    user_prompt,
+                    response_schema,
+                    min(limit, max_output_tokens, host.info.max_output_tokens),
+                    min(timeout_seconds, 30),
+                )
+        return await self._profile_complete(
+            instructions, user_prompt, response_schema, max_output_tokens, timeout_seconds
+        )
+
+    async def _host_complete(
+        self,
+        host: Model,
+        instructions: str,
+        prompt: str,
+        schema: Mapping[str, Any],
+        cap: int,
+        timeout: float,
+    ) -> ModelReply:
+        # The public extension model is text-only. Keep the schema and data in
+        # one request, and let Compass validate the result just as on the long path.
+        message = ModelMessage("user", instructions + "\n\n" + prompt)
+        diagnostics = self.diagnostics
+        call_id = None
+        if diagnostics is not None:
+            call_id = diagnostics.begin(
+                transport="ctx.model",
+                message_role="user",
+                model=host.info.model_id,
+                provider=host.info.provider,
+                system_prompt=instructions,
+                user_prompt=prompt,
+                response_schema=dict(schema),
+                max_output_tokens=cap,
+                timeout_seconds=timeout,
+            )
+        try:
+            result = await host.complete([message], max_output_tokens=cap, timeout=timeout)
+        except BaseException as exc:
+            if diagnostics is not None and call_id is not None:
+                diagnostics.response(call_id, stage="request", error_type=type(exc).__name__)
+            raise
+        usage = None
+        if result.usage:
+            usage = {
+                "input_token_count": result.usage.input_tokens,
+                "output_token_count": result.usage.output_tokens,
+                "total_token_count": result.usage.total_tokens,
+            }
+        if diagnostics is not None and call_id is not None:
+            diagnostics.response(
+                call_id,
+                stage="response",
+                text=result.text,
+                finish_reason="length" if result.truncated else "stop",
+                usage=usage or {},
+            )
+        if result.truncated:
+            raise ModelCallError("truncated")
+        if not result.text.strip():
+            raise ModelCallError("empty")
+        # iCode already attributed this call to the extension and its usage ledger.
+        return ModelReply(result.text, usage)
+
+    async def _profile_complete(
+        self,
+        instructions: str,
         user_prompt: str,
         response_schema: Mapping[str, Any],
         max_output_tokens: int,
@@ -56,13 +175,12 @@ class SelectedModel:
         elif self.profile.provider == "deepseek-openai":
             extra["thinking"] = {"type": "disabled"}
         messages = [
-            Message(
-                "system", [system_prompt + "\nReturn a JSON object matching this schema:\n" + dump(response_schema)]
-            ),
+            Message("system", [instructions]),
             Message("user", [user_prompt]),
         ]
         call_id = (
             self.diagnostics.begin(
+                transport="selected_profile",
                 model=self.profile.model_id,
                 provider=self.profile.provider,
                 system_prompt=messages[0].text,

@@ -17,6 +17,8 @@ import chrys.orchestration.workflows.agent_node as agent_node_module
 import chrys.orchestration.workflows.agent_node_build as agent_node_build_module
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.events.types import (
+    ApprovalRequest,
+    ApprovalResponse,
     InvocationAborted,
     InvocationPaused,
     InvocationStarted,
@@ -25,7 +27,10 @@ from chrys.foundation.events.types import (
     SetApprovalMode,
     WorkflowNodeRetryRequest,
     WorkflowNodeStateChanged,
+    WorkflowRollbackRequest,
+    WorkflowRollbackResult,
 )
+from chrys.foundation.text.model_json import model_path
 from chrys.foundation.tool_result_metadata import TOOL_RESULT_METADATA_KEY
 from chrys.foundation.util.chrys_headers import RequestRole, RequestScope
 from chrys.kernel import ChatResponseUpdate, Content
@@ -41,6 +46,7 @@ from chrys.service.profiles.agents.schema import (
     SkillsConfig,
     SubAgentRef,
     SubAgentsConfig,
+    ToolsConfig,
 )
 from chrys.service.session.sub_agent_logs import pending_dir, sessions_dir
 from chrys.service.workflows.layout import run_dir
@@ -61,7 +67,7 @@ from tests.orchestration.workflows._transcript_support import source as archive_
 from tests.support.event_capture import capture_events
 from tests.support.extensions import install_file_extension
 from tests.support.scripted_clients import ErrorMockChatClient, FrameworkBoom
-from tests.support.waiting import ENGINE_TURN_TIMEOUT, wait_for
+from tests.support.waiting import ENGINE_TEST_WAIT_TIMEOUT, ENGINE_TURN_TIMEOUT, wait_for, with_wait_deadline
 from tests.support.workspace_engine import runtime_reminder, workspace_selection
 
 if TYPE_CHECKING:
@@ -114,6 +120,120 @@ def _hand_out_child_client(
 
 def _delegate(prompt: str) -> MockResponse:
     return MockResponse(tool_calls=[("Child", "call-1", {"prompt": prompt})])
+
+
+@pytest.mark.parametrize("delegate", [False, True], ids=["node", "node-child"])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_workflow_git_write_preference_changes_without_rebuilding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, git_repo_factory, delegate: bool
+) -> None:
+    project = await asyncio.to_thread(git_repo_factory, tmp_path / "workflow-writes")
+    target = project / "notes.txt"
+    writer = MockChatClient(
+        responses=[
+            MockResponse(tool_calls=[("write_file", "blocked", {"path": str(target), "content": "blocked"})]),
+            MockResponse(tool_calls=[("write_file", "allowed", {"path": str(target), "content": "allowed"})]),
+            MockResponse(text="written"),
+        ]
+    )
+    node = MockChatClient(responses=[_delegate("write twice"), MockResponse(text="done")]) if delegate else writer
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), node], builtin_tools=True)
+    profile = _delegating_profile() if delegate else make_profile(builtins=["filesystem.write"])
+    profiles = [profile]
+    if delegate:
+        profile.approval.overrides["sub_agent"] = "auto"
+        child = _child_profile()
+        child.tools = ToolsConfig(builtins=["filesystem.write"])
+        profiles.append(child)
+        _hand_out_child_client(monkeypatch, writer)
+    write_workflow(project, "write", _WORKFLOW)
+    host = make_host(
+        tmp_path, project=project, profiles=profiles, approval_mode=ApprovalMode.MANUAL, allow_user_interaction=True
+    )
+    requests = await capture_events(host.event_bus, ApprovalRequest)
+    starts = await capture_events(host.event_bus, InvocationStarted)
+    execution = None
+    try:
+        await confirm(host, "write")
+        host.engine.settings_handle.override(approval_allow_git_writes=False)
+        execution = asyncio.create_task(run(host, "write", input_text="write twice"))
+        await wait_for(lambda: bool(requests) or execution.done(), timeout=ENGINE_TURN_TIMEOUT)
+        if execution.done():
+            await execution
+        (request,) = requests
+        assert not target.exists()
+        running = list(starts)
+        assert len(running) == (2 if delegate else 1)
+        host.engine.settings_handle.override(approval_allow_git_writes=True)
+        await host.event_bus.publish(ApprovalResponse(request_id=request.request_id, approved=False))
+        await wait_for(execution.done, timeout=ENGINE_TURN_TIMEOUT)
+        result, _events = await execution
+        assert result.outcome.value == "completed"
+        assert requests == [request]
+        assert target.read_text(encoding="utf-8") == "allowed"
+        assert starts == running
+        assert writer.call_count == 3
+    finally:
+        if execution is not None and not execution.done():
+            execution.cancel()
+        if execution is not None:
+            await asyncio.gather(execution, return_exceptions=True)
+        await host.shutdown()
+
+
+@pytest.mark.parametrize("saved", ["saved elsewhere\n", "now absent\n"], ids=["user-saves", "starts-to-match"])
+@pytest.mark.parametrize("delegate", [False, True], ids=["node", "node-child"])
+@with_wait_deadline(ENGINE_TEST_WAIT_TIMEOUT)
+async def test_workflow_write_without_a_preview_writes_and_tracks_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delegate: bool, saved: str
+) -> None:
+    project = make_workdir(tmp_path)
+    target = project / "notes.txt"
+    target.write_text("original\n", encoding="utf-8")
+    args = {"path": str(target), "old_string": "absent", "new_string": "edited"}
+    writer = MockChatClient(
+        responses=[MockResponse(tool_calls=[("edit_file", "edit", args)]), MockResponse(text="writer done")]
+    )
+    node = MockChatClient(responses=[_delegate("edit"), MockResponse(text="done")]) if delegate else writer
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), node], builtin_tools=True)
+    builtins = ["filesystem.write", "filesystem.read"]
+    profile = _delegating_profile() if delegate else make_profile(builtins=builtins)
+    profiles = [profile]
+    if delegate:
+        child = _child_profile()
+        child.tools = ToolsConfig(builtins=builtins)
+        profiles.append(child)
+        _hand_out_child_client(monkeypatch, writer)
+    for asked in profiles:
+        asked.approval.default = "auto"
+        asked.approval.overrides["filesystem.write"] = "require"
+    write_workflow(project, "write", _WORKFLOW)
+    host = make_host(
+        tmp_path, project=project, profiles=profiles, approval_mode=ApprovalMode.MANUAL, allow_user_interaction=True
+    )
+    tool_results = await capture_events(host.event_bus, InvocationToolCallResult)
+    rollbacks = await capture_events(host.event_bus, WorkflowRollbackResult)
+
+    async def answer(request: ApprovalRequest) -> None:
+        assert request.may_fail_unasked
+        await asyncio.to_thread(target.write_text, saved, encoding="utf-8")
+        await host.event_bus.publish(ApprovalResponse(request_id=request.request_id, approved=False, no_preview=True))
+
+    await host.event_bus.subscribe(ApprovalRequest, answer)
+    try:
+        await confirm(host, "write")
+        result, _events = await run(host, "write", input_text="edit")
+        (edit,) = [event for event in tool_results if event.tool_name == "edit_file"]
+        expected = "could not be previewed" if saved.startswith("now") else "old_string not found"
+        assert edit.result.startswith("Error: ") and expected in edit.result
+        assert target.read_text(encoding="utf-8") == saved
+        await host.event_bus.publish(
+            WorkflowRollbackRequest(session_id=host.workflow_session_id, run_id=result.run_id, request_id="preview")
+        )
+        (rollback,) = rollbacks
+        assert not rollback.paths
+    finally:
+        await host.shutdown()
 
 
 async def test_a_node_delegates_to_its_profile_sub_agents(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -188,6 +308,33 @@ async def test_a_node_has_sleep_though_its_profile_omits_it(tmp_path: Path, monk
     assert results == ["Slept for 0 seconds."]
 
 
+async def test_workflow_can_shut_down_while_node_memory_is_blocked(tmp_path, monkeypatch):
+    from tests.support.threads import HeldWorkspaceRead
+
+    project = make_workdir(tmp_path)
+    write_workflow(project, "skilled", _WORKFLOW)
+    patch_runtime(monkeypatch, [MockChatClient(responses=[]), MockChatClient(responses=[])])
+    host = make_host(tmp_path, project=project, profiles=[make_profile()])
+    held = HeldWorkspaceRead()
+    try:
+        await confirm(host, "skilled")
+        await host.start()
+        monkeypatch.setattr(agent_node_build_module, "load_memory_content", held)
+        task = asyncio.create_task(run(host, "skilled", input_text="Go"))
+        try:
+            await held.wait_for_heartbeat()
+            async with asyncio.timeout(5):
+                await host.cancel_workflow()
+                result, _ = await task
+                assert result.outcome.value == "cancelled"
+                await host.shutdown()
+        finally:
+            held.release.set()
+            await asyncio.gather(task, return_exceptions=True)
+    finally:
+        await host.shutdown()
+
+
 async def test_a_node_sees_its_profile_skills_and_memory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Profile skills and memory reach the node along with the installed reference folders."""
     node_client = MockChatClient(responses=[MockResponse(text="node done")])
@@ -216,7 +363,7 @@ async def test_a_node_sees_its_profile_skills_and_memory(tmp_path: Path, monkeyp
         selected = registry.create("Selected", str(project), [str(related)])
         change = workspace_selection(selected.id)
         await host.engine.event_bus.publish(change, raise_handler_errors=True)
-        assert str(related) in runtime_reminder(host.engine)
+        assert model_path(str(related)) in runtime_reminder(host.engine)
         result, _events = await run(host, "skilled", input_text="Go")
     finally:
         await host.shutdown()
@@ -226,8 +373,142 @@ async def test_a_node_sees_its_profile_skills_and_memory(tmp_path: Path, monkeyp
     assert "Remember: the build is green." in options["instructions"]
     assert "<name>review</name>" in (messages[-1].text or "")
     assert "Project:" not in (messages[-1].text or "")
-    assert str(related) in (messages[-1].text or "")
+    assert model_path(str(related)) in (messages[-1].text or "")
     assert {"load_skill", "read_skill_resource", "run_skill_script"} <= {tool.name for tool in options["tools"]}
+
+
+async def test_extension_contexts_follow_parallel_invocations_of_the_same_sub_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_file_extension(
+        monkeypatch,
+        "owners",
+        """import asyncio
+from chrys.extensions import ContextUpdate, Extension, ToolContext
+
+extension = Extension()
+turns = {}
+requests = {}
+calls = {}
+both_children = asyncio.Barrier(2)
+opened = {}
+closed = []
+
+class Owner:
+    async def aclose(self):
+        closed.append(self)
+
+@extension.runtime
+async def open_owner(ctx):
+    assert ctx.runtime is None
+    assert ctx.invocation_id not in opened
+    opened[ctx.invocation_id] = Owner()
+    return opened[ctx.invocation_id]
+
+def identity(ctx):
+    assert ctx.runtime is opened[ctx.invocation_id] and ctx.runtime not in closed
+    return (ctx.session_id, ctx.agent_name, ctx.caller_name, ctx.invocation_type, ctx.invocation_id)
+
+@extension.before_model
+async def collect(request):
+    ctx = request.context
+    requests.setdefault(ctx.invocation_id, []).append(request.states)
+    return ContextUpdate("owner", ctx.invocation_id)
+
+@extension.context
+async def remember(ctx):
+    turns[ctx.prompt] = identity(ctx)
+
+@extension.tool(requires_approval=False)
+async def owner(ctx: ToolContext, label: str) -> str:
+    if ctx.caller_name == "Child":
+        await both_children.wait()
+    calls[label].append(identity(ctx))
+    return ctx.invocation_id
+
+@extension.before_tool
+async def before(call):
+    if call.name == "owner":
+        calls[call.arguments["label"]] = [identity(call.context)]
+
+@extension.after_tool
+async def after(call, result):
+    if call.name == "owner":
+        calls[call.arguments["label"]].append(identity(call.context))
+""",
+    )
+    profile, child = _delegating_profile(), _child_profile()
+    profile.extensions = child.extensions = ["owners"]
+    profile.sub_agents.max_total_concurrency = 2
+    profile.sub_agents.agents.append(SubAgentRef(profile=child.name, tool_name="Inspect"))
+
+    def owner_call(label: str) -> MockResponse:
+        return MockResponse(tool_calls=[("owner", label, {"label": label})])
+
+    main_client = MockChatClient(
+        responses=[
+            owner_call("main"),
+            MockResponse(
+                tool_calls=[("Child", "call-1", {"prompt": "First"}), ("Child", "call-2", {"prompt": "Second"})]
+            ),
+            MockResponse(tool_calls=[("Inspect", "call-3", {"prompt": "Third"})]),
+            MockResponse(text="Done"),
+        ]
+    )
+    child_client = MockChatClient(
+        responses=[
+            owner_call("one"),
+            owner_call("two"),
+            MockResponse(text="Done"),
+            MockResponse(text="Done"),
+            owner_call("three"),
+            MockResponse(text="Done"),
+        ]
+    )
+    patch_runtime(monkeypatch, [main_client])
+    _hand_out_child_client(monkeypatch, child_client)
+    host = make_host(tmp_path, project=make_workdir(tmp_path), profiles=[profile, child])
+    starts = await capture_events(host.event_bus, InvocationStarted)
+    tool_starts = await capture_events(host.event_bus, InvocationToolCallStart)
+    results = await capture_events(host.event_bus, InvocationToolCallResult)
+    try:
+        await host.run_until_final("Go")
+    finally:
+        await host.shutdown()
+
+    extension = sys.modules["_chrys_extension_owners"]
+    delegated = {e.call_id: e for e in tool_starts if e.tool_name in ("Child", "Inspect")}
+    children = [e for e in starts if e.origin.kind == "sub_agent"]
+    assert len(children) == len({e.origin.invocation_id for e in children}) == 3
+    main = next(e.origin for e in tool_starts if e.tool_name == "owner" and e.origin.kind == "turn")
+    assert main.session_id
+    expected_turns = {"Go": (main.session_id, profile.name, profile.name, "turn", main.invocation_id)}
+    for child_start in children:
+        call = delegated[child_start.parent_call_id]
+        expected_turns[call.args["prompt"]] = (
+            main.session_id,
+            child.name,
+            call.tool_name,
+            "sub_agent",
+            child_start.origin.invocation_id,
+        )
+    assert extension.turns == expected_turns
+    assert set(extension.requests) == set(extension.opened)
+    for invocation, snapshots in extension.requests.items():
+        assert snapshots[0] == () and len(snapshots) >= 2
+        assert all(
+            len(states) == 1 and states[0].text == invocation and states[0].confirmed for states in snapshots[1:]
+        )
+    assert set(extension.opened) == {identity[-1] for identity in expected_turns.values()}
+    assert len(extension.closed) == len(set(extension.closed)) == 4
+    assert set(extension.closed) == set(extension.opened.values())
+    owner_calls = [e for e in tool_starts if e.tool_name == "owner"]
+    by_invocation = {identity[-1]: identity for identity in expected_turns.values()}
+    assert {e.origin.invocation_id for e in owner_calls} == set(by_invocation)
+    assert extension.calls == {e.args["label"]: [by_invocation[e.origin.invocation_id]] * 3 for e in owner_calls}
+    owner_results = [e for e in results if e.tool_name == "owner"]
+    assert len(owner_results) == 4
+    assert all(e.result == e.origin.invocation_id for e in owner_results)
 
 
 async def test_a_node_asks_its_extension_contexts_once_and_its_retry_keeps_their_text(
@@ -238,9 +519,31 @@ async def test_a_node_asks_its_extension_contexts_once_and_its_retry_keeps_their
     install_file_extension(
         monkeypatch,
         "acme_task",
-        "from chrys.extensions import Extension\nextension = Extension()\nASKED = []\n\n"
-        "@extension.context\nasync def task(ctx):\n    ASKED.append(ctx.prompt)\n"
-        "    return f'Asked {len(ASKED)} time(s) to: {ctx.prompt}'\n",
+        """from chrys.extensions import ContextUpdate, Extension
+extension = Extension()
+ASKED = []
+events = []
+
+class Resource:
+    async def aclose(self):
+        events.append("close")
+
+@extension.runtime
+async def create(ctx):
+    events.append(("open", ctx.invocation_id))
+    return Resource()
+
+@extension.before_model
+async def project(request):
+    if request.messages[-1].results:
+        return ContextUpdate("read", "verify retained work")
+
+@extension.context
+async def task(ctx):
+    assert isinstance(ctx.runtime, Resource)
+    ASKED.append((ctx.prompt, ctx.caller_name, ctx.invocation_type, ctx.invocation_id))
+    return f'Asked {len(ASKED)} time(s) to: {ctx.prompt}'
+""",
     )
     project = make_workdir(tmp_path)
     target = project / "input.txt"
@@ -281,13 +584,18 @@ async def test_a_node_asks_its_extension_contexts_once_and_its_retry_keeps_their
             await asyncio.gather(task, return_exceptions=True)
 
     assert result.outcome.value == "completed"
-    assert sys.modules["_chrys_extension_acme_task"].ASKED == ["Read twice"]
+    assert failed.invocation_id
+    assert sys.modules["_chrys_extension_acme_task"].events == [("open", failed.invocation_id), "close"]
+    asked = sys.modules["_chrys_extension_acme_task"].ASKED
+    assert asked == [("Read twice", failed.node_id, "workflow_node", failed.invocation_id)]
     first, retried = client.call_history[0][0], client.call_history[-1][0]
     opener = first[-1]
     assert "Asked 1 time(s) to: Read twice" in (opener.text or "")
     roles = [message.role for message in retried]
     assert roles[:3] == ["user", "assistant", "tool"]
-    assert roles.count("user") == 1
+    assert "verify retained work" in retried[3].text
+    assert retried[3].text == client.call_history[1][0][3].text
+    assert roles.count("user") == 2
     assert retried[0].text == opener.text
 
 
