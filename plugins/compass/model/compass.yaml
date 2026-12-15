@@ -1,3 +1,0 @@
-# Compass extension-point definition, not an iCode model profile.
-# Short lookups and comparisons can use ctx.model. Long maintenance uses the selected profile.
-call: adapters.model:SelectedModel

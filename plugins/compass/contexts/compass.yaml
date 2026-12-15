@@ -1,4 +1,0 @@
-# Context point: text iCode asks for at the start of each turn.
-contexts:
-  compass_tools:
-    call: adapters.context:compass_tools

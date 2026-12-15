@@ -1,0 +1,4 @@
+# Context point: text iCode asks for at the start of each turn.
+contexts:
+  brief_tools:
+    call: adapters.context:brief_tools

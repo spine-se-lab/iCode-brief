@@ -1,0 +1,57 @@
+plugin_api: 1
+id: spine-se-lab/brief
+version: 0.2.15-preview.2
+name: Brief
+description: Requirements, evidence, claims and progressive inspection for coding sessions.
+components:
+  extension/brief:
+    path: scripts/brief
+    runtime: host
+    requires_features: [extension.host_source.v1]
+    exports:
+      tools:
+        - inspect_brief
+        - update_brief_requirements
+        - update_brief
+        - review_brief
+  shortcut/brief:
+    path: shortcuts/brief.md
+    alias: brief
+    requires: [extension/brief]
+  agent/brief-eval:
+    path: agents/brief-eval.yaml
+    default_enabled: false
+bindings:
+  agent/brief-eval:
+    extensions: [extension/brief]
+    model: {input: eval_model}
+inputs:
+  eval_model:
+    type: model
+    from: [user.native, workdir.native]
+    description: Existing host model profile to use for the evaluation.
+  daily_agent:
+    type: agent
+    description: Agent selected by the user for the optional daily setup.
+groups:
+  group/daily:
+    members: [shortcut/brief]
+    attach:
+      - target: {input: daily_agent}
+        extensions: [extension/brief]
+x-brief-integration:
+  status: author-preview
+  # First layer: one folder and one YAML file per extension point, relative to
+  # this plugin root. Each file names the adapter function that point calls; the
+  # extension entry reads them and registers everything, so nothing registers
+  # outside these files. They are Brief extension-point definitions, not iCode
+  # native hook or model files: none is declared as a hook/ or model/ component.
+  extension_points:
+    tools: tools/brief.yaml
+    hooks: hooks/brief.yaml
+    contexts: contexts/brief.yaml
+    runtime: runtime/brief.yaml
+    model: model/brief.yaml
+    ui: ui/brief.yaml
+  # Points iCode has no public seam for yet; each file says what the host must wire.
+  requires_host_wiring: [runtime, ui]

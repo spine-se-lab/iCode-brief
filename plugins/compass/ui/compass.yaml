@@ -1,8 +1,0 @@
-# UI point: the /compass status dialog.
-commands:
-  call: adapters.ui.command:command_definitions
-dispatch:
-  call: adapters.ui.command:dispatch
-host_wiring:
-  proposed_feature: extension.ui_command.v1
-  host: Register the /compass status dialog.
