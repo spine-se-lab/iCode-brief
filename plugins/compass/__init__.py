@@ -44,8 +44,7 @@ for declaration in declarations.tools:
         max_result_tokens=declaration.max_result_tokens,
     )(declaration.func)
 
-# Leave room for the other observers in the shared five-second step budget.
-_OBSERVER_SECONDS = 1.5
+_MAINTENANCE_SECONDS = 240
 _DEFERRED = "standalone_pending_maintenance"
 
 
@@ -120,6 +119,7 @@ async def start(ctx: ToolContext):
         await runtime.attach(profile, model_factory=factory)
         # Only native keyed updates have a reliable receipt on the stock host.
         runtime.delivery.mode = "injection"
+        runtime.gate.standalone = True
     return runtime
 
 
@@ -158,44 +158,46 @@ def _defer(runtime: ToolCompass, operation: str | None) -> None:
     runtime.gate.store.save(saved)
 
 
-async def maintain(ctx: ToolContext, operation: str, seconds: float) -> None:
-    """No callback model survives this await. A slow check resumes from the ledger."""
+async def maintain(ctx: ToolContext) -> None:
+    """Use only a long callback. A cancelled window retains its confirmed high-water mark."""
     runtime = tool_session(ctx)
     gate = runtime.gate
+    saved = gate.state().get(STATE, {})
+    operation = saved.get(_DEFERRED)
+    if not (operation or saved.get("pending") or saved.get("retry_through_seq")):
+        return
+    if gate.lock.locked() or (ctx.model is None and isinstance(runtime.model, CallbackModel)):
+        return
     try:
-        # A final reply can follow a slow automatic check without any intervening
-        # tool. Finish must not erase the still-uninitialized automatic window.
-        previous = gate.state().get(STATE, {}).get(_DEFERRED)
-        if previous and previous != operation:
-            operation = "automatic+finish"
-        _defer(runtime, operation)
-        if gate.lock.locked() or (ctx.model is None and isinstance(runtime.model, CallbackModel)):
-            return
+        finish = operation in ("finish", "automatic+finish")
+        _defer(runtime, "finish" if finish else "automatic")
         with runtime.model.bind(ctx.model):
-            async with asyncio.timeout(seconds):
-                if operation in ("automatic", "automatic+finish"):
-                    await gate.automatic_brief()
-                    if operation == "automatic+finish":
-                        _defer(runtime, "finish")
-                if operation in ("finish", "automatic+finish"):
+            async with asyncio.timeout(_MAINTENANCE_SECONDS):
+                await gate.automatic_brief()
+                if finish:
                     await gate.finish_turn()
-        _defer(runtime, None)
+        if not gate.state()[STATE].get("retry_through_seq"):
+            _defer(runtime, None)
     except TimeoutError:
-        logger.info("Compass %s deferred until a longer callback", operation)
-    except Exception as exc:  # noqa: BLE001 - Maintenance must not suppress a host tool or response.
-        logger.warning("Compass %s pending (%s)", operation, type(exc).__name__)
+        logger.info("Compass maintenance deferred until a longer callback")
+    except Exception as exc:  # Maintenance must not suppress a host tool or response.
+        logger.warning("Compass maintenance pending (%s)", type(exc).__name__)
 
 
 @extension.context(name="compass_tools", timeout=250)
 async def instructions(ctx: TurnContext) -> str | None:
     if not isinstance(ctx.runtime, ToolCompass):
         return None
-    runtime = tool_session(ctx)
-    pending = runtime.gate.state().get(STATE, {}).get(_DEFERRED)
-    if pending:
-        await maintain(ctx, pending, 240)
+    await maintain(ctx)
     note = await compass_tools(ctx)
-    return f"{note}\n{BRIEF_READING_GUIDE}" if note else None
+    if not note:
+        return None
+    return (
+        f"{note}\n{BRIEF_READING_GUIDE}\n"
+        "When Compass gives a next_action, make that lookup your next tool call by itself, even before "
+        "a commit or another review. Compare the recorded scope with the missing condition, reuse current "
+        "checks and verify only the gap. Finish with review_compass_brief after the last change or check."
+    )
 
 
 @extension.after_tool(timeout=250)
@@ -203,11 +205,9 @@ async def stage(call: ToolCall, result: ToolResult) -> None:
     if not isinstance(call.context.runtime, ToolCompass):
         return
     await observe_execution(call, result)
-    runtime = tool_session(call.context)
-    # Only drain earlier, already confirmed results. This call is still filterable.
-    pending = runtime.gate.state().get(STATE, {}).get(_DEFERRED)
-    if pending and not result.rejected and call.kind != "extension.compass":
-        await maintain(call.context, pending, 240)
+    # This call is still filterable. Only earlier on_tool_result observations are eligible.
+    if not result.rejected and call.kind != "extension.compass":
+        await maintain(call.context)
 
 
 extension.on_tool_result(confirm_tool_result)
@@ -218,9 +218,11 @@ async def offer(event: ModelRequest):
     if event.context.invocation_type != "turn":
         return None
     runtime = tool_session(event.context)
+    runtime.gate.begin_request()
     if event.context.invocation_id and runtime.information.maintenance_invocation == event.context.invocation_id:
         runtime.information.maintenance_invocation = None
-        await maintain(event.context, "automatic", _OBSERVER_SECONDS)
+        if not runtime.gate.state().get(STATE, {}).get(_DEFERRED):
+            _defer(runtime, "automatic")
     return await before_model(event)
 
 
@@ -234,4 +236,6 @@ async def reply(event: ModelReply) -> None:
         return
     runtime = tool_session(event.context)
     runtime.information.comparison.flush()
-    await maintain(event.context, "finish", _OBSERVER_SECONDS)
+    saved = runtime.gate.state().get(STATE, {})
+    if saved.get("pending") or saved.get("retry_through_seq") or saved.get(_DEFERRED):
+        _defer(runtime, "finish")

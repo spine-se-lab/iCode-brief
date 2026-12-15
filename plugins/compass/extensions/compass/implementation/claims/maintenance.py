@@ -782,6 +782,10 @@ class ClaimMaintenance:
             maintenance_committed = False
             rendered: dict[int, tuple[str, tuple[str, ...]]] = {}
             closing = _closing_scope(snapshot, closing_focus, evidence) if closing_focus else {}
+            # A focused close must request and validate the same IDs. A contract
+            # refresh still requires an assessment of every requirement.
+            required = frozenset(closing_focus) if closing_focus else requirement_ids
+            required = required if reassess_requirements else frozenset()
 
             def render_brief(candidate: ClaimSnapshot) -> str:
                 # Reuse the exact committed text and metrics, including after a
@@ -816,7 +820,7 @@ class ClaimMaintenance:
                     fold_only=False,
                     fold_scope="",
                     stage_end=stage_end,
-                    required_assessment=requirement_ids if reassess_requirements else frozenset(),
+                    required_assessment=required,
                     recover_pending=recover_pending,
                     closing=closing,
                 )
@@ -839,7 +843,7 @@ class ClaimMaintenance:
                     repo_path=repo_path,
                     has_agent_statements=bool(agent_statements),
                     isolate_invalid=True,
-                    required_assessment=requirement_ids if reassess_requirements else frozenset(),
+                    required_assessment=required,
                 )
                 maintenance_committed = True
                 if on_conversation_committed is not None:
@@ -1900,7 +1904,8 @@ def _build_prompt(
         )
     if required_assessment:
         fold_rule += (
-            " Assess each current R/K exactly once in requirement_coverage. Use an empty covered_by list "
+            (" Assess each required ID exactly once" if closing else " Assess each current R/K exactly once")
+            + " in requirement_coverage. Use an empty covered_by list "
             "when no supplied Claim is relevant; missing rows mean not assessed, not no evidence. "
             "Links express relevance, not success. Keep historical and current code observations distinct; "
             "different versions alone are not a contradiction. Required IDs: " + ", ".join(sorted(required_assessment))
@@ -1925,7 +1930,8 @@ def _build_prompt(
             "entry in requirement_coverage only to relevant current Claims, including the new ones, and to every current "
             "test-run Claim whose tests exercise it. Do not invent Evidence, present an "
             "earlier result as current, or reword a limitation to remove a marker; what stays weak is reported "
-            "to the agent as it is."
+            "to the agent as it is. Always return one requirement_coverage row per closing_focus.requirement_ids "
+            "entry even when no new Claim is justified. Use covered_by: [] if there are no links to add."
         )
     # Stable contract first, then current state, then this window and its instructions.
     # Do not prepend per-call phase/recovery instructions: that invalidates the prefix.

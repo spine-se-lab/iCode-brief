@@ -94,6 +94,7 @@ class CompassGate:
         self.store = SessionStore(directory, artifacts)
         self.lock = asyncio.Lock()
         self.closed = False
+        self.standalone = False
         self.session: CompassSession | None = None
         self._checkpoint: object = None
         self._state: dict[str, Any] | None = None
@@ -113,7 +114,7 @@ class CompassGate:
         self.store.save(saved)
 
     def observe(self, observation: ToolObservation) -> None:
-        # Queue only: ordinary host tools never wait for a maintenance model call.
+        # Only confirmed results enter the durable queue. Draining is a separate callback.
         saved = self.state().setdefault(STATE, {"version": 1, "core": None, "pending": []})
         saved.setdefault("pending", []).append(asdict(observation))
         self.store.save(saved)
@@ -205,6 +206,45 @@ class CompassGate:
         # A restored outbox can reach the first request before lazy core loading.
         self.store.save(self.state()[STATE])
 
+    def _inspection_action(self) -> dict:
+        delivery = self.state()[STATE].get("delivery", {})
+        request = delivery.get("inspection_request")
+        if not request or request.get("confirmed"):
+            return {}
+        refs = request["refs"]
+        return {
+            "next_action": {"tool": "inspect_compass_brief", "refs": refs},
+            "next_check": f"Call inspect_compass_brief({dump(refs)}) alone now. Wait for the result before choosing any other tool. Reuse matching evidence and check only missing conditions.",
+        }
+
+    def _redirect_once(self) -> dict | None:
+        if not self.standalone or not (action := self._inspection_action()):
+            return None
+        request = self.state()[STATE]["delivery"]["inspection_request"]
+        if request.get("redirected"):
+            return None
+        request["redirected"] = True
+        self.store.save(self.state()[STATE])
+        return {"outcome": "needs_inspect", "advisory_only": True, **action}
+
+    def confirm_inspection(self, refs: list[str]) -> None:
+        """A matched, complete result can guide the next model request, never a sibling call."""
+        saved = self.state().get(STATE, {})
+        request = saved.get("delivery", {}).get("inspection_request")
+        if request and request["refs"][0] in refs and not request.get("confirmed"):
+            request["received"] = True
+            self.store.save(saved)
+
+    def begin_request(self) -> None:
+        saved = self.state().get(STATE, {})
+        request = saved.get("delivery", {}).get("inspection_request")
+        if request and request.pop("received", False):
+            request["confirmed"] = True
+            if request["refs"][0] == "maintenance":
+                saved["delivery"]["inspected_maintenance"] = request["signature"]
+            saved["delivery"].setdefault("shown_inspect_gaps", {})[request["refs"][0]] = request["signature"]
+            self.store.save(saved)
+
     def queue_brief(self, session: CompassSession) -> None:
         """Publish a budgeted view; full records remain in the session and inspection API."""
         from ..briefing.budget import delivery_body
@@ -240,7 +280,11 @@ class CompassGate:
                 status.check if status else "",
                 refs,
             ]
-            if shown.get(identity) == signature:
+            if shown.get(identity) == signature and not (
+                self.standalone
+                and delivery.get("inspection_request", {}).get("signature") == signature
+                and not delivery["inspection_request"].get("confirmed")
+            ):
                 continue
             priority = (
                 expired,
@@ -266,6 +310,27 @@ class CompassGate:
                 f"Condition to verify: {condition}\n\n"
             )
             gap = [identity, signature]
+        if self.standalone:
+            rejected = sorted(
+                {r["key"] for r in snapshot.state.maintenance_rejections if not r.get("resolved_revision")}
+            )
+            if not rejected:
+                delivery.pop("inspected_maintenance", None)
+            if not gap and rejected:
+                gap = ["maintenance", [rejected, ["maintenance"]]]
+                notice = 'Maintenance has unresolved operations. Call inspect_compass_brief(["maintenance"]) alone before closing.\n\n'
+            if gap:
+                signature = gap[1]
+                if delivery.get("inspection_request", {}).get("signature") != signature:
+                    delivery["inspection_request"] = {"refs": signature[-1], "signature": signature}
+                    if gap[0] == "maintenance" and delivery.get("inspected_maintenance") == signature:
+                        delivery["inspection_request"]["confirmed"] = True
+                if action := self._inspection_action():
+                    notice = "Next action " + dump(action["next_action"]) + "\n" + notice
+                else:
+                    notice = "Maintenance is still unresolved. Review the rejected operations before closing.\n\n"
+            else:
+                delivery.pop("inspection_request", None)
         if (
             not notice
             and snapshot.state.requirement_status
@@ -472,13 +537,23 @@ class CompassGate:
         """Check observed work without depending on the agent choosing a tool.
 
         The same lock serializes explicit and automatic checks. Failed windows
-        retain evidence and use the existing cooldown before automatic retries.
+        retain their cursor in standalone mode, even when the cooldown has already advanced.
         """
         async with self.lock:
             session = await self.ready()
             await self.flush_observations(session)
             state = session.claims.snapshot().state
             changed = not self.requirements_missing(session) and self.requirements_outdated(session)
+            saved = self.state()[STATE]
+            target = saved.get("retry_through_seq", 0)
+            if self.standalone and not target and saved.get("standalone_pending_maintenance"):
+                # A pre-upgrade timeout could have persisted an attempt but no retry cursor.
+                target = state.last_maintenance_attempt_step
+            if target and target > state.processed_evidence_seq:
+                return await self._update_brief(session, flush_pending=True)
+            if saved.get("retry_through_seq"):
+                saved.pop("retry_through_seq")
+                self.save()
             if not changed:
                 if not self.maintenance_decision(session).trigger:
                     return None
@@ -487,11 +562,21 @@ class CompassGate:
                     return None
                 if not state.last_maintenance_ok and not session._trigger.preview().trigger:
                     return None
+            if self.standalone and (changed or self.requirements_missing(session)):
+                self._remember_window(session)
             return await self._update_brief(session)
+
+    def _remember_window(self, session: CompassSession) -> None:
+        evidence = session.evidence.snapshot()
+        if evidence and evidence[-1].sequence > session.claims.snapshot().state.processed_evidence_seq:
+            self.state()[STATE]["retry_through_seq"] = evidence[-1].sequence
+            self.save()
 
     async def update_brief(self) -> dict[str, Any]:
         async with self.lock:
             session = await self.ready()
+            if redirect := self._redirect_once():
+                return redirect
             result = await self._update_brief(session, flush_pending=True)
             if result["outcome"] == "unchanged" and not result["maintenance_error"]:
                 await self._recheck_inspected(session, result)
@@ -547,8 +632,12 @@ class CompassGate:
                 "Use a separate read-only command to verify repository state. Update and review again after new evidence. "
                 "If blocked, report each remaining ID and reason."
             )
+        elif any(not row.get("resolved_revision") for row in state.maintenance_rejections):
+            plan["next_check"] = "Resolve the pending maintenance operations before closing. Reuse passing tests."
         elif names:
             plan["next_check"] = "No outstanding requirement checks. Do not rerun passing subsets."
+        if self.standalone:
+            plan.update(self._inspection_action())
         return plan
 
     async def _recheck_inspected(self, session: CompassSession, result: dict) -> None:
@@ -584,8 +673,17 @@ class CompassGate:
     async def review_brief(self) -> dict[str, Any]:
         """Refresh an existing Brief, then offer a ledger-based advisory review."""
         async with self.lock:
+            if redirect := self._redirect_once():
+                return redirect
             existing = self.latest_brief()
-            if not existing or not existing.get("body", "").strip():
+            bootstrap = False
+            if self.standalone and not existing:
+                session = await self.ready()
+                await self.flush_observations(session)
+                bootstrap = self.maintenance_decision(session).trigger or bool(
+                    self.state()[STATE].get("retry_through_seq")
+                )
+            if not bootstrap and (not existing or not existing.get("body", "").strip()):
                 return {
                     "outcome": "skipped",
                     "reason": "no_brief",
@@ -691,7 +789,12 @@ class CompassGate:
             review_items = [] if priority else list(session.final_review())[:5]
 
             return {
-                "outcome": "review_incomplete" if error or pending_steps else "review_ready",
+                "outcome": "review_incomplete"
+                if error
+                or pending_steps
+                or closing.get("error")
+                or any(not row.get("resolved_revision") for row in state.maintenance_rejections)
+                else "review_ready",
                 "advisory_only": True,
                 "maintenance_error": error,
                 "revision": state.revision,
@@ -716,6 +819,11 @@ class CompassGate:
                 ),
                 "reminder": (
                     (
+                        "Closing review failed. Check closing_maintenance.error before completion. "
+                        if closing.get("error")
+                        else ""
+                    )
+                    + (
                         "Maintenance is partial; accepted updates were saved, but rejected operations remain unverified. "
                         if error
                         else ""
@@ -783,7 +891,7 @@ class CompassGate:
             ]
 
         saved = self.state()[STATE].get("closing_review")
-        if saved and saved["key"] == key():
+        if saved and saved["key"] == key() and "error" not in saved:
             return saved, False
         focus = session.closing_focus()
         row: dict[str, Any] = {"open_before": len(focus)}
@@ -791,6 +899,8 @@ class CompassGate:
             before = key()[0]
             try:
                 await session.maintain(phase=self.phase, reassess_requirements=True, closing_focus=focus)
+                if self.standalone and session.maintenance_status().error == "partial_delta":
+                    await self._recover_rejections(session)
             except Exception as exc:
                 # Cancellation still propagates. The ordinary refresh above stands on its own.
                 row["error"] = type(exc).__name__
@@ -930,6 +1040,8 @@ class CompassGate:
                 )
             before = session.claims.snapshot().state.revision
             if decision.trigger:
+                if self.standalone:
+                    self._remember_window(session)
                 await session.maintain(
                     phase=self.phase,
                     stage_end=stage_end,
@@ -979,6 +1091,11 @@ class CompassGate:
                 result["completion_review"] = COMPLETION_REVIEW if result["failure_review"] else ""
             if result["maintenance_error"] in {"", "partial_delta"} or accepted_partial:
                 self.queue_brief(session)
+                saved = self.state()[STATE]
+                if state.processed_evidence_seq >= saved.get("retry_through_seq", 0):
+                    saved.pop("retry_through_seq", None)
+                    if not saved.get("pending") and saved.get("standalone_pending_maintenance") == "automatic":
+                        saved.pop("standalone_pending_maintenance")
             return result
         finally:
             self.save()

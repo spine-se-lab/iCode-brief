@@ -190,7 +190,9 @@ class ClaimStore:
         self._evidence_lookup = evidence_lookup
         self._session_created_paths = session_created_paths
 
-    def _has_newer_observation(self, refs: tuple[str, ...], previous_refs: tuple[str, ...]) -> bool:
+    def _has_newer_observation(
+        self, refs: tuple[str, ...], previous_refs: tuple[str, ...], *, repository_claim: str = ""
+    ) -> bool:
         """Evidence existence and chronology, not a claim truth assessment."""
         previous_seq = max((parse_evidence_id(ref) or 0 for ref in previous_refs), default=0)
         previous = tuple(item for ref in previous_refs if (item := self._evidence_lookup(ref)) is not None)
@@ -200,7 +202,10 @@ class ClaimStore:
             and record.sequence > previous_seq
             and record.kind != "change"
             and (not test_scope or record.kind == "test")
-            and record.action_class in {"read", "search", "test", "new_test", "self_script", "reproduce"}
+            and (
+                record.action_class in {"read", "search", "test", "new_test", "self_script", "reproduce"}
+                or (repository_claim and _git_replacement(record, previous, repository_claim))
+            )
             for ref in refs
         )
 
@@ -764,7 +769,15 @@ class ClaimStore:
                                 prefix + f"disjoint_evidence; proposed={item.evidence_refs}, "
                                 f"successor {successor.id}={successor.evidence_refs}; cite shared recorded evidence"
                             )
-                        if not self._has_newer_observation(shared, previous.evidence_refs):
+                        repository_state = any(
+                            status.about == "repository_state" and item.id in status.claim_ids
+                            for status in self._snapshot.state.requirement_status.values()
+                        )
+                        if not self._has_newer_observation(
+                            shared,
+                            previous.evidence_refs,
+                            repository_claim=successor.statement if repository_state else "",
+                        ):
                             previous_seq = max(
                                 (parse_evidence_id(ref) or 0 for ref in previous.evidence_refs), default=0
                             )
@@ -778,7 +791,7 @@ class ClaimStore:
                                 prefix
                                 + f"no_eligible_newer_observation; previous_max_seq={previous_seq}; "
                                 + "; ".join(facts)
-                                + "; a previous test requires a newer test observation"
+                                + "; use a newer matching observation (a test for prior tests, a successful branch and HEAD check for Git commits)"
                             )
 
                     candidates.append((operation_index, item, superseded_by, parent_ids))
@@ -1579,6 +1592,45 @@ def _expire_statuses(
     }
 
 
+def _repository_observation(item: EvidenceRecord) -> bool:
+    return (
+        item.exit_code == 0
+        and item.outcome == "ok"
+        and item.kind == "observation"
+        and item.tool_kind == "shell"
+        and item.action_class in {"read", "search", "safe"}
+    )
+
+
+def _git_replacement(item: EvidenceRecord, previous: tuple[EvidenceRecord, ...], statement: str) -> bool:
+    """Only widen safe observations for the same branch and an observed replacement commit."""
+    if not _repository_observation(item) or not item.working_dir:
+        return False
+    command = item.action_input or item.target
+    parts = [part.strip() for part in command.split("&&")]
+    if len(parts) < 2 or not re.fullmatch(r"git\s+status(?:\s+-[\w-]+)*", parts[0]):
+        return False
+    if not re.fullmatch(
+        r"git\s+(?:log|show)(?:\s+(?:--oneline|--stat|-\d+|-n\s*\d+|--max-count=\d+))*(?:\s+HEAD)?", parts[1]
+    ):
+        return False
+    # A short branch header followed immediately by HEAD also rules out a dirty status.
+    match = re.match(r"## ([^\s.][^\s]*?)(?:\.\.\..*)?\n([0-9a-f]{7,40})\b", item.excerpt)
+    if not match:
+        return False
+    branch, head = match.groups()
+    return bool(
+        re.search(rf"(?<![\w./-]){re.escape(branch)}(?![\w/-])", statement)
+        and re.search(rf"\b{head}[0-9a-f]*\b", statement)
+        and any(
+            old.working_dir == item.working_dir
+            and _repository_observation(old)
+            and re.search(rf"(?m)^## {re.escape(branch)}(?:\.\.\.|$)", old.excerpt)
+            for old in previous
+        )
+    )
+
+
 def status_holds(
     status: str, refs: tuple[str, ...], allowed: set[str], evidence_lookup, about: str = "behaviour"
 ) -> bool:
@@ -1593,15 +1645,7 @@ def status_holds(
     if status == "met":
         return any(
             item.exit_code == 0
-            and (
-                item.kind == "test"
-                or (
-                    about == "repository_state"
-                    and item.kind == "observation"
-                    and item.tool_kind == "shell"
-                    and item.action_class in {"read", "search", "safe"}
-                )
-            )
+            and (item.kind == "test" or (about == "repository_state" and _repository_observation(item)))
             for item in cited
         )
     if status == "partial":

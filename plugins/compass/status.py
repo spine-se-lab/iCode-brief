@@ -24,6 +24,7 @@ def snapshot(session: Path) -> dict:
         "queued_observations": len(saved.get("pending", [])),
         "deferred": saved.get("standalone_pending_maintenance"),
         "pending_delivery": latest.get("sequence", 0) > delivery.get("requested_sequence", 0),
+        "retry_through_seq": saved.get("retry_through_seq"),
         "maintenance_error": state.get("last_maintenance_error", ""),
         "assessments": {
             key: "expired" if item.get("expired") else item["status"]
@@ -38,5 +39,5 @@ if __name__ == "__main__":
     parser.add_argument("session", type=Path, help="iCode session directory containing extension-data/")
     try:
         print(json.dumps(snapshot(parser.parse_args().session), indent=2, ensure_ascii=False))
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    except OSError, ValueError, KeyError, TypeError, AttributeError:
         parser.error("Cannot read a Compass snapshot for this session.")

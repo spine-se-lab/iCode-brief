@@ -10,7 +10,6 @@ from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.foundation.platform.paths import resolve_workspace_path
 from chrys.foundation.tool_result_metadata import result_text_exit_code
 from chrys.orchestration.invoker.origin import current_invocation_origin
-
 from ..implementation.evidence.actions import classify_shell, split_trailing_check
 from ..implementation.evidence.observation import ToolObservation
 
@@ -146,6 +145,15 @@ async def confirm_tool_result(event: ObservedResult) -> None:
         evidence_eligible=evidence_args is not None,
         disposition=disposition,
     )
+    if (
+        disposition == "compass_feedback_not_repository_evidence"
+        and event.call.name == "inspect_compass_brief"
+        and integrity == "complete"
+        and not failed
+        and text.strip()
+        and isinstance(arguments.get("refs"), list)
+    ):
+        information.gate.confirm_inspection(arguments["refs"])
     if evidence_args is None:
         return
     information.gate.observe(
