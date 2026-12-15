@@ -32,7 +32,7 @@ from .claims.models import RequirementCoverage, RequirementStatus, evidence_id, 
 from .claims.store import ClaimDelta, ClaimStore, status_holds
 from .conversation.statements import StatementBuffer
 from .events import BriefUpdated, ClaimsUpdated, EvidenceUpdated, GoalUpdated, MaintenanceStatusUpdated
-from .evidence.actions import is_test_attempt, is_test_command
+from .evidence.actions import _test_invocations, is_test_attempt, is_test_command
 from .evidence.observation import ToolObservation, record_observation
 from .evidence.tracker import EvidenceTracker
 from .gate.maintenance import MaintenanceStatus, MaintenanceTriggerConfig, MaintenanceTriggerState
@@ -882,11 +882,14 @@ class CompassSession:
                 files = [path for path in record.files if path not in changed_after]
                 # A tail may list a few names but report a complete, unfiltered file run.
                 # Filtered runs can only establish the tests explicitly reported as passed.
+                # Only the runner's own stages can filter it: ``git commit -m`` in the same command is no
+                # pytest marker filter.
                 filtered = re.search(
                     r"(?:^|\s)(?:-[tk]|-m(?!\s+pytest\b)|--(?:testNamePattern|test-name-pattern|grep|filter))(?:[=\s]|$)|::|\b\d+ (?:skipped|deselected)\b",
-                    record.target + "\n" + output,
+                    (_test_invocations(record.target) or record.target) + "\n" + output,
                 )
                 count = None
+                definitions: list[str] = []
                 if record.exit_code == 0 and not filtered:
                     count = re.search(r"(?m)^Tests:\s+(\d+) passed, (\d+) total\s*$", output)
                     if not names or (count and len(names) < int(count[1])):
@@ -903,8 +906,11 @@ class CompassSession:
                             if names:
                                 source = "the full test file matched the passing count; output showed only some names"
                             names = definitions
+                # The files of a run can come from another part of its command (``git add`` after
+                # ``npm test``). A passing count above what those files define means the runner
+                # covered more than them: treat it as a suite run like one that names no file.
                 if (
-                    not record.files
+                    (not record.files or (count and int(count[1]) > len(definitions)))
                     and not names
                     and count
                     and count[1] == count[2]

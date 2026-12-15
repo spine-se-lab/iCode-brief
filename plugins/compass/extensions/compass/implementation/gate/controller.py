@@ -66,6 +66,74 @@ class GateError(ValueError):
     """A Compass operation cannot proceed with the available session input."""
 
 
+def _shown_states(snapshot, requirements) -> dict[str, dict]:
+    """What the Brief shows for each requirement: its assessed status, else expired or open."""
+    states = {}
+    for identity, _ in requirements:
+        coverage = snapshot.state.requirement_coverage.get(identity)
+        status = snapshot.state.requirement_status.get(identity)
+        assessed = coverage.assessed if coverage else ""
+        states[identity] = {
+            "state": assessed or ("expired" if status and status.expired else "open"),
+            "refs": list(status.evidence_refs) if assessed == "met" and status else [],
+        }
+    return states
+
+
+def _regressions(previous: dict, current: dict, evidence) -> list[dict]:
+    """Requirements the last Brief showed as met that no longer are, grouped by the change after their support.
+
+    The cause is the latest change after the cited support that touched one of its files, else the
+    latest change after it. The remedy names the test files the cited runs ran.
+    """
+    records = {evidence_id(item.sequence): item for item in evidence}
+    groups: dict[tuple, dict] = {}
+    for identity, now in current.items():
+        before = previous.get(identity)
+        if not before or before.get("state") != "met" or now["state"] == "met":
+            continue
+        cited = [records[ref] for ref in before.get("refs", []) if ref in records]
+        since = max((item.sequence for item in cited), default=0)
+        files = {path for item in cited for path in item.files}
+        changes = [item for item in evidence if item.sequence > since and item.kind == "change"]
+        cause = next((item for item in reversed(changes) if files & set(item.files)), changes[-1] if changes else None)
+        tests = sorted({path for item in cited if item.kind == "test" for path in item.files})
+        group = groups.setdefault(
+            (cause.sequence if cause else 0, tuple(tests)), {"ids": [], "was": set(), "cause": cause, "tests": tests}
+        )
+        group["ids"].append(identity)
+        group["was"].update(before.get("refs", []))
+    return sorted(groups.values(), key=lambda group: -len(group["ids"]))
+
+
+def _listed(ids: list[str], limit: int = 12) -> str:
+    return ", ".join(ids[:limit]) + (f" and {len(ids) - limit} more" if len(ids) > limit else "")
+
+
+def _change_notice(groups: list[dict]) -> str:
+    """Say once, per cause, which requirements lost their support and the one check that restores them."""
+    lines = []
+    for group in groups[:3]:
+        cause = group["cause"]
+        if cause is None:
+            why = "their supporting claims changed"
+        elif cause.files:
+            why = f"{evidence_id(cause.sequence)} changed {', '.join(cause.files[:3])}"
+        else:
+            why = f"the change recorded as {evidence_id(cause.sequence)}"
+        line = (
+            f"Changed since the last Brief: {_listed(group['ids'])} were met"
+            f" (on {', '.join(sorted(group['was'])[:3])}) and now need a fresh check after {why}."
+        )
+        if group["tests"]:
+            line += (
+                f" One run of {', '.join(group['tests'][:3])} that prints each test name can re-establish them"
+                " together; then call update_compass_brief() once."
+            )
+        lines.append(line)
+    return "\n".join(lines) + "\n\n" if lines else ""
+
+
 class CompassGate:
     def __init__(
         self,
@@ -202,7 +270,9 @@ class CompassGate:
         latest = delivery["latest"]
         if latest["sequence"] == sequence and latest.get("inspect_gap"):
             identity, signature = latest["inspect_gap"]
-            delivery.setdefault("shown_inspect_gaps", {})[identity] = signature
+            shown = delivery.setdefault("shown_inspect_gaps", {})
+            shown[identity] = signature
+            shown.update(latest.get("inspect_group") or {})
         # A restored outbox can reach the first request before lazy core loading.
         self.store.save(self.state()[STATE])
 
@@ -242,7 +312,10 @@ class CompassGate:
             request["confirmed"] = True
             if request["refs"][0] == "maintenance":
                 saved["delivery"]["inspected_maintenance"] = request["signature"]
-            saved["delivery"].setdefault("shown_inspect_gaps", {})[request["refs"][0]] = request["signature"]
+            shown = saved["delivery"].setdefault("shown_inspect_gaps", {})
+            shown[request["refs"][0]] = request["signature"]
+            # One inspection of the first member covers the group that shares its gap.
+            shown.update(request.get("group") or {})
             self.store.save(saved)
 
     def queue_brief(self, session: CompassSession) -> None:
@@ -257,7 +330,11 @@ class CompassGate:
         best = None
         evidence = session.evidence.snapshot()
         claims = {claim.id: claim for claim in snapshot.claims}
-        for identity, content in requirement_entries(session.goals.snapshot()):
+        requirements = requirement_entries(session.goals.snapshot())
+        states = _shown_states(snapshot, requirements)
+        regressions = _regressions(delivery.get("shown_status", {}), states, evidence)
+        gaps: dict[str, tuple[list[str], list]] = {}
+        for identity, content in requirements:
             coverage = snapshot.state.requirement_coverage.get(identity)
             status = snapshot.state.requirement_status.get(identity)
             if (
@@ -280,6 +357,7 @@ class CompassGate:
                 status.check if status else "",
                 refs,
             ]
+            gaps[identity] = (refs, signature)
             if shown.get(identity) == signature and not (
                 self.standalone
                 and delivery.get("inspection_request", {}).get("signature") == signature
@@ -310,6 +388,27 @@ class CompassGate:
                 f"Condition to verify: {condition}\n\n"
             )
             gap = [identity, signature]
+        group: dict[str, list] = {}
+        if gap:
+            # Requirements that lost support to the same change, or rest on the same Claim, share one
+            # inspection and one fresh check instead of being walked one at a time.
+            identity, refs = gap[0], gaps[gap[0]][0]
+            same = next((g["ids"] for g in regressions if identity in g["ids"]), [])
+            claim = refs[1] if len(refs) > 1 and refs[1].startswith("C-") else None
+            members = [
+                other
+                for other, (other_refs, _) in gaps.items()
+                if other != identity
+                and (other in same or (claim is not None and len(other_refs) > 1 and other_refs[1] == claim))
+            ][:20]
+            group = {other: gaps[other][1] for other in members}
+            if members:
+                first, rest = notice.split("\n", 1)
+                notice = (
+                    f"{first}\nThe same gap applies to {_listed(members)}: inspecting {identity} once and one fresh"
+                    f" check cover all of them.\n{rest}"
+                )
+        notice = _change_notice(regressions) + notice
         if self.standalone:
             rejected = sorted(
                 {r["key"] for r in snapshot.state.maintenance_rejections if not r.get("resolved_revision")}
@@ -322,7 +421,7 @@ class CompassGate:
             if gap:
                 signature = gap[1]
                 if delivery.get("inspection_request", {}).get("signature") != signature:
-                    delivery["inspection_request"] = {"refs": signature[-1], "signature": signature}
+                    delivery["inspection_request"] = {"refs": signature[-1], "signature": signature, "group": group}
                     if gap[0] == "maintenance" and delivery.get("inspected_maintenance") == signature:
                         delivery["inspection_request"]["confirmed"] = True
                 if action := self._inspection_action():
@@ -362,9 +461,12 @@ class CompassGate:
         ):
             return
         sequence = previous.get("sequence", 0) + 1
+        # The next Brief reports changes against what this one shows.
+        delivery["shown_status"] = states
         delivery["latest"] = {
             "sequence": sequence,
             "inspect_gap": gap,
+            "inspect_group": group,
             "revision": session.claims.snapshot().state.revision,
             "body": body,
             "claim_projection_version": 19,

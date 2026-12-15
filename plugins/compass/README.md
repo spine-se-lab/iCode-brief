@@ -1,4 +1,4 @@
-# Compass 0078 · iCode 目录扩展
+# Compass 0079 · iCode 目录扩展
 
 适配 iCode 0.39.0 的 main 快照 `f2edd1df`。直接使用 Python 扩展加载器，无需修改宿主、安装额外的 Compass 包或注册 TUI 命令。部分实现仍引用 iCode 内部 Python 类型，升级 iCode 后请重新验证。
 
@@ -16,6 +16,7 @@
 - 如需指定，请在配置目录的 `extension-data/compass/maintenance-profile.txt` 中只写已有 `models/<id>.yaml` 的文件名（去掉扩展名，仅字母、数字、下划线或连字符）。此选择覆盖自动选择，适用于全部长短请求。不要填密钥。重启生效，移走该文件后重启恢复默认。维护可能将需求、代码和工具输出发送给配置所指的服务，直接调用单独计费，不计入宿主回调统计。
 - 模型观察回调只排队和投递。普通工具回调处理前一次已经确认的结果，可能多等一次工具调用。维护超时后保留目标证据序号，后续长回调可以续做。最后一次工具输出仍要等宿主确认，请在最后一项验证后调用 `review_compass_brief`。直接回复且没有后续回调时，最后一批证据留待下回合处理。
 - 出现 `next_action` 时先单独调用 `inspect_compass_brief`，比较记录的范围和缺失条件。如果直接请求更新或复核，同一缺口会提示一次 `needs_inspect`。工具返回通过完整性检查后，下次模型请求才能确认这次查证。
+- 0079：上一版 Brief 显示已满足、这一版不再满足的需求，会在 Brief 开头列出，并按原因合并，例如“R1–R17 之前由 E-028 支持，E-034 改动了某个测试文件后需要重新验证”，同时给出可一次恢复它们的测试文件。原因相同或依赖同一条 Claim 的需求共用一次 `inspect_compass_brief`，不再逐条提示。整套测试命令后面接了 `git add` 等命令时，仍按套件运行处理，测试名可从同一文件此前的单独运行中取回。
 - `review_ready` 表示复核已生成。请同时看 `assessment` 和 `open_items`，有 `partial` 或 `unverified` 时仍要处理。提交后可用 `git status --short --branch && git log --oneline -1` 确认同仓库、同分支、干净工作区和提交号。行为需求仍需测试。
 - 独立版没有旧版的 `/compass` 面板和命令。可对包含 `extension-data/` 的会话目录执行以下只读查询。输出包含 Brief、需求状态、待处理观察数和延期标记，请按会话内容保护。
 
@@ -31,4 +32,4 @@ Tested against iCode 0.39.0 at `f2edd1df`. Extract the ZIP into `~/.chrys/extens
 
 All maintenance requests, including short checks, use the 0076 client path when the saved active profile matches the callback provider and model ID. Session overrides that mismatch the saved selection block this path. Without a resolvable saved profile, the limited callback path remains available. To select a specific endpoint, set `extension-data/compass/maintenance-profile.txt` in the user configuration directory to an existing model YAML ID and restart. This explicitly overrides automatic selection for all maintenance calls. These calls may send task and tool evidence to that provider, incur separate charges and are outside callback usage reporting.
 
-Briefs arrive in model context. Ordinary tool callbacks process previously confirmed results. Interrupted work retains a retry cursor. A text-only finish can leave the last batch for the next turn. Follow a suggested inspection before choosing another tool. Skipping it can return `needs_inspect` once for that gap. Call `review_compass_brief` after the last check. A `review_ready` report may still list open requirements. Git status and HEAD can support a commit on the same branch. Behaviour still needs a passing test. The read-only command above accepts the session directory containing `extension-data/`. No custom slash commands or TUI panel are installed.
+Briefs arrive in model context. Ordinary tool callbacks process previously confirmed results. Interrupted work retains a retry cursor. A text-only finish can leave the last batch for the next turn. Since 0079 a Brief lists, grouped by cause, the requirements that the previous Brief showed as met and that lost their support, with the test files whose rerun can restore them; requirements that share a cause or a Claim share one inspection. A suite run followed by `git add` in the same command still counts as a suite run. Follow a suggested inspection before choosing another tool. Skipping it can return `needs_inspect` once for that gap. Call `review_compass_brief` after the last check. A `review_ready` report may still list open requirements. Git status and HEAD can support a commit on the same branch. Behaviour still needs a passing test. The read-only command above accepts the session directory containing `extension-data/`. No custom slash commands or TUI panel are installed.
