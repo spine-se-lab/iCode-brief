@@ -5,7 +5,7 @@ name: Compass Brief
 description: Requirements, evidence, claims and progressive inspection for coding sessions.
 components:
   extension/compass:
-    path: extensions/compass
+    path: scripts/compass
     runtime: host
     requires_features: [extension.host_source.v1]
     exports:
@@ -50,9 +50,8 @@ x-compass-integration:
     tools: tools/compass.yaml
     hooks: hooks/compass.yaml
     contexts: contexts/compass.yaml
-    lifecycle: lifecycle/compass.yaml
+    runtime: runtime/compass.yaml
     model: model/compass.yaml
-    middleware: middleware/compass.yaml
     ui: ui/compass.yaml
   # Points iCode has no public seam for yet; each file says what the host must wire.
-  requires_host_wiring: [lifecycle, middleware, ui]
+  requires_host_wiring: [runtime, ui]

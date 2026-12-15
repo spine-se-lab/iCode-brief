@@ -10,15 +10,15 @@ from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.foundation.platform.paths import resolve_workspace_path
 from chrys.foundation.tool_result_metadata import result_text_exit_code
 from chrys.orchestration.invoker.origin import current_invocation_origin
-from ..implementation.evidence.actions import classify_shell, split_trailing_check
-from ..implementation.evidence.observation import ToolObservation
+from ...implementation.evidence.actions import classify_shell, split_trailing_check
+from ...implementation.evidence.observation import ToolObservation
 
-from .session.scope import is_non_main_invocation
-from .session.tool_session import tool_session
+from ..session.scope import is_non_main_invocation
+from ..session.tool_session import tool_session
 
 if TYPE_CHECKING:
-    from .session.comparison import MatchedResult
-    from .session.information import InformationInput
+    from ..session.comparison import MatchedResult
+    from ..session.information import InformationInput
 
 logger = logging.getLogger(__name__)
 

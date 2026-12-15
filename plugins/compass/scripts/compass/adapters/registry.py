@@ -9,7 +9,7 @@ fails the whole load: iCode then reports the extension unavailable instead of
 running half of it.
 
 Call paths are ``adapters.<module>:<attribute>``, relative to the extension
-component (extensions/compass/ in the plugin package). They resolve against this
+component (scripts/compass/ in the plugin package). They resolve against this
 module's own package, which is the adapters package in the plugin and
 ``compass.adapters.icode`` in the source tree.
 """
@@ -31,11 +31,10 @@ MANIFEST = "icode.plugin.yaml"
 # Each point file's top-level keys; "host_wiring" marks a point iCode has no public seam for yet.
 POINT_KEYS = {
     "tools": ({"tools"}, set()),
-    "hooks": ({"after_tool", "on_tool_result"}, set()),
+    "hooks": ({"after_tool", "on_tool_result", "before_model", "after_model"}, set()),
     "contexts": ({"contexts"}, set()),
-    "lifecycle": ({"call", "runtime"}, {"host_wiring"}),
+    "runtime": ({"runtime", "call", "delivery", "capture"}, {"host_wiring"}),
     "model": ({"call"}, set()),
-    "middleware": ({"delivery", "capture", "before_model", "after_model"}, {"host_wiring"}),
     "ui": ({"commands", "dispatch"}, {"host_wiring"}),
 }
 ADAPTERS = __package__
@@ -166,16 +165,15 @@ def load(root: Path) -> Entry:
         spec = _spec(value, f"after_tool[{index}]", frozenset({"timeout"}))
         extension.after_tool(**{k: spec[k] for k in ("timeout",) if k in spec})(resolve(spec["call"]))
 
-    factory = _spec(points["lifecycle"]["runtime"], "lifecycle.runtime")
-    extension.runtime(resolve(factory["call"]))
-    middleware = points["middleware"]
-    extension.before_model(resolve(_spec(middleware["before_model"], "middleware.before_model")["call"]))
-    extension.after_model(resolve(_spec(middleware["after_model"], "middleware.after_model")["call"]))
+    runtime = points["runtime"]
+    extension.runtime(resolve(_spec(runtime["runtime"], "runtime.runtime")["call"]))
+    extension.before_model(resolve(_spec(points["hooks"]["before_model"], "hooks.before_model")["call"]))
+    extension.after_model(resolve(_spec(points["hooks"]["after_model"], "hooks.after_model")["call"]))
     prepare = partial(
-        resolve(points["lifecycle"]["call"]),
+        resolve(runtime["call"]),
         model_factory=resolve(points["model"]["call"]),
-        delivery_factory=resolve(_spec(middleware["delivery"], "middleware.delivery")["call"]),
-        capture_factory=resolve(_spec(middleware["capture"], "middleware.capture")["call"]),
+        delivery_factory=resolve(_spec(runtime["delivery"], "runtime.delivery")["call"]),
+        capture_factory=resolve(_spec(runtime["capture"], "runtime.capture")["call"]),
     )
     extension.on_tool_result(resolve(_spec(points["hooks"]["on_tool_result"], "hooks.on_tool_result")["call"]))
     ui = points["ui"]

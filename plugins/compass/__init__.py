@@ -24,16 +24,16 @@ from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.profiles.models.resolver import resolve_selectable_profile
 from chrys.service.profiles.models.schema import ModelProfile
 
-from .extensions.compass import extension as declarations
-from .extensions.compass.adapters.context import compass_tools, task_input
-from .extensions.compass.adapters.hooks import confirm_tool_result, observe_execution
-from .extensions.compass.adapters.middleware.capture import after_model
-from .extensions.compass.adapters.middleware.delivery import before_model
-from .extensions.compass.adapters.middleware.prompts import BRIEF_READING_GUIDE
-from .extensions.compass.adapters.model import SelectedModel
-from .extensions.compass.adapters.session.tool_session import ToolCompass, open_runtime, tool_session
-from .extensions.compass.implementation.gate.controller import STATE
-from .extensions.compass.implementation.model_calls.policy import ModelCallError
+from .scripts.compass import extension as declarations
+from .scripts.compass.adapters.context import compass_tools, task_input
+from .scripts.compass.adapters.hooks.capture import after_model
+from .scripts.compass.adapters.hooks.delivery import before_model
+from .scripts.compass.adapters.hooks.tool_calls import confirm_tool_result, observe_execution
+from .scripts.compass.adapters.model import SelectedModel
+from .scripts.compass.adapters.prompts import BRIEF_READING_GUIDE
+from .scripts.compass.adapters.session.tool_session import ToolCompass, open_runtime, tool_session
+from .scripts.compass.implementation.gate.controller import STATE
+from .scripts.compass.implementation.model_calls.policy import ModelCallError
 
 logger = logging.getLogger(__name__)
 extension = Extension()

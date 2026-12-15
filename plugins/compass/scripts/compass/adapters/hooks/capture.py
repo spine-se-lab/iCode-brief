@@ -115,7 +115,7 @@ class CompassTurnProvider(ContextProvider):
         self.delivery.origin = origin
 
     async def before_run(self, *, agent, session, context, state) -> None:
-        from .prompts import BRIEF_READING_GUIDE
+        from ..prompts import BRIEF_READING_GUIDE
 
         context.extend_middleware("compass-confirmed-maintenance", ConfirmedMaintenance(self.information))
         context.extend_instructions(self.source_id, BRIEF_READING_GUIDE)

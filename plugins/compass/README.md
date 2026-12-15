@@ -17,6 +17,7 @@
 - 模型观察回调只排队和投递。普通工具回调处理前一次已经确认的结果，可能多等一次工具调用。维护超时后保留目标证据序号，后续长回调可以续做。最后一次工具输出仍要等宿主确认，请在最后一项验证后调用 `review_compass_brief`。直接回复且没有后续回调时，最后一批证据留待下回合处理。
 - 出现 `next_action` 时先单独调用 `inspect_compass_brief`，比较记录的范围和缺失条件。如果直接请求更新或复核，同一缺口会提示一次 `needs_inspect`。工具返回通过完整性检查后，下次模型请求才能确认这次查证。
 - 0079：上一版 Brief 显示已满足、这一版不再满足的需求，会在 Brief 开头列出，并按原因合并，例如“R1–R17 之前由 E-028 支持，E-034 改动了某个测试文件后需要重新验证”，同时给出可一次恢复它们的测试文件。原因相同或依赖同一条 Claim 的需求共用一次 `inspect_compass_brief`，不再逐条提示。整套测试命令后面接了 `git add` 等命令时，仍按套件运行处理，测试名可从同一文件此前的单独运行中取回。
+- 插件目录：`icode.plugin.yaml` 和 `tools/`、`hooks/`、`contexts/`、`runtime/`、`model/`、`ui/` 六个扩展点配置在顶层；`hooks/` 里同时有工具钩子（after_tool、on_tool_result）和模型钩子（before_model、after_model），`runtime/` 对应 iCode 的 `@extension.runtime`。代码在 `scripts/compass/` 下，其中 `adapters/` 对接 iCode，`implementation/` 是不依赖 iCode 的核心。
 - `review_ready` 表示复核已生成。请同时看 `assessment` 和 `open_items`，有 `partial` 或 `unverified` 时仍要处理。提交后可用 `git status --short --branch && git log --oneline -1` 确认同仓库、同分支、干净工作区和提交号。行为需求仍需测试。
 - 独立版没有旧版的 `/compass` 面板和命令。可对包含 `extension-data/` 的会话目录执行以下只读查询。输出包含 Brief、需求状态、待处理观察数和延期标记，请按会话内容保护。
 

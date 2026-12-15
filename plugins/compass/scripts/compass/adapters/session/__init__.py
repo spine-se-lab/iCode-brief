@@ -29,8 +29,8 @@ async def prepare(
     from chrys.kernel import ContextProvider
 
     from ..context import capture_user_input
-    from ..middleware.capture import CompassTurnProvider
-    from ..middleware.delivery import CompassBriefDeliveryMiddleware
+    from ..hooks.capture import CompassTurnProvider
+    from ..hooks.delivery import CompassBriefDeliveryMiddleware
     from ..model import SelectedModel
     from .tool_session import ToolCompass
 

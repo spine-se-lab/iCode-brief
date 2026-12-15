@@ -2,7 +2,7 @@
 
 Each extension point converts its own host facts and records them here:
 context.capture_user_input, hooks.record_tool_result and
-middleware.capture.after_model. Keep the host facts for audit;
+hooks.capture.after_model. Keep the host facts for audit;
 forward only understood, executed actions to Compass evidence. A tool result is
 not automatically proof of a repository fact.
 """

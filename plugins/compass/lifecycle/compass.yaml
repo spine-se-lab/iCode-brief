@@ -1,7 +1,0 @@
-# The native extension scope creates and closes one runtime per conversation.
-runtime:
-  call: adapters.session.tool_session:open_runtime
-call: adapters.session:prepare
-host_wiring:
-  proposed_feature: extension.prepare.v1
-  host: Supply the selected model, usage callback and legacy middleware for main turns only.

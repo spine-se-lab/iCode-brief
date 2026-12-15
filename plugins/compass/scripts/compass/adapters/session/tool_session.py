@@ -18,7 +18,7 @@ from ...implementation.gate.controller import CompassGate, GateError
 from ...implementation.provenance import dump
 
 from ..context import capture_user_input
-from ..middleware.delivery import CompassBriefDeliveryMiddleware
+from ..hooks.delivery import CompassBriefDeliveryMiddleware
 from ..model import SelectedModel
 from .config import load_brief_options
 from .diagnostics import MaintenanceDiagnostics
