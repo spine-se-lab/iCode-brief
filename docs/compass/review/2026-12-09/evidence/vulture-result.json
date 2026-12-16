@@ -1,0 +1,36 @@
+{
+  "project": "/Users/yiikou/WorkSpace/deepswe-eval/experiments/compass/demo-20261209/vulture/project",
+  "initial_cached_imports": {
+    "a.py": [
+      "dep"
+    ],
+    "b.py": [],
+    "dep.py": []
+  },
+  "after_dependency_change": {
+    "scanned": [
+      "a.py",
+      "dep.py"
+    ],
+    "reused": [
+      "b.py"
+    ]
+  },
+  "expected_rescanned": [
+    "a.py",
+    "b.py",
+    "dep.py"
+  ],
+  "after_deletion_cached_findings": [
+    [
+      "dep",
+      "b.py"
+    ],
+    [
+      "helper",
+      "dep.py"
+    ]
+  ],
+  "after_deletion_fresh_findings": [],
+  "equivalent": false
+}

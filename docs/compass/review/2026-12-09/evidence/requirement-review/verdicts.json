@@ -1,0 +1,213 @@
+{
+  "K1": {
+    "claim_ids": [
+      "C-015"
+    ],
+    "level": "",
+    "expired_ids": [],
+    "reason": "E-061 shows commit 4687644 on branch feature/vulture-cache with parent main 1eb212f and all 8 files staged/committed; E-067 shows clean working tree, HEAD 4687644, branch feature/vulture-cache. New branch from main and commit both verified."
+  },
+  "K2": {
+    "claim_ids": [
+      "C-018",
+      "C-023"
+    ],
+    "level": "?",
+    "expired_ids": [],
+    "reason": "E-066 exercises 6 concurrent processes: all exit 3, empty stderr, cache.json valid JSON, meta checksum matches, verify_checksum True, bak==cache. This supports no corruption for that count/interleaving. C-023 states the non-fcntl fallback path is untested and only one platform/interleaving was checked, so the universal guarantee remains unverified beyond the exercised scope."
+  },
+  "R1": {
+    "claim_ids": [
+      "C-011",
+      "C-014",
+      "C-016",
+      "C-017"
+    ],
+    "level": "",
+    "expired_ids": [],
+    "reason": "E-062/E-065 exercise --cache, --cache-dir PATH and default .vulture-cache/ creation via CLI; E-060/E-063 show tests/test_cache.py (31 passed) and full suite (328 passed) green. Flags and default dir are demonstrated in exercised scope."
+  },
+  "R2": {
+    "claim_ids": [
+      "C-011",
+      "C-016",
+      "C-017",
+      "C-020"
+    ],
+    "level": "?",
+    "expired_ids": [],
+    "reason": "E-065 section 3/4 shows --cache-clear (with and without --cache) removed a pre-existing junk file and rebuilt the cache, supporting removal of contents. But C-020 notes the without---cache behavior (clearing also enables caching) is an interpretation choice, and the requirement's exact scope (clear before running) is only smoke-checked, not test-verified."
+  },
+  "R3": {
+    "claim_ids": [
+      "C-011",
+      "C-016"
+    ],
+    "level": "?",
+    "expired_ids": [],
+    "reason": "E-065 uses Vulture(cache_dir=d) in its script, showing cache_dir is accepted. However no evidence exercises the optional cache_settings dict parameter; its acceptance is unverified."
+  },
+  "R4": {
+    "claim_ids": [
+      "C-011",
+      "C-016",
+      "C-017"
+    ],
+    "level": "",
+    "expired_ids": [],
+    "reason": "E-065 section 5 directly demonstrates selective re-analysis: run2 scanned=[] reused=[a.py,b.py,d.py]; after editing a.py, run3 scanned=[a.py,b.py] reused=[d.py], with cached results equal to a fresh uncached run. Changed file and its transitive importer (b.py imports a) are re-analyzed."
+  },
+  "R5": {
+    "claim_ids": [
+      "C-011",
+      "C-016"
+    ],
+    "level": "?",
+    "expired_ids": [],
+    "reason": "E-062/E-065 show cache.json is created and reused, but no evidence excerpt displays the top-level cache structure or confirms a \"modules\" key mapping normalized paths to results. The internal schema is not verified."
+  },
+  "R6": {
+    "claim_ids": [
+      "C-011",
+      "C-016",
+      "C-021"
+    ],
+    "level": "?",
+    "expired_ids": [],
+    "reason": "C-021 states normalize_path returns a lowercased string on Windows, but the Windows branch was only checked by simulating sys.platform==\"win32\"; no evidence excerpt shows the function or its case-insensitive Windows behavior. Case-insensitive handling remains unverified."
+  },
+  "R7": {
+    "claim_ids": [
+      "C-011",
+      "C-016"
+    ],
+    "level": "?",
+    "expired_ids": [],
+    "reason": "E-062 shows the cache dir contains cache.json, and C-016 confirms this, but no evidence directly verifies that get_cache_path(cache_dir) returns a pathlib.Path pointing to cache.json. The 31 passing tests (E-060/E-063) may cover it, but the excerpt does not show the specific assertion, so the exact return type/target remains unverified."
+  },
+  "R8": {
+    "claim_ids": [
+      "C-011",
+      "C-016"
+    ],
+    "level": "?",
+    "expired_ids": [],
+    "reason": "C-011's 31 cache tests (E-060/E-063) plausibly include signature-change invalidation, but no excerpt shows a test that changes the runtime signature and observes a full re-scan. E-062/E-065 only exercise file-change invalidation, not signature changes, so this specific condition is unverified."
+  },
+  "R9": {
+    "claim_ids": [
+      "C-011",
+      "C-012",
+      "C-016"
+    ],
+    "level": "",
+    "expired_ids": [],
+    "reason": "E-058 directly shows get_runtime_signature() returning a dict with keys cache_version, python_version and vulture_version, matching the required composition. C-012 records this self-check; the observed keys align with the requirement."
+  },
+  "R10": {
+    "claim_ids": [
+      "C-011",
+      "C-012",
+      "C-016",
+      "C-022"
+    ],
+    "level": "?",
+    "expired_ids": [],
+    "reason": "E-058 demonstrates importlib.metadata.version('vulture') resolving 9.9.9 from a synthetic dist-info, supporting the metadata call. However, no evidence excerpt confirms that importlib is imported at module scope in vulture.cache; C-022 is only a stated claim, so the module-scope import clause remains unverified."
+  },
+  "R11": {
+    "claim_ids": [
+      "C-011",
+      "C-016"
+    ],
+    "level": "?",
+    "expired_ids": [],
+    "reason": "No recorded evidence exercises a change to cache_settings and observes a full re-scan. E-062/E-065 cover file changes and cache-clear, not settings changes. The 31 tests (E-060/E-063) may cover it, but no excerpt confirms this specific trigger, so it is unverified."
+  },
+  "R12": {
+    "claim_ids": [
+      "C-011",
+      "C-016",
+      "C-017"
+    ],
+    "level": "",
+    "expired_ids": [],
+    "reason": "E-065 section 2 explicitly shows a missing cache producing an empty stderr and a full scan with cache.json created, matching the silent full-scan requirement. C-017 records this one-off check; the observed behavior directly supports the clause."
+  },
+  "R13": {
+    "claim_ids": [
+      "C-011",
+      "C-016"
+    ],
+    "level": "?",
+    "expired_ids": [],
+    "reason": "C-011 reports tests/test_cache.py passing (31 passed, E-060/E-063) and C-016 shows a CLI smoke run producing cache.json/.bak/.meta (E-062), but no evidence exercises a corrupt/unreadable cache or verifies the exact stderr string \"cache is corrupted or unreadable\" followed by a full scan. The specific warning text and rescan behavior remain unverified."
+  },
+  "R14": {
+    "claim_ids": [
+      "C-011",
+      "C-016",
+      "C-018"
+    ],
+    "level": "?",
+    "expired_ids": [],
+    "reason": "E-066 (C-018) shows meta sha256 matching cache.json and cache.verify_checksum(d) returning True on a valid cache, confirming checksum verification exists. However, no evidence exercises a checksum mismatch or confirms that a mismatch triggers the corruption warning and full rescan. The mismatch-handling clause is unverified."
+  },
+  "R15": {
+    "claim_ids": [
+      "C-011",
+      "C-016"
+    ],
+    "level": "?",
+    "expired_ids": [],
+    "reason": "No linked evidence exercises a whitelist file change and observes invalidation of affected modules. C-011's passing test suite and C-016's CLI smoke run (E-062) do not demonstrate whitelist-change invalidation; the specific behavior remains unverified."
+  },
+  "R16": {
+    "claim_ids": [
+      "C-011",
+      "C-016"
+    ],
+    "level": "?",
+    "expired_ids": [],
+    "reason": "No linked evidence deletes or renames a file and observes its removal from the cache. C-011's test suite and C-016's smoke run (E-062) do not cover this scenario, so automatic cleanup of deleted/renamed files remains unverified."
+  },
+  "R17": {
+    "claim_ids": [
+      "C-011",
+      "C-016"
+    ],
+    "level": "?",
+    "expired_ids": [],
+    "reason": "No linked evidence inspects vulture.core.Vulture._cache_stats or confirms it has keys \"scanned\" and \"reused\" holding sets of normalized file paths. C-011's passing tests and C-016's CLI smoke run (E-062) do not establish this structural API detail."
+  },
+  "R18": {
+    "claim_ids": [
+      "C-011",
+      "C-016"
+    ],
+    "level": "?",
+    "expired_ids": [],
+    "reason": "No linked evidence raises KeyboardInterrupt during a scan and observes a safe partial-cache save followed by re-raise. C-011's test suite and C-016's smoke run (E-062) do not exercise interrupt handling, so this behavior remains unverified."
+  },
+  "R19": {
+    "claim_ids": [
+      "C-011",
+      "C-016",
+      "C-017",
+      "C-018"
+    ],
+    "level": "",
+    "expired_ids": [],
+    "reason": "E-062 CLI smoke shows cache.json, cache.json.bak and cache.json.meta all present after a first run in a fresh dir; E-065 section 1 shows the same for the default cache dir on first save. C-016/C-017 confirm both files written on first save. Requirement satisfied."
+  },
+  "R20": {
+    "claim_ids": [
+      "C-011",
+      "C-016",
+      "C-018"
+    ],
+    "level": "",
+    "expired_ids": [],
+    "reason": "E-066 parses cache.json.meta as JSON and confirms meta[\"sha256\"] equals the actual sha256 of cache.json (meta matches cache.json: True), and verify_checksum returns True. This directly exercises the key name and value. C-018 supports."
+  }
+}

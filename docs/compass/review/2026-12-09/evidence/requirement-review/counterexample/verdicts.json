@@ -1,0 +1,6 @@
+{
+  "R4": [
+    "!",
+    "E-900 (C-900) records a counterexample: after changing dep.py, scanned=[a.py, dep.py] but reused=[b.py] even though b.py also imports dep, and cached findings diverged from a fresh run (equivalent=false). This directly violates the transitive-importer re-analysis clause. E-065's run3 only shows a.py changed rescanning a.py and b.py (b imports a), which does not cover the shared-dependency case where a sibling importer is missed."
+  ]
+}

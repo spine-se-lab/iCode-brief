@@ -12,16 +12,16 @@ from weakref import WeakValueDictionary
 from chrys.extensions import ToolContext, ToolError, TurnContext
 from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.orchestration.invoker.origin import current_invocation_origin
+
 from ...implementation.gate.controller import STATE as STATE
 from ...implementation.gate.controller import CompassGate, GateError
 from ...implementation.provenance import dump
-
 from ..context import capture_user_input
-from .config import load_brief_options
 from ..middleware.delivery import CompassBriefDeliveryMiddleware
+from ..model import SelectedModel, requirement_review_settings
+from .config import load_brief_options
 from .diagnostics import MaintenanceDiagnostics
 from .information import InformationInput
-from ..model import SelectedModel
 from .storage import Artifacts
 
 if TYPE_CHECKING:
@@ -85,6 +85,7 @@ class ToolCompass:
             session_id=self.session_id,
             phase="icode",
             events=self.diagnostics,
+            requirement_review_settings=requirement_review_settings(profile),
             **options,
         )
         self.delivery = delivery_factory(self.gate, current_invocation_origin.get, mode=delivery_mode)

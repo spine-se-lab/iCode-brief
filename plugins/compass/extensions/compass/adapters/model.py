@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Mapping
 from copy import deepcopy
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation.trajectory.context import side_call_scope
@@ -12,13 +13,26 @@ from chrys.kernel import Message
 from chrys.service.llm.clients import create_client
 from chrys.service.llm.one_shot import get_final_response
 from chrys.service.profiles.models.options import effective_chat_options
+
+from ..implementation.model_calls.policy import CallSettings, ModelCallError
 from ..implementation.ports import ModelReply
 from ..implementation.provenance import dump
-
 from .session.diagnostics import MaintenanceDiagnostics
 
 if TYPE_CHECKING:
     from chrys.service.profiles.models.schema import ModelProfile
+
+
+def requirement_review_settings(profile: ModelProfile) -> CallSettings:
+    """Reserve output and framing space in the selected profile's window for explicit review only."""
+    defaults = CallSettings()
+    output = min(defaults.output_tokens, profile.max_output_tokens, profile.max_context_tokens // 4)
+    return replace(
+        defaults,
+        output_tokens=output,
+        batch_chars=max(0, min(defaults.batch_chars, profile.max_context_tokens - output - 1024)),
+        max_batches=64,
+    )
 
 
 class SelectedModel:
@@ -61,6 +75,12 @@ class SelectedModel:
             ),
             Message("user", [user_prompt]),
         ]
+        if response_schema.get("title") == "CompassRequirementReview":
+            # Include repair prompts as well as first attempts; an invalid previous response
+            # must not consume the space reserved for this request's output.
+            input_bound = sum(len(message.text.encode("utf-8")) for message in messages) + 1024
+            if input_bound + max_output_tokens > self.profile.max_context_tokens:
+                raise ModelCallError("requirement_review_context_budget")
         call_id = (
             self.diagnostics.begin(
                 model=self.profile.model_id,

@@ -18,10 +18,10 @@ from ..briefing.render import (
     render_active_brief,
     requirement_legend,
 )
-from .models import RequirementCoverage, grounding_counts, parse_claim_id, parse_evidence_id
 from ..evidence.models import EvidenceRecord, evidence_id
 from ..model_calls.policy import CallSettings, ModelCallError, structured_call
 from ..task_contract.extraction import requirement_entries
+from .models import RequirementCoverage, grounding_counts, parse_claim_id, parse_evidence_id
 
 INSPECT_RESULT_CHARS: Final = 12000
 _SEARCH_MATCHES: Final = 5
@@ -300,6 +300,8 @@ class ClaimInspector:
         coverage = self._claims.snapshot().state.requirement_coverage.get(normalized, RequirementCoverage())
         label = "Constraint" if prefix == "K" else "Requirement"
         lines = [normalized, requirement_legend(), f"{label}: {content}", f"Level: {coverage.level}", "Covered by:"]
+        if coverage.reason:
+            lines.insert(-1, f"Review: {coverage.reason}")
         if not coverage.claim_ids:
             lines.append("- (none)")
         else:

@@ -12,8 +12,8 @@ import json
 from typing import Annotated
 
 from chrys.extensions import ToolContext
-from ..implementation.provenance import dump
 
+from ..implementation.provenance import dump
 from .session.tool_session import tool_session
 
 
@@ -85,7 +85,9 @@ async def review_compass_brief(ctx: ToolContext) -> str:
 
     Use after final tests when a Compass Brief exists; otherwise this tool returns skipped without
     creating a Goal or Brief. It first runs the same pending-evidence maintenance as update_compass_brief(),
-    then one closing maintenance pass over requirements still marked ! or ?, and returns soft reminders plus
+    then one closing maintenance pass over requirements still marked ! or ?. It then reviews every current
+    requirement and constraint against linked active Claims and Evidence, in bounded batches. All batches must
+    succeed before their levels (empty, ! or ?) and reasons are saved. It returns soft reminders plus
     open_items (what stays weak, why, and the check to run) and queues the updated Brief for the next model request.
     No separate update call is needed immediately before review. Run each open item's check on the final code, then
     call review once more; state an item's ID and reason in the final answer only if its check cannot be run; this tool does not certify completion or block submission.

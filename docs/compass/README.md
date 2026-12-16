@@ -1,5 +1,19 @@
 # Compass layer for iCode
 
+本轮调整讨论：[Brief 四项调整与后续讨论（2026-12-07）](analysis/adjustments-2026-12-07.md)——按 Review、Inspect、生态报告、Adapter 重构整理；第三点明确报告范围、共享实例依据与 iCode 改动诉求，替代路径收于文末备查；分析对象为 `iCode-brief-yisen-latest`。
+
+宿主依赖报告：[HTML 修订版（2026-12-08）](review/host-dependencies/reports/brief-host-dependencies.html) · [Review](review/host-dependencies/review-bref宿主依赖报告v1.md)——宿主需求、生态实践、iCode 接入建议及修订依据。
+
+最新审查：[2026-12-09：临时路径移动误分类与 DeepSWE 验证](review/2026-12-09/README.md)（一个新增 P2，含复现代码和对照数据）。此前审查：[2026-12-02：工具交付的确认与超时](review/2026-12-02/README.md)。
+
+历史审查：[2026-12-01：核验问题时序与交付状态](review/2026-12-01/README.md)（保留当时版本的问题与复现证据）。
+
+此前问题记录（2026-11-30 review）：
+
+- [已有 Claim 补充证据后，未重新判断待复核项](review/2026-11-30/augment-review.md)（`9c47909c` 已修复并复核）。
+- [部分维护成功时，交付状态报告错误](review/2026-11-30/partial-delivery.md)（历史复现见 [2026-12-01 审查](review/2026-12-01/README.md)）。
+- [Brief 只进入一次请求，未持续保留在模型上下文中](review/2026-11-30/brief-context-retention.md)（`9c47909c` 已修复并复核）。
+
 最新问题修复、真实复验和局限见 [需求分类与证据关联审核](CONTRACT_ASSESSMENT_REVIEW.md)。
 
 最新宿主改动量见 [iCode 接线缩减审核](SMALL_HOST_SEAM_REVIEW.md)：builder 相对迁移 main 基线仅新增 7 行（只在启用 Compass 时导入），原版源码合计 4 个文件新增 39 行。

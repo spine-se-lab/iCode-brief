@@ -4,6 +4,18 @@
 
 ## 这版提供什么
 
+### `-jy` 分支：显式 review 的需求状态核验
+
+`review_compass_brief()` 在原有普通维护、收尾维护之后，核验全部 R/K 及其关联的有效 Claim 和 Evidence，直接更新 `coverage.level`（空、`!`、`?`）和 `reason`。Claim 内容、关联和普通维护的 `commit()` 保持原逻辑；一轮结束时的自动收尾维护不增加这一步。
+
+输入按 Requirement 分组，并根据所选模型的窗口、输出限制分批；批内共享 Evidence 去重。全部批次成功且输入没有变化后才统一写回。单组过大、超出批数/时间预算或任一批失败，均报告未完成，不提交部分判断。输入用 UTF-8 字节数保守限额，给输出和协议开销预留空间，不是模型的精确 tokenizer。
+
+Brief 只更新状态标记，不逐条展示核验解释。解释保存在账本中，通过 review 工具的未决清单和按 ID 查询返回；Brief 沿用原有交付路径。读取和恢复保留有效结果，关联依据失效时清除对应旧结论；普通维护提交时保留关联、Claim 及下层支撑 Claim 未变化的核验状态和解释，只重算受影响项；显式替换需求时清除旧核验结果。重复 review 只有在完整输入指纹相同且结果仍有效时复用，不再仅因标记相同复用旧解释。
+
+本分支变更与验证见 [2026-12-09 验证记录](../../docs/compass/review/2026-12-09/README.md)。`source-map.json` 保留原始来源摘要，更新本地 bundle 摘要；新增本地文件没有上游来源摘要。
+
+### 插件包结构及上游版本记录
+
 - `icode.plugin.yaml`：插件级配置。声明扩展、文本命令、可选评测 agent 和日常绑定；`x-compass-integration.extension_points` 引用下面每个扩展点文件，`requires_host_wiring` 列出需要宿主接线的点。
 - `tools/`、`hooks/`、`contexts/`、`lifecycle/`、`model/`、`middleware/`、`ui/`（第一层）：每个扩展点一个文件夹，里面一个 `compass.yaml`，写明该点调用哪个函数（`adapters.<模块>:<函数>`，相对于 `extensions/compass/`）及其选项，是唯一的注册来源。
 - `extensions/compass/__init__.py`：读取上面的配置，经 `adapters/registry.py` 注册四个工具、每轮上下文和三个 after_tool Hook，并导出初始化函数 `prepare` 以及 `/compass status` 用的 `command_definitions`、`dispatch`。

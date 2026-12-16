@@ -11,12 +11,13 @@ from typing import Any
 
 from ..briefing.failures import COMPLETION_REVIEW, failed_check_reviews
 from ..evidence.observation import ToolObservation, record_observation
-from .maintenance import MaintenanceTriggerDecision
+from ..model_calls.policy import CallSettings, safe_failure
 from ..persistence.session_store import SessionStore
 from ..ports import EventSink, MaintenanceModel, SessionArtifactStore
 from ..provenance import dump
 from ..session import _URGENT_STEPS, REVIEW_GUIDANCE, CompassSession
 from ..task_contract.extraction import requirement_entries
+from .maintenance import MaintenanceTriggerDecision
 
 STATE = "compass_tools"
 _CONTRACT_POLICY_VERSION = 5
@@ -65,6 +66,7 @@ class CompassGate:
         brief_budget_chars: int | None = None,
         requirement_excerpt_chars: int = 80,
         claim_excerpt_chars: int = 160,
+        requirement_review_settings: CallSettings | None = None,
     ) -> None:
         self.model = model
         self.artifacts = artifacts
@@ -76,6 +78,7 @@ class CompassGate:
         self.brief_budget_chars = brief_budget_chars
         self.requirement_excerpt_chars = requirement_excerpt_chars
         self.claim_excerpt_chars = claim_excerpt_chars
+        self.requirement_review_settings = requirement_review_settings
         self.store = SessionStore(directory, artifacts)
         self.lock = asyncio.Lock()
         self.closed = False
@@ -120,6 +123,7 @@ class CompassGate:
             directory=self.directory / "ledger",
             repo_path=lambda: str(self.cwd),
             detail_entry="inspect_compass_brief",
+            requirement_review_settings=self.requirement_review_settings,
         )
         if saved is not None and saved.get("version") != 1:
             raise GateError("Unsupported Compass tool state version.")
@@ -156,7 +160,7 @@ class CompassGate:
         """Reproject restored outboxes after budget or Claim format changes; no model call."""
         latest = self.latest_brief()
         if latest and (
-            latest.get("claim_projection_version") != 15
+            latest.get("claim_projection_version") != 17
             or latest.get("brief_budget_chars") != self.brief_budget_chars
             or latest.get("requirement_excerpt_chars", 80) != self.requirement_excerpt_chars
             or latest.get("claim_excerpt_chars", 160) != self.claim_excerpt_chars
@@ -200,7 +204,7 @@ class CompassGate:
         previous = delivery.get("latest", {})
         if (
             previous.get("body") == body
-            and previous.get("claim_projection_version") == 15
+            and previous.get("claim_projection_version") == 17
             and previous.get("brief_budget_chars") == self.brief_budget_chars
             and previous.get("requirement_excerpt_chars", 80) == self.requirement_excerpt_chars
             and previous.get("claim_excerpt_chars", 160) == self.claim_excerpt_chars
@@ -211,7 +215,7 @@ class CompassGate:
             "sequence": sequence,
             "revision": session.claims.snapshot().state.revision,
             "body": body,
-            "claim_projection_version": 15,
+            "claim_projection_version": 17,
             "brief_budget_chars": self.brief_budget_chars,
             "requirement_excerpt_chars": self.requirement_excerpt_chars,
             "claim_excerpt_chars": self.claim_excerpt_chars,
@@ -434,37 +438,43 @@ class CompassGate:
             closing, ran = await self._closing_review(session)
             if ran and "error" not in closing:
                 error = session.maintenance_status().error
-            # With the markers updated, say briefly why each one is still there: once per ledger state.
-            # New evidence since the previous review that left its markers as they were: reuse its
-            # sentences and end the review loop. A repeat with no new evidence returns the same review.
-            markers = session.open_markers()
+            review_error = closing.get("error", "")
             seen = outcome["latest_evidence_seq"]
-            previous = self.state()[STATE].get("last_open")
-            unchanged = (
-                bool(markers)
-                and previous is not None
-                and previous["markers"] == markers
-                and (previous["evidence_seq"] < seen or previous["unchanged"])
+            pending_steps = sum(
+                item.sequence > session.claims.snapshot().state.processed_evidence_seq
+                for item in session.evidence.snapshot()
             )
-            if unchanged:
-                closing.setdefault("explanations", previous["explanations"])
-                closing.setdefault("checks", previous["checks"])
-            elif closing["open_after"] and "explanations" not in closing:
-                closing["explanations"], closing["checks"] = await session.explain_open()
-            explanations = closing.get("explanations", {})
-            self.state()[STATE]["last_open"] = {
-                "markers": markers,
-                "explanations": explanations,
-                "checks": closing.get("checks", {}),
-                "evidence_seq": seen,
-                "unchanged": unchanged,
+            previous = self.state()[STATE].get("requirement_review", {})
+            input_key = session.requirement_review_key()
+            unchanged = previous.get("input_key") == input_key and session.requirements_reviewed()
+            reviewed_count = previous.get("count", 0) if unchanged else 0
+            # Rejected maintenance operations do not invalidate the accepted ledger snapshot.
+            # Keep reporting partial maintenance while reviewing its committed requirements.
+            if error in {"", "partial_delta"} and not review_error and not pending_steps and not unchanged:
+                try:
+                    reviewed_count = await session.review_requirement_statuses()
+                except Exception as exc:
+                    # No batch verdict is installed unless the entire review succeeds.
+                    review_error = safe_failure(exc)
+                else:
+                    self.state()[STATE]["requirement_review"] = {"input_key": input_key, "count": reviewed_count}
+                    self.queue_brief(session)
+                    closing.update(
+                        open_after=len(session.open_markers()),
+                        key=[session.claims.snapshot().state.revision, seen],
+                    )
+            # Old explanation caches must not hide newly reviewed reasons behind unchanged markers.
+            explanations = {
+                key: item.reason
+                for key, item in session._current_claims().state.requirement_coverage.items()
+                if item.reason
             }
             state = session.claims.snapshot().state
             latest = self.latest_brief()
             failures = outcome["failure_review"]
             pending_steps = sum(item.sequence > state.processed_evidence_seq for item in session.evidence.snapshot())
             priority = list(session.review_checks())
-            open_items = session.open_items(explanations, closing.get("checks", {}), unchanged=unchanged)
+            open_items = session.open_items(unchanged=unchanged)
             # One row per review call: when it came, and what the closing pass left for the agent.
             self.state()[STATE]["reviews"] = [
                 *self.state()[STATE].get("reviews", [])[-19:],
@@ -476,6 +486,8 @@ class CompassGate:
                     "open_after": closing["open_after"],
                     "explained": len(explanations),
                     "unchanged": unchanged,
+                    "requirements_reviewed": reviewed_count,
+                    "requirement_review_error": review_error,
                     "groups_returned": len(open_items.get("groups", ())),
                     "items_omitted": open_items.get("omitted_items", 0),
                 },
@@ -492,9 +504,11 @@ class CompassGate:
             review_items = [] if priority else list(session.final_review())[:5]
 
             return {
-                "outcome": "review_incomplete" if error or pending_steps else "review_ready",
+                "outcome": "review_incomplete" if error or review_error or pending_steps else "review_ready",
                 "advisory_only": True,
                 "maintenance_error": error,
+                "requirement_review_error": review_error,
+                "requirements_reviewed": reviewed_count,
                 "revision": state.revision,
                 "brief_sequence": latest["sequence"],
                 "processed_evidence_seq": state.processed_evidence_seq,
@@ -518,6 +532,12 @@ class CompassGate:
                         else ""
                     )
                     + (
+                        "Requirement status review did not complete; no partial batch verdicts were applied. "
+                        "Inspect requirement_review_error and retry after resolving it. "
+                        if review_error
+                        else ""
+                    )
+                    + (
                         f"{pending_steps} evidence observations remain unprocessed; this review is incomplete. "
                         if pending_steps
                         else ""
@@ -527,7 +547,7 @@ class CompassGate:
                     "or cite the supporting result. "
                     "open_items lists what the Brief still marks ! or ? after a closing maintenance pass, each with why and the check to run; "
                     "run each check on the final code and call review once more, or name the ID and why its check cannot be run in the final answer; "
-                    "when open_items says the markers are unchanged since your previous review, do not call review again. "
+                    "when open_items says the review input is unchanged, do not call review again without new evidence. "
                     'Use inspect_compass_brief(["contract_review"]) only if you need the full requirement/claim comparison records. '
                     "Before committing/submitting the patch or reporting completion, inspect the listed IDs "
                     "against the latest Brief; check concrete failures and unverified public behavior within the remaining budget. "

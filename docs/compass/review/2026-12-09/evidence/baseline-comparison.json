@@ -1,0 +1,7 @@
+{
+  "command": "mv src/main.py /tmp/main.py && pytest tests/test_other.py",
+  "baseline_commit": "76440e26",
+  "current_commit": "143245c0",
+  "baseline": "change",
+  "current": "test"
+}

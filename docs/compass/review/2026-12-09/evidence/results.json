@@ -1,0 +1,44 @@
+[
+  {
+    "command": "mv src/main.py /tmp/main.py && pytest tests/test_other.py",
+    "evidence": [
+      [
+        1,
+        "test",
+        "test",
+        []
+      ],
+      [
+        2,
+        "test",
+        "test",
+        []
+      ]
+    ],
+    "active_claim_ids": [
+      "C-001"
+    ],
+    "C-001_needs_refresh": false,
+    "R1_coverage": "repo_test"
+  },
+  {
+    "command": "mv src/main.py backup.py && pytest tests/test_other.py",
+    "evidence": [
+      [
+        1,
+        "test",
+        "test",
+        []
+      ],
+      [
+        2,
+        "change",
+        "change",
+        []
+      ]
+    ],
+    "active_claim_ids": [],
+    "C-001_needs_refresh": true,
+    "R1_coverage": "none"
+  }
+]

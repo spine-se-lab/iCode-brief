@@ -1,0 +1,32 @@
+{
+  "source_session": "/Users/yiikou/.chrys/sessions/329aad997fc7/extension-data/compass/session.json",
+  "source_sha256": "a09175c1aa68fe9725fb9a386b016b4ee88028eec806fa1e0dd6901dbc843158",
+  "model": "deepseek/deepseek-v4.1-flash",
+  "requirement_count": 22,
+  "batches": 4,
+  "settings": {
+    "output_tokens": 16384,
+    "retry_output_tokens": 32768,
+    "timeout_seconds": 120,
+    "total_timeout_seconds": 240,
+    "attempts": 2,
+    "batch_size": 24,
+    "batch_chars": 48000,
+    "max_batches": 64,
+    "reasoning": "auto",
+    "reasoning_options": "{}"
+  },
+  "estimated_max_usd_at_demo_rates": 0.19377392,
+  "budget_usd": 5,
+  "mode": "live",
+  "reviewed_count": 22,
+  "levels": {
+    "": 7,
+    "?": 15
+  },
+  "claims_unchanged": true,
+  "restore_preserved": true,
+  "brief_preserved": true,
+  "source_unchanged": true,
+  "completed_calls": 4
+}

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -28,7 +29,8 @@ from .briefing.render import (
 )
 from .claims.inspection import ClaimInspector
 from .claims.maintenance import ClaimMaintenance, closing_has_work
-from .claims.models import RequirementCoverage, evidence_id, statement_excerpt
+from .claims.models import REVIEW_LEVELS, RequirementCoverage, evidence_id, statement_excerpt
+from .claims.requirement_review import review_input, review_requirements
 from .claims.store import ClaimDelta, ClaimStore
 from .conversation.statements import StatementBuffer
 from .events import BriefUpdated, ClaimsUpdated, EvidenceUpdated, GoalUpdated, MaintenanceStatusUpdated
@@ -195,8 +197,14 @@ def _review_unverified(snapshot, requirements, evidence, limit=8, explanations=N
     """
     groups = {}
     for row in _open_requirements(snapshot, requirements, evidence):
-        why = (explanations or {}).get(row["id"]) or _OPEN_WHY[row["reason"]]
-        check = (checks or {}).get(row["id"]) or _OPEN_CHECK[row["reason"]]
+        coverage = snapshot.state.requirement_coverage.get(row["id"])
+        reviewed = coverage is not None and coverage.level in REVIEW_LEVELS
+        why = coverage.reason if reviewed else (explanations or {}).get(row["id"]) or _OPEN_WHY[row["reason"]]
+        check = (
+            "Address the specific missing condition or counterevidence in why; record a focused same-condition check."
+            if reviewed
+            else (checks or {}).get(row["id"]) or _OPEN_CHECK[row["reason"]]
+        )
         groups.setdefault((row["marker"], why, check), []).append(row["id"])
     if not groups:
         return {}
@@ -218,6 +226,16 @@ def _review_unverified(snapshot, requirements, evidence, limit=8, explanations=N
             "updated. Leave an item only when its check cannot be run here, or when a ? stays only because no existing "
             "repository test covers new behaviour; then state its ID and that reason in the final answer. "
             "A marker is not proof of a defect, and this review does not block submission."
+        )
+    if any(item.level in REVIEW_LEVELS for item in snapshot.state.requirement_coverage.values()):
+        instructions = (
+            "The review input is unchanged; repeating review alone will not settle these items. "
+            if unchanged
+            else "Before finishing, address the concrete gaps below. "
+        ) + (
+            "! means no usable support or recorded noncompliance; ? means partial support or uncertainty. "
+            "Read why to distinguish them. Run the relevant checks or state the unresolved limitation. "
+            "Call review again after new evidence is recorded. This advisory does not block submission."
         )
     return {
         "instructions": instructions,
@@ -249,6 +267,7 @@ class CompassSession:
         maintenance_config=None,
         maintenance_interval=24,
         call_settings=None,
+        requirement_review_settings=None,
         detail_entry=CANONICAL_DETAIL_ENTRY,
         detail_renderer=None,
         task_reference_context=lambda task: "",
@@ -265,6 +284,7 @@ class CompassSession:
         self._maintenance_config = maintenance_config or MaintenanceTriggerConfig()
         self._maintenance_interval = maintenance_interval
         self._call_settings = call_settings or CallSettings()
+        self._requirement_review_settings = requirement_review_settings
         self._manual = False
         self.last_searches: tuple[str, ...] = ()  # how the latest inspect matched each question
         self.statements = StatementBuffer()
@@ -532,6 +552,64 @@ class CompassSession:
             identity: _marker(coverage.get(identity)) for identity, _ in requirement_entries(self.goals.snapshot())
         }
         return {identity: marker for identity, marker in markers.items() if marker}
+
+    def requirement_review_key(self) -> str:
+        """Fingerprint the complete review input, including evidence contents and requirement wording."""
+        payload = review_input(
+            requirement_entries(self.goals.snapshot()), self._current_claims(), self.evidence.snapshot()
+        )
+        return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+    def requirements_reviewed(self) -> bool:
+        coverage = self._current_claims().state.requirement_coverage
+        return all(
+            identity in coverage and coverage[identity].level in REVIEW_LEVELS
+            for identity, _ in requirement_entries(self.goals.snapshot())
+        )
+
+    @_session_activity
+    async def review_requirement_statuses(self) -> int:
+        """Explicit final review only: all groups succeed before any coverage verdict is written."""
+        async with self._maintenance_lock:
+            expected = self.claims.snapshot()
+            goal = self.goals.snapshot()
+            evidence = self.evidence.snapshot()
+            requirements = requirement_entries(goal)
+            if not requirements:
+                return 0
+            model = self._model()
+            if model is None:
+                raise ModelCallError("model_unavailable")
+            payload = review_input(requirements, self._current_claims(), evidence)
+            results = await review_requirements(
+                model, payload, self._requirement_review_settings or self._call_settings
+            )
+            if self.goals.snapshot() != goal or self.evidence.snapshot() != evidence:
+                raise ModelCallError("requirement_review_input_changed")
+            snapshot = await self.claims.apply_requirement_review(
+                results,
+                expected=expected,
+                brief_renderer=lambda current: render_active_brief(
+                    current,
+                    goal,
+                    evidence,
+                    repo_path=self._repo_path(),
+                    brief_budget_chars=self._brief_budget_chars,
+                    detail_entry=self._detail_entry,
+                    detail_renderer=self._detail_renderer,
+                ),
+            )
+            self._prepare_delivery(maintained=True)
+            await self._events.publish(
+                ClaimsUpdated(
+                    state=snapshot.state,
+                    items=snapshot.claims,
+                    latest_brief=snapshot.latest_brief,
+                    session_id=self._session_id,
+                )
+            )
+            await self.publish_brief()
+            return len(results)
 
     def closing_focus(self) -> tuple[str, ...]:
         """Requirements and constraints the Brief still marks ! or ?."""

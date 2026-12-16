@@ -1,0 +1,170 @@
+error[invalid-argument-type]: Argument to `HeadlessBackend.__init__` is incorrect
+  --> src/compass/cli.py:98:48
+   |
+98 |         backend = HeadlessBackend(owner, host, agents.get("CompassCode"))
+   |                                                ^^^^^^^^^^^^^^^^^^^^^^^^^ Expected `AgentProfile`, found `AgentProfile | None`
+info: element `None` of union `AgentProfile | None` is not assignable to `AgentProfile`
+info: Method defined here
+  --> src/compass/adapters/icode/headless.py:31:9
+   |
+31 |     def __init__(self, owner: RunState, host: ChrysSessionHost, profile: AgentProfile) -> None:
+   |         ^^^^^^^^                                                --------------------- Parameter declared here
+
+error[invalid-argument-type]: Argument is incorrect
+   --> src/compass/cli.py:152:55
+    |
+152 |         result = asyncio.run(execute(RunRequest(task, cwd, directory), constants, key))
+    |                                                       ^^^ Expected `Path`, found `Any | None`
+info: element `None` of union `Any | None` is not assignable to `Path`
+
+error[invalid-argument-type]: Argument is incorrect
+    --> src/compass/core/claims/maintenance.py:1813:9
+     |
+1813 |         kind=kind,  # type: ignore[arg-type]
+     |         ^^^^^^^^^ Expected `Literal["observation", "stated", "activity"]`, found `str`
+
+error[invalid-return-type]: Return type does not match returned value
+    --> src/compass/core/claims/maintenance.py:1839:12
+     |
+1839 |     return verdict  # type: ignore[return-value]
+     |            ^^^^^^^ expected `Literal["unverified", "supported", "contradicted", "stale"]`, found `str & ~Literal["stale"]`
+     |
+    ::: src/compass/core/claims/maintenance.py:1832:53
+     |
+1832 | def _claim_verdict(value: object, *, field: str) -> ClaimVerdict:
+     |                                                     ------------ Expected `Literal["unverified", "supported", "contradicted", "stale"]` because of return type
+
+error[invalid-argument-type]: Argument is incorrect
+   --> src/compass/core/claims/models.py:319:9
+    |
+319 |         kind=kind,  # type: ignore[arg-type]
+    |         ^^^^^^^^^ Expected `Literal["observation", "stated", "activity"]`, found `str`
+
+error[invalid-argument-type]: Argument is incorrect
+   --> src/compass/core/claims/models.py:322:9
+    |
+322 |         grounding=grounding,  # type: ignore[arg-type]
+    |         ^^^^^^^^^^^^^^^^^^^ Expected `Literal["repo", "issue", "agent_only", "self_check", "new_test", "repo_test"]`, found `str`
+
+error[invalid-argument-type]: Argument is incorrect
+   --> src/compass/core/claims/models.py:329:9
+    |
+329 |         verdict=verdict,  # type: ignore[arg-type]
+    |         ^^^^^^^^^^^^^^^ Expected `Literal["unverified", "supported", "contradicted", "stale"]`, found `str`
+
+error[invalid-assignment]: Object of type `str` is not assignable to `Literal["none", "self_check", "stated", "repo", "new_test", "repo_test"]`
+   --> src/compass/core/claims/models.py:384:25
+    |
+379 |         level: CoverageLevel = "none"
+    |                ------------- Declared type
+380 |         if isinstance(raw_coverage, dict):
+381 |             claim_ids = raw_coverage.get("claim_ids")
+382 |             raw_level = _text(raw_coverage.get("level"))
+383 |             if raw_level in COVERAGE_LEVELS:
+384 |                 level = raw_level  # type: ignore[assignment]
+    |                         ^^^^^^^^^ Incompatible value of type `str`
+
+error[invalid-assignment]: Invalid subscript assignment with key of type `str` and value of type `tuple[str, ...]` on object of type `dict[str, tuple[()]]`
+   --> src/compass/core/claims/store.py:722:17
+    |
+722 |                 coverage_ids[requirement_id] = _unique((*coverage_ids.get(requirement_id, ()), *resolved))
+    |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^-----------------------------------------------------------
+    |                                                |
+    |                                                Expected value of type `tuple[()]`, got `tuple[str, ...]`
+info: The full type of the subscripted object is `dict[str, tuple[str, ...]] | dict[str, tuple[()]]`
+
+error[invalid-return-type]: Return type does not match returned value
+    --> src/compass/core/claims/store.py:1171:12
+     |
+1169 | def _normalize_claim_verdict(value: object) -> ClaimVerdict:
+     |                                                ------------ Expected `Literal["unverified", "supported", "contradicted", "stale"]` because of return type
+1170 |     """Fail closed when an untyped caller supplies an unknown verdict."""
+1171 |     return value if isinstance(value, str) and value in CLAIM_VERDICTS else "unverified"  # type: ignore[return-value]
+     |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `Literal["unverified", "supported", "contradicted", "stale"]`, found `str`
+
+error[unresolved-attribute]: Attribute `append` is not defined on `dict[Unknown, Unknown]` in union `Unknown | dict[Unknown, Unknown] | list[Unknown] | list[Divergent]`
+  --> src/compass/core/conversation/statements.py:53:9
+   |
+53 |         self.pending.append(
+   |         ^^^^^^^^^^^^^^^^^^^
+
+error[invalid-argument-type]: Argument is incorrect
+  --> src/compass/core/model_calls/policy.py:69:24
+   |
+69 |         settings = cls(**values)
+   |                        ^^^^^^^^ Expected `int`, found `int | Unknown | str`
+info: element `str` of union `int | Unknown | str` is not assignable to `int`
+
+error[invalid-argument-type]: Argument is incorrect
+  --> src/compass/core/model_calls/policy.py:69:24
+   |
+69 |         settings = cls(**values)
+   |                        ^^^^^^^^ Expected `int`, found `int | Unknown | str`
+info: element `str` of union `int | Unknown | str` is not assignable to `int`
+
+error[invalid-argument-type]: Argument is incorrect
+  --> src/compass/core/model_calls/policy.py:69:24
+   |
+69 |         settings = cls(**values)
+   |                        ^^^^^^^^ Expected `int`, found `int | Unknown | str`
+info: element `str` of union `int | Unknown | str` is not assignable to `int`
+
+error[invalid-argument-type]: Argument is incorrect
+  --> src/compass/core/model_calls/policy.py:69:24
+   |
+69 |         settings = cls(**values)
+   |                        ^^^^^^^^ Expected `int`, found `int | Unknown | str`
+info: element `str` of union `int | Unknown | str` is not assignable to `int`
+
+error[invalid-argument-type]: Argument is incorrect
+  --> src/compass/core/model_calls/policy.py:69:24
+   |
+69 |         settings = cls(**values)
+   |                        ^^^^^^^^ Expected `int`, found `int | Unknown | str`
+info: element `str` of union `int | Unknown | str` is not assignable to `int`
+
+error[invalid-argument-type]: Argument is incorrect
+  --> src/compass/core/model_calls/policy.py:69:24
+   |
+69 |         settings = cls(**values)
+   |                        ^^^^^^^^ Expected `int`, found `int | Unknown | str`
+info: element `str` of union `int | Unknown | str` is not assignable to `int`
+
+error[invalid-argument-type]: Argument is incorrect
+  --> src/compass/core/model_calls/policy.py:69:24
+   |
+69 |         settings = cls(**values)
+   |                        ^^^^^^^^ Expected `int`, found `int | Unknown | str`
+info: element `str` of union `int | Unknown | str` is not assignable to `int`
+
+error[invalid-argument-type]: Argument is incorrect
+  --> src/compass/core/model_calls/policy.py:69:24
+   |
+69 |         settings = cls(**values)
+   |                        ^^^^^^^^ Expected `int`, found `int | Unknown | str`
+info: element `str` of union `int | Unknown | str` is not assignable to `int`
+
+error[invalid-argument-type]: Argument to function `sorted` is incorrect
+  --> src/compass/core/state.py:23:28
+   |
+23 |     if sequences != sorted(set(sequences)):
+   |                            ^^^^^^^^^^^^^^ Argument type `Unknown | None` does not satisfy upper bound `SupportsDunderLT[Any] | SupportsDunderGT[Any]` of type variable `SupportsRichComparisonT`
+info: Type variable defined here
+   --> stdlib/_typeshed/__init__.pyi:115:1
+    |
+115 | SupportsRichComparisonT = TypeVar("SupportsRichComparisonT", bound=SupportsRichComparison)  # noqa: Y001
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[unresolved-attribute]: Module `os` has no member `O_NOFOLLOW`
+  --> src/compass/runtime/run_state.py:72:79
+   |
+72 |         with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600), "a") as f:
+   |                                                                               ^^^^^^^^^^^^^
+info: The member may be available on other Python versions or platforms
+info: Python 3.14 was assumed when resolving the `O_NOFOLLOW` attribute
+ --> pyproject.toml:8:19
+  |
+8 | requires-python = ">=3.14"
+  |                   ^^^^^^^^ Python version configuration
+
+Found 21 diagnostics

@@ -1,0 +1,476 @@
+{
+  "commit": "9c47909c1b8e810e7d2ae691f4dfc0add452a090",
+  "python": "3.14.10",
+  "mode": "offline fixed replies; no paid model calls",
+  "question_sequence": {
+    "initial_claim_state": {
+      "state": {
+        "revision": 0,
+        "active_ids": [
+          "C-001"
+        ],
+        "processed_evidence_seq": 3,
+        "processed_step": 3,
+        "last_maintenance_attempt_step": 0,
+        "last_brief_step": 0,
+        "last_maintenance_ok": true,
+        "maintenance_cursor_version": 1,
+        "last_maintenance_error": "",
+        "maintenance_rejections": [],
+        "requirement_checks": [
+          {
+            "requirement_id": "R1",
+            "claim_id": "C-001",
+            "requirement_text": "Configuration inherits unspecified values.",
+            "claim_statement": "Configuration inheritance needs checking.",
+            "items": [
+              [
+                "Configuration inherits unspecified values.",
+                "",
+                "not_stated"
+              ]
+            ],
+            "checked_sequence": 1,
+            "resolutions": [],
+            "questions": [],
+            "question_resolutions": []
+          }
+        ],
+        "maintenance_degraded_after_step": null,
+        "requirement_coverage": {},
+        "weak_requirement_since": {}
+      },
+      "claims": [
+        {
+          "id": "C-001",
+          "statement": "Configuration inheritance needs checking.",
+          "kind": "stated",
+          "phase": "test",
+          "created_step": 1,
+          "grounding": "agent_only",
+          "evidence_refs": [
+            "E-003"
+          ],
+          "supporting_claim_ids": [],
+          "conflicts_with": [],
+          "evidence_digest": "",
+          "superseded_by": "",
+          "assumes_external_provision": false,
+          "needs_refresh": false
+        }
+      ],
+      "conflict_notes": [],
+      "latest_brief": ""
+    },
+    "evidence": [
+      {
+        "sequence": 1,
+        "kind": "change",
+        "outcome": "ok",
+        "tool_name": "shell",
+        "tool_kind": "",
+        "phase": "",
+        "invocation_id": "",
+        "raw_path": "",
+        "step": 1,
+        "target": "",
+        "summary": "",
+        "excerpt": "",
+        "files": [],
+        "read_range": null,
+        "read_full": false,
+        "opaque_write": false,
+        "creation_candidates": [],
+        "deleted_files": [],
+        "action_class": "",
+        "exit_code": null,
+        "working_dir": "",
+        "tool_call_id": "",
+        "action_input": ""
+      },
+      {
+        "sequence": 3,
+        "kind": "test",
+        "outcome": "ok",
+        "tool_name": "shell",
+        "tool_kind": "",
+        "phase": "",
+        "invocation_id": "",
+        "raw_path": "",
+        "step": 3,
+        "target": "",
+        "summary": "",
+        "excerpt": "Public loader expected x=7,y=8; actual x=7,y=8.",
+        "files": [],
+        "read_range": null,
+        "read_full": false,
+        "opaque_write": false,
+        "creation_candidates": [],
+        "deleted_files": [],
+        "action_class": "",
+        "exit_code": null,
+        "working_dir": "",
+        "tool_call_id": "",
+        "action_input": ""
+      },
+      {
+        "sequence": 5,
+        "kind": "test",
+        "outcome": "ok",
+        "tool_name": "shell",
+        "tool_kind": "",
+        "phase": "",
+        "invocation_id": "",
+        "raw_path": "",
+        "step": 5,
+        "target": "",
+        "summary": "",
+        "excerpt": "Default loader configuration passed; partial override not tested.",
+        "files": [],
+        "read_range": null,
+        "read_full": false,
+        "opaque_write": false,
+        "creation_candidates": [],
+        "deleted_files": [],
+        "action_class": "",
+        "exit_code": null,
+        "working_dir": "",
+        "tool_call_id": "",
+        "action_input": ""
+      },
+      {
+        "sequence": 6,
+        "kind": "test",
+        "outcome": "ok",
+        "tool_name": "shell",
+        "tool_kind": "",
+        "phase": "",
+        "invocation_id": "",
+        "raw_path": "",
+        "step": 6,
+        "target": "",
+        "summary": "",
+        "excerpt": "General loader suite: passed.",
+        "files": [],
+        "read_range": null,
+        "read_full": false,
+        "opaque_write": false,
+        "creation_candidates": [],
+        "deleted_files": [],
+        "action_class": "",
+        "exit_code": null,
+        "working_dir": "",
+        "tool_call_id": "",
+        "action_input": ""
+      }
+    ],
+    "rounds": [
+      {
+        "new_evidence": "E-005",
+        "model_replies": [
+          {
+            "new_claims": [],
+            "augment": [
+              {
+                "id": "C-001",
+                "evidence_refs": [
+                  "E-005"
+                ],
+                "evidence_digest": "Additional loader check"
+              }
+            ],
+            "merge": [],
+            "conflicts": [],
+            "contradiction_scan": [],
+            "deactivate": [],
+            "requirement_coverage": [],
+            "coverage_retractions": []
+          },
+          {
+            "checks": [
+              {
+                "requirement_id": "R1",
+                "claim_id": "C-001",
+                "items": [
+                  {
+                    "requirement_item": "Configuration inherits unspecified values.",
+                    "claim_item": "",
+                    "relation": "not_stated"
+                  }
+                ],
+                "verdict": "consistent",
+                "incompatibility": "",
+                "requirement_excerpt": "Configuration inherits unspecified values.",
+                "claim_excerpt": "",
+                "questions": [
+                  {
+                    "requirement_item": "Configuration inherits unspecified values.",
+                    "question": "Does the public loader inherit unspecified fields when one local field is set?"
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "model_calls": 2,
+        "maintenance_prompts": [
+          "Maintain the current behavior conclusions, not a log of this window. First compare each finding with current_claims AND merged_claims. Repeated evidence for the same conclusion belongs in augment, not new_claims. Additional compatible cases belong in ONE concise merge of the existing C-ID and a <new:N> observation from this response. Replace a changed same-condition result with state_changed. Use new standalone Claims only for independent behavior, decisions or unresolved problems. Consolidate existing duplicates when material outcomes and limitations can all be retained. State the behavior, result and material gap in ordinary language; avoid literal input catalogues, method internals, file ranges, command transcripts and line counts. Leave routine details in Evidence. Usually zero to two new findings are enough; do not emit five just because five actions occurred. Keep independent failures and scope-changing test edits explicit, even if that requires more findings. Ground new observations only in supplied evidence_delta/retrieved_evidence; do not invent evidence.\n\nINPUT:\n{\"goal\": {\"description\": \"Check public loader behavior\", \"attributes\": [{\"tag\": \"criteria\", \"content\": \"Configuration inherits unspecified values.\"}], \"requirements\": [{\"id\": \"R1\", \"content\": \"Configuration inherits unspecified values.\"}]}, \"pending_maintenance_operations\": [], \"current_claims\": [{\"id\": \"C-001\", \"statement\": \"Configuration inheritance needs checking.\", \"kind\": \"stated\", \"grounding\": \"agent_only\", \"needs_refresh\": false, \"evidence_refs\": [\"E-003\"], \"created_step\": 1, \"supporting_claim_ids\": [], \"conflicts_with\": []}], \"current_requirement_coverage\": {}, \"merged_claims\": [], \"conflict_notes\": [], \"contradiction_candidates\": [], \"phase\": \"test\", \"allowed_evidence_refs\": [\"E-005\"], \"evidence_delta\": [{\"id\": \"E-005\", \"sequence\": 5, \"step\": 5, \"phase\": \"\", \"kind\": \"test\", \"action_class\": \"\", \"outcome\": \"ok\", \"exit_code\": null, \"working_dir\": \"\", \"tool_call_id\": \"\", \"action_input\": \"\", \"files\": [], \"tool\": \"shell\", \"target\": \"\", \"summary\": \"\", \"excerpt\": \"Default loader configuration passed; partial override not tested.\", \"excerpt_scope\": \"Bounded visible output; omitted or unseen content is not evidence of absence.\", \"read_range\": null, \"read_full\": false, \"excerpt_truncated\": false, \"test_exit_status_proven\": false, \"raw_path\": \"\"}], \"retrieved_evidence\": [], \"agent_statements\": [], \"user_messages\": [], \"phase_output\": \"\", \"fold_only\": false, \"stage_end\": false}",
+          "INPUT:\n{\"goal\": \"Check public loader behavior\", \"requirements\": [{\"id\": \"R1\", \"text\": \"Configuration inherits unspecified values.\"}], \"pairs\": [{\"requirement_id\": \"R1\", \"requirement\": \"Configuration inherits unspecified values.\", \"claim_id\": \"C-001\", \"claim\": \"Configuration inheritance needs checking.\", \"pending_items\": [\"Configuration inherits unspecified values.\"], \"pending_questions\": [], \"evidence\": [{\"id\": \"E-003\", \"kind\": \"test\", \"outcome\": \"ok\", \"action\": \"\", \"excerpt\": \"Public loader expected x=7,y=8; actual x=7,y=8.\"}, {\"id\": \"E-005\", \"kind\": \"test\", \"outcome\": \"ok\", \"action\": \"\", \"excerpt\": \"Default loader configuration passed; partial override not tested.\"}]}]}"
+        ]
+      },
+      {
+        "new_evidence": "E-006",
+        "model_replies": [
+          {
+            "new_claims": [],
+            "augment": [
+              {
+                "id": "C-001",
+                "evidence_refs": [
+                  "E-006"
+                ],
+                "evidence_digest": "Additional loader check"
+              }
+            ],
+            "merge": [],
+            "conflicts": [],
+            "contradiction_scan": [],
+            "deactivate": [],
+            "requirement_coverage": [],
+            "coverage_retractions": []
+          },
+          {
+            "checks": [
+              {
+                "requirement_id": "R1",
+                "claim_id": "C-001",
+                "items": [
+                  {
+                    "requirement_item": "Configuration inherits unspecified values.",
+                    "claim_item": "",
+                    "relation": "not_stated"
+                  }
+                ],
+                "verdict": "consistent",
+                "incompatibility": "",
+                "requirement_excerpt": "Configuration inherits unspecified values.",
+                "claim_excerpt": "",
+                "question_resolutions": [
+                  {
+                    "question": "Does the public loader inherit unspecified fields when one local field is set?",
+                    "evidence_id": "E-003",
+                    "evidence_quote": "Public loader expected x=7,y=8; actual x=7,y=8.",
+                    "contract_quote": "Configuration inherits unspecified values."
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        "model_calls": 2,
+        "maintenance_prompts": [
+          "Maintain the current behavior conclusions, not a log of this window. First compare each finding with current_claims AND merged_claims. Repeated evidence for the same conclusion belongs in augment, not new_claims. Additional compatible cases belong in ONE concise merge of the existing C-ID and a <new:N> observation from this response. Replace a changed same-condition result with state_changed. Use new standalone Claims only for independent behavior, decisions or unresolved problems. Consolidate existing duplicates when material outcomes and limitations can all be retained. State the behavior, result and material gap in ordinary language; avoid literal input catalogues, method internals, file ranges, command transcripts and line counts. Leave routine details in Evidence. Usually zero to two new findings are enough; do not emit five just because five actions occurred. Keep independent failures and scope-changing test edits explicit, even if that requires more findings. Ground new observations only in supplied evidence_delta/retrieved_evidence; do not invent evidence.\n\nINPUT:\n{\"goal\": {\"description\": \"Check public loader behavior\", \"attributes\": [{\"tag\": \"criteria\", \"content\": \"Configuration inherits unspecified values.\"}], \"requirements\": [{\"id\": \"R1\", \"content\": \"Configuration inherits unspecified values.\"}]}, \"pending_maintenance_operations\": [], \"current_claims\": [{\"id\": \"C-001\", \"statement\": \"Configuration inheritance needs checking.\", \"kind\": \"stated\", \"grounding\": \"agent_only\", \"needs_refresh\": false, \"evidence_refs\": [\"E-003\", \"E-005\"], \"created_step\": 1, \"supporting_claim_ids\": [], \"conflicts_with\": []}], \"current_requirement_coverage\": {}, \"merged_claims\": [], \"conflict_notes\": [], \"contradiction_candidates\": [], \"phase\": \"test\", \"allowed_evidence_refs\": [\"E-006\", \"E-005\"], \"evidence_delta\": [{\"id\": \"E-006\", \"sequence\": 6, \"step\": 6, \"phase\": \"\", \"kind\": \"test\", \"action_class\": \"\", \"outcome\": \"ok\", \"exit_code\": null, \"working_dir\": \"\", \"tool_call_id\": \"\", \"action_input\": \"\", \"files\": [], \"tool\": \"shell\", \"target\": \"\", \"summary\": \"\", \"excerpt\": \"General loader suite: passed.\", \"excerpt_scope\": \"Bounded visible output; omitted or unseen content is not evidence of absence.\", \"read_range\": null, \"read_full\": false, \"excerpt_truncated\": false, \"test_exit_status_proven\": false, \"raw_path\": \"\"}], \"retrieved_evidence\": [{\"id\": \"E-005\", \"sequence\": 5, \"step\": 5, \"phase\": \"\", \"kind\": \"test\", \"action_class\": \"\", \"outcome\": \"ok\", \"exit_code\": null, \"working_dir\": \"\", \"tool_call_id\": \"\", \"action_input\": \"\", \"files\": [], \"tool\": \"shell\", \"target\": \"\", \"summary\": \"\", \"excerpt\": \"Default loader configuration passed; partial override not tested.\", \"excerpt_scope\": \"Bounded visible output; omitted or unseen content is not evidence of absence.\", \"read_range\": null, \"read_full\": false, \"excerpt_truncated\": false, \"test_exit_status_proven\": false, \"raw_path\": \"\"}], \"agent_statements\": [], \"user_messages\": [], \"phase_output\": \"\", \"fold_only\": false, \"stage_end\": false}",
+          "INPUT:\n{\"goal\": \"Check public loader behavior\", \"requirements\": [{\"id\": \"R1\", \"text\": \"Configuration inherits unspecified values.\"}], \"pairs\": [{\"requirement_id\": \"R1\", \"requirement\": \"Configuration inherits unspecified values.\", \"claim_id\": \"C-001\", \"claim\": \"Configuration inheritance needs checking.\", \"pending_items\": [\"Configuration inherits unspecified values.\"], \"pending_questions\": [{\"requirement_item\": \"Configuration inherits unspecified values.\", \"question\": \"Does the public loader inherit unspecified fields when one local field is set?\"}], \"evidence\": [{\"id\": \"E-003\", \"kind\": \"test\", \"outcome\": \"ok\", \"action\": \"\", \"excerpt\": \"Public loader expected x=7,y=8; actual x=7,y=8.\"}, {\"id\": \"E-005\", \"kind\": \"test\", \"outcome\": \"ok\", \"action\": \"\", \"excerpt\": \"Default loader configuration passed; partial override not tested.\"}, {\"id\": \"E-006\", \"kind\": \"test\", \"outcome\": \"ok\", \"action\": \"\", \"excerpt\": \"General loader suite: passed.\"}]}]}"
+        ]
+      }
+    ],
+    "actual": {
+      "question_first_raised_sequence": 5,
+      "stored_check_sequence": 1,
+      "resolution_evidence_sequence": 3,
+      "pending_before_resolution": true,
+      "pending_after_resolution": false,
+      "review_before": [
+        "R1: Requirement: \"Configuration inherits unspecified values.\". Recorded observation (C-001): \"Configuration inheritance needs checking.\". Check (unverified): Does the public loader inherit unspecified fields when one local field is set? Use the same public entry point, input/configuration and expected/actual result; a broad passing suite or Claim replacement does not close this question. [E-003, E-005]"
+      ],
+      "review_after": [],
+      "final_checks": [
+        {
+          "requirement_id": "R1",
+          "claim_id": "C-001",
+          "requirement_text": "Configuration inherits unspecified values.",
+          "claim_statement": "Configuration inheritance needs checking.",
+          "items": [
+            [
+              "Configuration inherits unspecified values.",
+              "",
+              "not_stated"
+            ]
+          ],
+          "checked_sequence": 1,
+          "resolutions": [],
+          "questions": [
+            [
+              "Configuration inherits unspecified values.",
+              "Does the public loader inherit unspecified fields when one local field is set?"
+            ]
+          ],
+          "question_resolutions": [
+            [
+              "Does the public loader inherit unspecified fields when one local field is set?",
+              "E-003",
+              "Public loader expected x=7,y=8; actual x=7,y=8.",
+              "Configuration inherits unspecified values."
+            ]
+          ]
+        }
+      ]
+    },
+    "expected": {
+      "question_creation_sequence": 5,
+      "pending_after_resolution_with_E003": true
+    },
+    "defect_reproduced": true
+  },
+  "partial_delivery": {
+    "input": {
+      "user_task": "Return an empty list for empty input.",
+      "main_model_steps": [
+        "update_compass_requirements",
+        "read_file(a.py)",
+        "update_compass_brief",
+        "done"
+      ],
+      "read_result": "def f(items): return list(items)",
+      "maintenance_model_calls": [
+        {
+          "schema": "IssueRequirementExtraction",
+          "prompt": "<original_issue>\nReturn an empty list for empty input.\n</original_issue>",
+          "reply": {
+            "requirements": [
+              {
+                "id": "R1",
+                "text": "Return an empty list for empty input."
+              }
+            ],
+            "constraints": [],
+            "signature_changes": []
+          }
+        },
+        {
+          "schema": "ClaimMaintenanceDelta",
+          "prompt": "Assess each current R/K exactly once in requirement_coverage. Use an empty covered_by list when no supplied Claim is relevant; missing rows mean not assessed, not no evidence. Links express relevance, not success. Keep historical and current code observations distinct; different versions alone are not a contradiction. Required IDs: R1\nMaintain the current behavior conclusions, not a log of this window. First compare each finding with current_claims AND merged_claims. Repeated evidence for the same conclusion belongs in augment, not new_claims. Additional compatible cases belong in ONE concise merge of the existing C-ID and a <new:N> observation from this response. Replace a changed same-condition result with state_changed. Use new standalone Claims only for independent behavior, decisions or unresolved problems. Consolidate existing duplicates when material outcomes and limitations can all be retained. State the behavior, result and material gap in ordinary language; avoid literal input catalogues, method internals, file ranges, command transcripts and line counts. Leave routine details in Evidence. Usually zero to two new findings are enough; do not emit five just because five actions occurred. Keep independent failures and scope-changing test edits explicit, even if that requires more findings. Ground new observations only in supplied evidence_delta/retrieved_evidence; do not invent evidence.\n\nINPUT:\n{\"goal\": {\"description\": \"Return an empty list for empty input.\", \"attributes\": [{\"tag\": \"criteria\", \"content\": \"Return an empty list for empty input.\"}], \"requirements\": [{\"id\": \"R1\", \"content\": \"Return an empty list for empty input.\"}]}, \"pending_maintenance_operations\": [], \"current_claims\": [], \"current_requirement_coverage\": {}, \"merged_claims\": [], \"conflict_notes\": [], \"contradiction_candidates\": [], \"phase\": \"icode\", \"allowed_evidence_refs\": [\"E-001\"], \"evidence_delta\": [{\"id\": \"E-001\", \"sequence\": 1, \"step\": 0, \"phase\": \"icode\", \"kind\": \"observation\", \"action_class\": \"\", \"outcome\": \"ok\", \"exit_code\": null, \"working_dir\": \"/private/var/folders/wk/2m73_501181fzy7p4b2996f80000gn/T/compass-review-07fxpfve\", \"tool_call_id\": \"284ee0b5b6f7\", \"action_input\": \"{\\\"path\\\": \\\"a.py\\\"}\", \"files\": [\"a.py\"], \"tool\": \"read_file\", \"target\": \"a.py\", \"summary\": \"read a.py\", \"excerpt\": \"def f(items): return list(items)\", \"excerpt_scope\": \"Bounded visible output; omitted or unseen content is not evidence of absence.\", \"read_range\": null, \"read_full\": true, \"excerpt_truncated\": false, \"test_exit_status_proven\": false, \"raw_path\": \"\"}], \"retrieved_evidence\": [], \"agent_statements\": [], \"user_messages\": [{\"message_id\": \"44b1befa57bfd48814d71f389cdda6f1\", \"source\": \"user\", \"order\": 0, \"step\": 0, \"tool_call_ids\": [], \"status\": \"complete\", \"text\": \"Return an empty list for empty input.\", \"offset\": 0, \"end_offset\": 37, \"total_chars\": 37}], \"phase_output\": \"\", \"fold_only\": false, \"stage_end\": false}",
+          "reply": {
+            "new_claims": [
+              {
+                "statement": "New independent observation",
+                "kind": "observation",
+                "evidence_refs": [
+                  "E-001"
+                ],
+                "verdict": "unverified"
+              }
+            ],
+            "augment": [],
+            "merge": [],
+            "conflicts": [],
+            "contradiction_scan": [],
+            "deactivate": [],
+            "requirement_coverage": [
+              {
+                "requirement_id": "R1",
+                "covered_by": [
+                  "C-999"
+                ]
+              }
+            ],
+            "coverage_retractions": []
+          }
+        },
+        {
+          "schema": "ClaimMaintenanceDelta",
+          "prompt": "Dedicated bounded recovery of rejected operations: requirement_coverage:R1. Inspect each pending payload, exact rejection reason, new_claim_bindings and supplied Evidence. Submit a corrected operation only when justified; use the committed C-ID instead of an old <new:i>. Do not invent Evidence, repeat already saved additions, or weaken validation. If supplied evidence cannot justify repair, leave the operation pending and return empty updates. This is a maintenance repair, not a new task or a completion verdict.\nMaintain the current behavior conclusions, not a log of this window. First compare each finding with current_claims AND merged_claims. Repeated evidence for the same conclusion belongs in augment, not new_claims. Additional compatible cases belong in ONE concise merge of the existing C-ID and a <new:N> observation from this response. Replace a changed same-condition result with state_changed. Use new standalone Claims only for independent behavior, decisions or unresolved problems. Consolidate existing duplicates when material outcomes and limitations can all be retained. State the behavior, result and material gap in ordinary language; avoid literal input catalogues, method internals, file ranges, command transcripts and line counts. Leave routine details in Evidence. Usually zero to two new findings are enough; do not emit five just because five actions occurred. Keep independent failures and scope-changing test edits explicit, even if that requires more findings. Ground new observations only in supplied evidence_delta/retrieved_evidence; do not invent evidence.\n\nINPUT:\n{\"goal\": {\"description\": \"Return an empty list for empty input.\", \"attributes\": [{\"tag\": \"criteria\", \"content\": \"Return an empty list for empty input.\"}], \"requirements\": [{\"id\": \"R1\", \"content\": \"Return an empty list for empty input.\"}]}, \"pending_maintenance_operations\": [{\"key\": \"requirement_coverage:R1\", \"operation\": \"requirement_coverage\", \"index\": 0, \"payload\": [\"R1\", [\"C-999\"]], \"reason\": \"coverage references inactive claims: ('C-999',)\", \"revision\": 1, \"evidence_ids\": [\"E-001\"], \"new_claim_bindings\": {\"<new:0>\": \"C-001\"}}], \"current_claims\": [{\"id\": \"C-001\", \"statement\": \"New independent observation\", \"kind\": \"observation\", \"grounding\": \"repo\", \"needs_refresh\": false, \"evidence_refs\": [\"E-001\"], \"created_step\": 1, \"supporting_claim_ids\": [], \"conflicts_with\": []}], \"current_requirement_coverage\": {}, \"merged_claims\": [], \"conflict_notes\": [], \"contradiction_candidates\": [], \"phase\": \"icode\", \"allowed_evidence_refs\": [\"E-001\"], \"evidence_delta\": [], \"retrieved_evidence\": [{\"id\": \"E-001\", \"sequence\": 1, \"step\": 0, \"phase\": \"icode\", \"kind\": \"observation\", \"action_class\": \"\", \"outcome\": \"ok\", \"exit_code\": null, \"working_dir\": \"/private/var/folders/wk/2m73_501181fzy7p4b2996f80000gn/T/compass-review-07fxpfve\", \"tool_call_id\": \"284ee0b5b6f7\", \"action_input\": \"{\\\"path\\\": \\\"a.py\\\"}\", \"files\": [\"a.py\"], \"tool\": \"read_file\", \"target\": \"a.py\", \"summary\": \"read a.py\", \"excerpt\": \"def f(items): return list(items)\", \"excerpt_scope\": \"Bounded visible output; omitted or unseen content is not evidence of absence.\", \"read_range\": null, \"read_full\": true, \"excerpt_truncated\": false, \"test_exit_status_proven\": false, \"raw_path\": \"\"}], \"agent_statements\": [], \"user_messages\": [], \"phase_output\": \"\", \"fold_only\": false, \"stage_end\": false}",
+          "reply": {
+            "new_claims": [],
+            "augment": [],
+            "merge": [],
+            "conflicts": [],
+            "contradiction_scan": [],
+            "deactivate": [],
+            "requirement_coverage": [
+              {
+                "requirement_id": "R1",
+                "covered_by": [
+                  "C-999"
+                ]
+              }
+            ],
+            "coverage_retractions": []
+          }
+        }
+      ]
+    },
+    "actual": {
+      "tool_result": {
+        "outcome": "updated",
+        "maintenance_due": true,
+        "requirements_initialized": false,
+        "requirements_refreshed": false,
+        "reason": "explicit_refresh",
+        "remaining_evidence_steps": 0,
+        "revision": 2,
+        "processed_evidence_seq": 1,
+        "latest_evidence_seq": 1,
+        "maintenance_error": "partial_delta",
+        "delivery": "not_queued"
+      },
+      "prior_briefs": [
+        "[Compass Brief 9debba2f-52b6-4c16-8590-d1618a5e6cd4:1]\nHow to read this Brief:\nGoal = objective; R = requirement; K = constraint; C = recorded finding; E = evidence. Section legends explain the symbols and links used below.\n\nGoal: Return an empty list for empty input.\n\nRequirements:\nLegend (also used below): ! = no strong evidence recorded; ? = limited support. Parenthesized C-IDs link related claims, not necessarily proof of completion. Use inspect_compass_brief([\"R1\"]) to inspect a requirement and its linked claims.\nUnmarked = current repository-original test backing; these markers do not certify completion.\n  ! R1: Return an empty list for empty input.\n\nClaims (0 total, 0 active, 0 shown):\nUse inspect_compass_brief([\"claims\"]) for all recorded Claims, including inactive history.\nClaims index recorded observations and assessments.\nKey: grounding describes a Claim's recorded basis, not certainty.\nParenthesized E-IDs link evidence. Use inspect_compass_brief([\"C-001\"]) for a full Claim or inspect_compass_brief([\"E-001\"]) for evidence details.\n- No maintained claims yet.\nEvidence recorded: none; Steps since last reminder: 0."
+      ],
+      "request_briefs": [
+        "[Compass Brief 9debba2f-52b6-4c16-8590-d1618a5e6cd4:1]\nHow to read this Brief:\nGoal = objective; R = requirement; K = constraint; C = recorded finding; E = evidence. Section legends explain the symbols and links used below.\n\nGoal: Return an empty list for empty input.\n\nRequirements:\nLegend (also used below): ! = no strong evidence recorded; ? = limited support. Parenthesized C-IDs link related claims, not necessarily proof of completion. Use inspect_compass_brief([\"R1\"]) to inspect a requirement and its linked claims.\nUnmarked = current repository-original test backing; these markers do not certify completion.\n  ! R1: Return an empty list for empty input.\n\nClaims (0 total, 0 active, 0 shown):\nUse inspect_compass_brief([\"claims\"]) for all recorded Claims, including inactive history.\nClaims index recorded observations and assessments.\nKey: grounding describes a Claim's recorded basis, not certainty.\nParenthesized E-IDs link evidence. Use inspect_compass_brief([\"C-001\"]) for a full Claim or inspect_compass_brief([\"E-001\"]) for evidence details.\n- No maintained claims yet.\nEvidence recorded: none; Steps since last reminder: 0.",
+        "[Compass Brief 9debba2f-52b6-4c16-8590-d1618a5e6cd4:2]\nHow to read this Brief:\nGoal = objective; R = requirement; K = constraint; C = recorded finding; E = evidence. Section legends explain the symbols and links used below.\n\nGoal: Return an empty list for empty input.\n\nRequirements:\nLegend (also used below): ! = no strong evidence recorded; ? = limited support. Parenthesized C-IDs link related claims, not necessarily proof of completion. Use inspect_compass_brief([\"R1\"]) to inspect a requirement and its linked claims.\nUnmarked = current repository-original test backing; these markers do not certify completion.\n  ! R1: Return an empty list for empty input.\n\nClaims (1 total, 1 active, 1 shown):\nUse inspect_compass_brief([\"claims\"]) for all recorded Claims, including inactive history.\nClaims index recorded observations and assessments.\nKey: grounding describes a Claim's recorded basis, not certainty. Options shown here:\n  - code-read = repository content was read, not behavior-tested\nParenthesized E-IDs link evidence. Use inspect_compass_brief([\"C-001\"]) for a full Claim or inspect_compass_brief([\"E-001\"]) for evidence details.\n- C-001 [grounding=code-read] New independent observation (E-001)\nEvidence recorded: E-001; Steps since last reminder: 0."
+      ],
+      "new_briefs": [
+        "[Compass Brief 9debba2f-52b6-4c16-8590-d1618a5e6cd4:2]\nHow to read this Brief:\nGoal = objective; R = requirement; K = constraint; C = recorded finding; E = evidence. Section legends explain the symbols and links used below.\n\nGoal: Return an empty list for empty input.\n\nRequirements:\nLegend (also used below): ! = no strong evidence recorded; ? = limited support. Parenthesized C-IDs link related claims, not necessarily proof of completion. Use inspect_compass_brief([\"R1\"]) to inspect a requirement and its linked claims.\nUnmarked = current repository-original test backing; these markers do not certify completion.\n  ! R1: Return an empty list for empty input.\n\nClaims (1 total, 1 active, 1 shown):\nUse inspect_compass_brief([\"claims\"]) for all recorded Claims, including inactive history.\nClaims index recorded observations and assessments.\nKey: grounding describes a Claim's recorded basis, not certainty. Options shown here:\n  - code-read = repository content was read, not behavior-tested\nParenthesized E-IDs link evidence. Use inspect_compass_brief([\"C-001\"]) for a full Claim or inspect_compass_brief([\"E-001\"]) for evidence details.\n- C-001 [grounding=code-read] New independent observation (E-001)\nEvidence recorded: E-001; Steps since last reminder: 0."
+      ],
+      "new_brief_count": 1,
+      "total_brief_count": 2,
+      "claims": [
+        {
+          "id": "C-001",
+          "statement": "New independent observation",
+          "kind": "observation",
+          "phase": "icode",
+          "created_step": 1,
+          "grounding": "repo",
+          "evidence_refs": [
+            "E-001"
+          ],
+          "supporting_claim_ids": [],
+          "conflicts_with": [],
+          "evidence_digest": "",
+          "superseded_by": "",
+          "assumes_external_provision": false,
+          "needs_refresh": false
+        }
+      ],
+      "maintenance_rejections": [
+        {
+          "key": "requirement_coverage:R1",
+          "operation": "requirement_coverage",
+          "index": 0,
+          "payload": [
+            "R1",
+            [
+              "C-999"
+            ]
+          ],
+          "reason": "coverage references inactive claims: ('C-999',)",
+          "revision": 1,
+          "evidence_ids": [
+            "E-001"
+          ],
+          "new_claim_bindings": {
+            "<new:0>": "C-001"
+          }
+        }
+      ]
+    },
+    "expected": {
+      "delivery": "before_next_model_request",
+      "maintenance_error": "partial_delta"
+    },
+    "defect_reproduced": true
+  }
+}

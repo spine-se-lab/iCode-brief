@@ -1,0 +1,45 @@
+<mxGraphModel adaptiveColors="auto" page="0" background="#ffffff" grid="0">
+  <root>
+    <mxCell id="0" />
+    <mxCell id="1" parent="0" />
+    <mxCell id="title" value="&lt;b&gt;Compass 插件的两层接入结构&lt;/b&gt;" style="html=1;whiteSpace=wrap;fontFamily=Helvetica;fontSize=18;text;align=left;fontSize=26;fontColor=#0f172a;" vertex="1" parent="1">
+      <mxGeometry as="geometry" x="40" y="15" width="1080" height="42" />
+    </mxCell>
+    <mxCell id="plugin" value="&lt;b&gt;Compass 插件&lt;/b&gt;" style="html=1;whiteSpace=wrap;fontFamily=Helvetica;fontSize=18;swimlane;startSize=40;rounded=1;arcSize=8;fillColor=#f8fafc;swimlaneFillColor=#f8fafc;strokeColor=#cbd5e1;align=left;spacingLeft=18;fontColor=#334155;" vertex="1" parent="1">
+      <mxGeometry as="geometry" x="350" y="85" width="800" height="445" />
+    </mxCell>
+    <mxCell id="host" value="&lt;b&gt;宿主 · iCode&lt;/b&gt;&lt;br&gt;&lt;br&gt;加载插件、触发回调&lt;br&gt;提供会话与模型等接口" style="html=1;whiteSpace=wrap;fontFamily=Helvetica;fontSize=18;rounded=1;arcSize=12;fillColor=#eef2ff;strokeColor=#818cf8;fontColor=#1e293b;" vertex="1" parent="1">
+      <mxGeometry as="geometry" x="40" y="345" width="260" height="130" />
+    </mxCell>
+    <mxCell id="config" value="&lt;b&gt;第一层 · 插件配置&lt;/b&gt;&lt;br&gt;&lt;br&gt;总清单引用各扩展点 YAML&lt;br&gt;声明 Adapter 入口与选项" style="html=1;whiteSpace=wrap;fontFamily=Helvetica;fontSize=18;rounded=1;arcSize=12;fillColor=#fff7ed;strokeColor=#fb923c;fontColor=#7c2d12;" vertex="1" parent="plugin">
+      <mxGeometry as="geometry" x="40" y="75" width="300" height="130" />
+    </mxCell>
+    <mxCell id="adapter" value="&lt;b&gt;第二层 · Adapter&lt;/b&gt;&lt;br&gt;&lt;br&gt;Hook / Tool / Context&lt;br&gt;Session / Model / Middleware&lt;br&gt;转换宿主对象，调用业务接口" style="html=1;whiteSpace=wrap;fontFamily=Helvetica;fontSize=18;rounded=1;arcSize=12;fillColor=#eff6ff;strokeColor=#60a5fa;fontColor=#1e3a8a;" vertex="1" parent="plugin">
+      <mxGeometry as="geometry" x="40" y="260" width="300" height="150" />
+    </mxCell>
+    <mxCell id="impl" value="&lt;b&gt;业务实现&lt;/b&gt;&lt;br&gt;&lt;br&gt;Implementation / Script&lt;br&gt;需求、证据、Claim、Brief&lt;br&gt;Review 与 Inspect" style="html=1;whiteSpace=wrap;fontFamily=Helvetica;fontSize=18;rounded=1;arcSize=12;fillColor=#f0fdf4;strokeColor=#4ade80;fontColor=#14532d;" vertex="1" parent="plugin">
+      <mxGeometry as="geometry" x="440" y="260" width="300" height="150" />
+    </mxCell>
+    <mxCell id="note" value="配置在装配时生效&lt;br&gt;&lt;br&gt;运行时直接调用已注册的&lt;br&gt;Adapter，结果沿调用链返回" style="html=1;whiteSpace=wrap;fontFamily=Helvetica;fontSize=18;text;align=left;fontColor=#64748b;fontSize=17;" vertex="1" parent="plugin">
+      <mxGeometry as="geometry" x="440" y="85" width="300" height="115" />
+    </mxCell>
+    <mxCell id="discover" value="读取声明" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontFamily=Helvetica;fontSize=15;strokeWidth=2;endArrow=block;endFill=1;labelBackgroundColor=#ffffff;dashed=1;strokeColor=#64748b;exitX=0.5;exitY=0;entryX=0;entryY=0.5;" edge="1" source="host" target="config" parent="1">
+      <mxGeometry as="geometry" relative="1" />
+    </mxCell>
+    <mxCell id="resolve" value="解析并注册" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontFamily=Helvetica;fontSize=15;strokeWidth=2;endArrow=block;endFill=1;labelBackgroundColor=#ffffff;dashed=1;strokeColor=#64748b;exitX=0.5;exitY=1;entryX=0.5;entryY=0;" edge="1" source="config" target="adapter" parent="plugin">
+      <mxGeometry as="geometry" relative="1" />
+    </mxCell>
+    <mxCell id="invoke" value="回调 / 返回" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontFamily=Helvetica;fontSize=15;strokeWidth=2;endArrow=block;endFill=1;labelBackgroundColor=#ffffff;strokeColor=#2563eb;startArrow=block;startFill=1;exitX=1;exitY=0.5;entryX=0;entryY=0.5;" edge="1" source="host" target="adapter" parent="1">
+      <mxGeometry as="geometry" relative="1" />
+    </mxCell>
+    <mxCell id="business" value="调用 / 返回" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;fontFamily=Helvetica;fontSize=15;strokeWidth=2;endArrow=block;endFill=1;labelBackgroundColor=#ffffff;strokeColor=#2563eb;startArrow=block;startFill=1;exitX=1;exitY=0.5;entryX=0;entryY=0.5;" edge="1" source="adapter" target="impl" parent="plugin">
+      <mxGeometry as="geometry" relative="1" />
+    </mxCell>
+    <mxCell id="legend" value="&lt;font color=&quot;#64748b&quot;&gt;虚线：装配关系&lt;/font&gt;　　&lt;font color=&quot;#2563eb&quot;&gt;实线：运行时调用与返回&lt;/font&gt;" style="html=1;whiteSpace=wrap;fontFamily=Helvetica;fontSize=18;text;align=left;fontSize=16;" vertex="1" parent="1">
+      <mxGeometry as="geometry" x="40" y="560" width="1100" height="36" />
+    </mxCell>
+    <mxCell id="scope" value="目标职责示意；当前配置读取由插件注册器承接，部分能力仍需宿主专属接线。" style="html=1;whiteSpace=wrap;fontFamily=Helvetica;fontSize=18;text;align=left;fontSize=15;fontColor=#64748b;" vertex="1" parent="1">
+      <mxGeometry as="geometry" x="40" y="603" width="1100" height="32" />
+    </mxCell>
+  </root>
+</mxGraphModel>

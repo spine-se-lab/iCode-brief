@@ -1,0 +1,30 @@
+{
+  "rates_basis": "Same uncached rates used by the preceding DeepSeek Flash demo monitor; estimate, not provider invoice",
+  "input_usd_per_million_tokens": 0.14,
+  "output_usd_per_million_tokens": 0.48,
+  "runs": [
+    {
+      "run": "rejected_schema",
+      "calls": 1,
+      "input_tokens": 10320,
+      "output_tokens": 590,
+      "estimated_usd": 0.001728
+    },
+    {
+      "run": "final_ledger",
+      "calls": 4,
+      "input_tokens": 34582,
+      "output_tokens": 1826,
+      "estimated_usd": 0.00571796
+    },
+    {
+      "run": "independent_counterexample",
+      "calls": 1,
+      "input_tokens": 5185,
+      "output_tokens": 130,
+      "estimated_usd": 0.0007883
+    }
+  ],
+  "total_estimated_usd": 0.00823426,
+  "budget_usd": 5
+}

@@ -15,27 +15,6 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Final, Literal
 
-from .coverage import CoverageRetraction, is_weak_coverage, retract_links
-from .models import (
-    CLAIM_KINDS,
-    MAX_CLAIM_DIGEST_LENGTH,
-    MAX_CLAIM_STATEMENT_LENGTH,
-    MAX_CLAIMS,
-    ClaimGrounding,
-    ClaimKind,
-    ClaimRecord,
-    ClaimSnapshot,
-    ClaimState,
-    CoverageLevel,
-    RequirementCheck,
-    RequirementCoverage,
-    claim_id,
-    parse_claim_id,
-    parse_claims,
-    parse_evidence_id,
-    serialize_claim,
-    serialize_claims,
-)
 from ..evidence.actions import (
     contains_test_attempt,
     extract_files,
@@ -45,6 +24,29 @@ from ..evidence.actions import (
 )
 from ..evidence.models import EvidenceRecord
 from ..ports import MissingArtifactStore, SessionArtifactStore
+from .coverage import CoverageRetraction, is_weak_coverage, retract_links
+from .models import (
+    CLAIM_KINDS,
+    MAX_CLAIM_DIGEST_LENGTH,
+    MAX_CLAIM_STATEMENT_LENGTH,
+    MAX_CLAIMS,
+    REVIEW_LEVELS,
+    ClaimGrounding,
+    ClaimKind,
+    ClaimRecord,
+    ClaimSnapshot,
+    ClaimState,
+    CoverageLevel,
+    RequirementCheck,
+    RequirementCoverage,
+    ReviewLevel,
+    claim_id,
+    parse_claim_id,
+    parse_claims,
+    parse_evidence_id,
+    serialize_claim,
+    serialize_claims,
+)
 
 KIND_SHELL = "shell"
 
@@ -237,12 +239,11 @@ class ClaimStore:
             state=replace(
                 self._snapshot.state,
                 active_ids=active,
-                requirement_coverage=_project_coverage(
-                    {key: value.claim_ids for key, value in self._snapshot.state.requirement_coverage.items()},
+                requirement_coverage=_project_preserving_review(
+                    self._snapshot.state.requirement_coverage,
                     records,
                     set(active),
                     self._snapshot.conflict_notes,
-                    expired=_expired_links(self._snapshot.state.requirement_coverage),
                 ),
             ),
         )
@@ -316,12 +317,12 @@ class ClaimStore:
                 state=replace(
                     snapshot.state,
                     active_ids=active,
-                    requirement_coverage=_project_coverage(
-                        {key: value.claim_ids for key, value in snapshot.state.requirement_coverage.items()},
+                    requirement_coverage=_project_preserving_review(
+                        snapshot.state.requirement_coverage,
                         records,
                         set(active),
                         snapshot.conflict_notes,
-                        expired=_expired_links(snapshot.state.requirement_coverage),
+                        changed=frozenset(item.id for item in snapshot.claims if records[item.id] != item),
                     ),
                 ),
             )
@@ -985,6 +986,11 @@ class ClaimStore:
                 added_pairs=added_pairs,
             )
             coverage = _project_coverage(coverage_ids, records, active_set, tuple(notes), expired=expired_links)
+            if not replace_requirement_coverage:
+                changed_support = _changed_review_support(previous_snapshot, records, active_set)
+                coverage = _retain_review_results(
+                    previous_snapshot.state.requirement_coverage, coverage, changed=changed_support
+                )
             weak_requirement_since: dict[str, int] = {}
             # Remember even requirements the model omitted, without fabricating
             # an assessed coverage row. Full replacement may remove old task IDs.
@@ -1119,6 +1125,35 @@ class ClaimStore:
                 rejected_merges=rejected_merges,
             )
 
+    async def apply_requirement_review(
+        self,
+        results: dict[str, tuple[ReviewLevel, str]],
+        *,
+        expected: ClaimSnapshot,
+        brief_renderer: Callable[[ClaimSnapshot], str],
+    ) -> ClaimSnapshot:
+        """Commit a complete explicit review without modifying Claims, links or maintenance cursors."""
+        async with self._lock:
+            if self._snapshot is not expected:
+                raise ClaimCommitError("requirement_review_input_changed")
+            coverage = dict(expected.state.requirement_coverage)
+            for identity, (level, reason) in results.items():
+                if level not in REVIEW_LEVELS or not reason.strip() or len(reason) > 600:
+                    raise ClaimCommitError("invalid_requirement_review")
+                coverage[identity] = replace(coverage.get(identity, RequirementCoverage()), level=level, reason=reason)
+            snapshot = replace(
+                expected,
+                state=replace(expected.state, revision=expected.state.revision + 1, requirement_coverage=coverage),
+            )
+            snapshot = replace(snapshot, latest_brief=brief_renderer(snapshot))
+            self._install(snapshot)
+            try:
+                await self._persist_audit(brief=True)
+            except OSError:
+                self._install(expected)
+                raise
+            return self._snapshot
+
     async def mark_maintenance_attempt(self, step: int) -> ClaimSnapshot:
         """Durably advance the model-call cooldown without consuming evidence."""
         step = max(0, step)
@@ -1251,12 +1286,11 @@ class ClaimStore:
     def _install(self, snapshot: ClaimSnapshot) -> None:
         self._claims_by_id = {item.id: item for item in snapshot.claims}
         active = set(snapshot.state.active_ids)
-        coverage = _project_coverage(
-            {key: value.claim_ids for key, value in snapshot.state.requirement_coverage.items()},
+        coverage = _project_preserving_review(
+            snapshot.state.requirement_coverage,
             self._claims_by_id,
             active,
             snapshot.conflict_notes,
-            expired=_expired_links(snapshot.state.requirement_coverage),
         )
         weak_requirement_since = {
             requirement_id: snapshot.state.weak_requirement_since.get(requirement_id, snapshot.state.processed_step)
@@ -1502,6 +1536,62 @@ def _without_expired(active_ids: tuple[str, ...], records: dict[str, ClaimRecord
 
 def _expired_links(coverage: dict[str, RequirementCoverage]) -> dict[str, tuple[str, ...]]:
     return {requirement_id: item.expired_ids for requirement_id, item in coverage.items() if item.expired_ids}
+
+
+def _project_preserving_review(
+    original: dict[str, RequirementCoverage],
+    records: dict[str, ClaimRecord],
+    active: set[str],
+    notes: tuple[tuple[str, str, str], ...],
+    *,
+    changed: frozenset[str] = frozenset(),
+) -> dict[str, RequirementCoverage]:
+    """Reading/restoring keeps a review only while its linked support remains unchanged."""
+    projected = _project_coverage(
+        {key: value.claim_ids for key, value in original.items()},
+        records,
+        active,
+        notes,
+        expired=_expired_links(original),
+    )
+    return _retain_review_results(original, projected, changed=changed)
+
+
+def _changed_review_support(
+    previous: ClaimSnapshot, records: dict[str, ClaimRecord], active: set[str]
+) -> frozenset[str]:
+    """Include direct Claim changes and changes to their transitive supporting Claims."""
+    before = {item.id: item for item in previous.claims}
+    changed = set(previous.state.active_ids) ^ active
+    changed.update(
+        identity for identity in before.keys() | records.keys() if before.get(identity) != records.get(identity)
+    )
+    while additions := {
+        identity
+        for identity, record in records.items()
+        if identity not in changed and changed.intersection(record.supporting_claim_ids)
+    }:
+        changed.update(additions)
+    return frozenset(changed)
+
+
+def _retain_review_results(
+    original: dict[str, RequirementCoverage],
+    projected: dict[str, RequirementCoverage],
+    *,
+    changed: frozenset[str],
+) -> dict[str, RequirementCoverage]:
+    """Keep verdicts only when both links and the evidence-bearing Claims are unchanged."""
+    return {
+        key: original[key]
+        if key in original
+        and original[key].level in REVIEW_LEVELS
+        and original[key].claim_ids == value.claim_ids
+        and original[key].expired_ids == value.expired_ids
+        and not changed.intersection(original[key].claim_ids)
+        else value
+        for key, value in projected.items()
+    }
 
 
 def _project_coverage(

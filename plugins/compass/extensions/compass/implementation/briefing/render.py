@@ -8,8 +8,6 @@ import json
 import re
 from typing import Final
 
-from .failures import failed_check_reviews
-from .policy import weak_requirements
 from ..claims.models import (
     ClaimGrounding,
     ClaimRecord,
@@ -23,6 +21,8 @@ from ..evidence.actions import is_test_attempt
 from ..evidence.models import EvidenceRecord, evidence_id
 from ..task_contract.extraction import requirement_entries
 from ..task_contract.models import GoalState
+from .failures import failed_check_reviews
+from .policy import weak_requirements
 
 _GROUNDING_ORDER: Final[dict[ClaimGrounding, int]] = {
     "repo_test": 0,
@@ -71,11 +71,12 @@ def _claims_intro(snapshot: ClaimSnapshot, shown: int, labels=(), *, compact=Fal
 
 def requirement_legend(levels=(), *, compact=False) -> str:
     return (
-        "Legend (also used below): ! = no strong evidence recorded; "
-        "? = limited support. "
+        "Legend (also used below): ! = no usable support or recorded noncompliance; "
+        "? = partial support or uncertainty. "
         "Parenthesized C-IDs link related claims, not necessarily proof of completion. "
         'Use inspect_compass_brief(["R1"]) to inspect a requirement and its linked claims.\n'
-        "Unmarked = current repository-original test backing; these markers do not certify completion."
+        "Unmarked = sufficient support in explicit review, or repository-original test backing before review. "
+        "These markers do not certify completion."
     )
 
 
@@ -487,8 +488,10 @@ def _coverage_marker(coverage: RequirementCoverage) -> str:
 
     Support whose Claim expired after a later change counts for nothing: the row shows ``!``.
     """
-    if coverage.level == "repo_test":
+    if coverage.level in {"", "repo_test"}:
         return ""
+    if coverage.level in {"!", "?"}:
+        return coverage.level + " "
     if coverage.level in {"repo", "new_test"}:
         return "? "
     return "! "

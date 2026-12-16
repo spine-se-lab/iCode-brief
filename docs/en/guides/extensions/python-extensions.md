@@ -41,6 +41,14 @@ An extension runs inside iCode, with your permissions: it can read and change an
 
 An extension does not have to be one file: a larger one can be a folder of several modules. See [Install an extension](#install-an-extension).
 
+## Review requirements with Compass
+
+With the bundled `compass` extension enabled, ask the agent to call `review_compass_brief()` before finishing. After refreshing its records, Compass reviews every requirement and constraint against the current linked Claims and Evidence. Large inputs are reviewed in batches; expired Claims are excluded.
+
+The Brief updates status markers without adding review explanations. Reasons are saved and available through inspection; the review tool returns reasons and suggested checks for the open items it lists. Status markers mean: no marker means sufficient recorded support, `?` means partial support or uncertainty, and `!` means no usable support or recorded noncompliance. Read the reason to distinguish missing evidence from an observed failure. If maintenance accepts only part of its updates, requirement review can still assess the committed ledger; the tool keeps reporting incomplete maintenance. This review is advisory, not a guarantee that the task is solved.
+
+The updated Brief reaches the agent through the usual context delivery on its next model call. Reading the Brief or reopening the session preserves valid review results. Ordinary maintenance preserves a review status and its reason while its Claim links and supporting evidence remain unchanged. Changed links, updated Claims (including their supporting Claims), or expired evidence invalidate only the affected results; replacing the requirements clears the old review results. If any review batch fails or exceeds the available budget, Compass reports an incomplete review and does not apply partial verdicts. Repeating review with identical input reuses its result.
+
 ## Install an extension
 
 An extension is installed in one of two ways:

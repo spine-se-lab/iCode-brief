@@ -1,0 +1,462 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="从 brief 的业务过程推导宿主能力需求，比较扩展生态，并提出 iCode 插件装配和上下文交付建议。">
+<title>brief 宿主能力依赖与 iCode 接入建议</title>
+<style>
+/* 延续原报告的目录、字体与表格样式。 */
+:root {
+  --bg: #f4f6f9;
+  --surface: #ffffff;
+  --ink: #15202f;
+  --muted: #586577;
+  --line: #d6dce5;
+  --accent: #1d4cd0;
+  --accent-soft: #e5ebfb;
+  --ok: #17713f;
+  --ok-soft: #dff2e6;
+  --warn: #8f5a00;
+  --warn-soft: #faefd6;
+  --gap: #b42a21;
+  --gap-soft: #fbe6e3;
+  --font-display: "IBM Plex Sans Condensed", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+  --font-body: "IBM Plex Sans", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #0f141b; --surface: #161d27; --ink: #e4e9f1; --muted: #98a5b6; --line: #2a3443;
+    --accent: #8fabff; --accent-soft: #1b2a4f;
+    --ok: #72d39d; --ok-soft: #14321f; --warn: #efb95a; --warn-soft: #382a0c; --gap: #ff8d83; --gap-soft: #3f201d;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0f141b; --surface: #161d27; --ink: #e4e9f1; --muted: #98a5b6; --line: #2a3443;
+  --accent: #8fabff; --accent-soft: #1b2a4f;
+  --ok: #72d39d; --ok-soft: #14321f; --warn: #efb95a; --warn-soft: #382a0c; --gap: #ff8d83; --gap-soft: #3f201d;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+body {
+  margin: 0; background: var(--bg); color: var(--ink);
+  font-family: var(--font-body); font-size: 16px; line-height: 1.75;
+}
+.page { display: grid; grid-template-columns: 232px minmax(0, 1fr); gap: 40px; max-width: 1320px; margin: 0 auto; padding: 32px 24px 96px; }
+nav { position: sticky; top: 24px; align-self: start; font-size: 14px; line-height: 1.5; }
+nav .label { font-family: var(--font-display); font-weight: 600; letter-spacing: .04em; color: var(--muted); margin-bottom: 10px; }
+nav ol { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+nav a { display: block; padding: 5px 10px; border-left: 2px solid var(--line); color: var(--muted); text-decoration: none; }
+nav a:hover, nav a:focus-visible { color: var(--accent); border-left-color: var(--accent); outline: none; }
+main { min-width: 0; display: flex; flex-direction: column; gap: 56px; }
+header.top { display: flex; flex-direction: column; gap: 14px; padding-bottom: 28px; border-bottom: 1px solid var(--line); }
+.kicker { font-family: var(--font-mono); font-size: 13px; color: var(--muted); }
+h1 { font-family: var(--font-display); font-weight: 600; font-size: 38px; line-height: 1.2; margin: 0; text-wrap: balance; }
+.lede { max-width: 42em; font-size: 18px; color: var(--ink); margin: 0; }
+section { display: flex; flex-direction: column; gap: 18px; scroll-margin-top: 20px; }
+h2 { font-family: var(--font-display); font-weight: 600; font-size: 27px; line-height: 1.3; margin: 0; text-wrap: balance; }
+h2 .num { font-family: var(--font-mono); font-weight: 500; font-size: 17px; color: var(--accent); margin-right: 12px; }
+h3 { font-family: var(--font-display); font-weight: 600; font-size: 19px; margin: 10px 0 0; text-wrap: balance; }
+p, ul, ol { margin: 0; max-width: 42em; }
+ul, ol.plain { padding-left: 1.3em; display: flex; flex-direction: column; gap: 6px; }
+code { font-family: var(--font-mono); font-size: .86em; background: var(--accent-soft); padding: 1px 5px; border-radius: 4px; overflow-wrap: anywhere; }
+pre { margin: 0; padding: 16px 18px; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; overflow-x: auto; font-family: var(--font-mono); font-size: 13.5px; line-height: 1.6; }
+pre code { background: none; padding: 0; font-size: inherit; overflow-wrap: normal; }
+a { color: var(--accent); }
+.asks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.ask { background: var(--surface); border: 1px solid var(--line); border-top: 3px solid var(--accent); border-radius: 8px; padding: 18px 20px; display: flex; flex-direction: column; gap: 8px; }
+.ask .tag { font-family: var(--font-mono); font-size: 13px; color: var(--accent); }
+.ask h3 { margin: 0; font-size: 20px; }
+.ask p { font-size: 15px; line-height: 1.65; }
+.facts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.fact { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; display: flex; flex-direction: column; gap: 4px; }
+.fact b { font-family: var(--font-display); font-size: 28px; font-weight: 600; line-height: 1.15; font-variant-numeric: tabular-nums; }
+.fact span { font-size: 13.5px; color: var(--muted); line-height: 1.5; }
+.tbl { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+table { border-collapse: collapse; width: 100%; font-size: 14px; line-height: 1.55; }
+th, td { text-align: left; vertical-align: top; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+thead th { font-family: var(--font-display); font-weight: 600; font-size: 14px; color: var(--muted); background: var(--bg); white-space: nowrap; }
+tbody tr:last-child td, tbody tr:last-child th { border-bottom: none; }
+tbody th { font-weight: 600; white-space: nowrap; }
+tr.self th, tr.self td { background: var(--accent-soft); }
+tr.group td { font-family: var(--font-display); font-weight: 600; color: var(--muted); background: var(--bg); padding-top: 8px; padding-bottom: 8px; }
+td code, th code { font-size: .84em; }
+.pill { display: inline-block; font-size: 12px; font-weight: 600; line-height: 1.4; padding: 1px 8px; border-radius: 999px; white-space: nowrap; margin-right: 4px; }
+.y { color: var(--ok); background: var(--ok-soft); }
+.p { color: var(--warn); background: var(--warn-soft); }
+.n { color: var(--gap); background: var(--gap-soft); }
+.u { color: var(--muted); background: var(--bg); border: 1px solid var(--line); }
+.note { border-left: 3px solid var(--accent); background: var(--surface); padding: 12px 16px; border-radius: 0 8px 8px 0; max-width: 46em; font-size: 15px; }
+.note.gapnote { border-left-color: var(--gap); }
+figure { margin: 0; display: flex; flex-direction: column; gap: 10px; }
+figure svg { max-width: 100%; height: auto; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; color: var(--ink); }
+figcaption { font-size: 14px; color: var(--muted); max-width: 46em; }
+svg text { font-family: var(--font-body); fill: currentColor; }
+svg .mono { font-family: var(--font-mono); }
+svg .box { fill: none; stroke: currentColor; stroke-width: 1.3; }
+svg .inner { fill: var(--bg); stroke: var(--line); stroke-width: 1; }
+svg .ln { stroke: currentColor; stroke-width: 1.4; fill: none; }
+svg .ln-gap { stroke: var(--gap); stroke-width: 1.8; stroke-dasharray: 6 4; fill: none; }
+svg .ln-none { stroke: var(--muted); stroke-width: 1.2; stroke-dasharray: 2 4; fill: none; }
+svg .t-gap { fill: var(--gap); font-weight: 600; }
+svg .t-ok { fill: var(--ok); font-weight: 600; }
+svg .t-muted { fill: var(--muted); }
+svg .head-norm { fill: currentColor; }
+svg .head-gap { fill: var(--gap); }
+.criteria { counter-reset: c; list-style: none; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.criteria li { counter-increment: c; display: grid; grid-template-columns: 34px 1fr; gap: 4px; }
+.criteria li::before { content: counter(c); font-family: var(--font-mono); font-size: 13px; color: var(--accent); padding-top: 3px; }
+.sources { columns: 2; column-gap: 32px; font-size: 13.5px; line-height: 1.6; max-width: none; }
+.sources div { break-inside: avoid; margin-bottom: 12px; }
+.sources b { display: block; font-family: var(--font-display); }
+.sources a { overflow-wrap: anywhere; }
+footer { font-size: 13.5px; color: var(--muted); border-top: 1px solid var(--line); padding-top: 20px; max-width: 46em; }
+@media (max-width: 980px) {
+  .page { grid-template-columns: minmax(0, 1fr); gap: 24px; padding: 20px 16px 72px; }
+  nav { position: static; }
+  nav ol { flex-direction: row; flex-wrap: wrap; gap: 6px; }
+  nav a { border: 1px solid var(--line); border-radius: 999px; padding: 3px 12px; }
+  .asks { grid-template-columns: minmax(0, 1fr); }
+  .facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .sources { columns: 1; }
+  h1 { font-size: 30px; }
+}
+
+.lead { border: 1px solid var(--line); border-left: 3px solid var(--ok); background: var(--surface); padding: 12px 16px; border-radius: 0 8px 8px 0; max-width: 46em; }
+ol.plain { padding-left: 1.5em; }
+td ul { max-width: none; }
+tbody th { white-space: normal; min-width: 8.5em; }
+td > ul:only-child { margin: 0; }
+svg .chan { fill: var(--bg); stroke: var(--line); stroke-width: 1.2; }
+svg .chan-gap { stroke: var(--gap); stroke-dasharray: 6 4; stroke-width: 1.6; }
+details { border: 1px solid var(--line); border-radius: 8px; background: var(--surface); padding: 0 18px; max-width: none; }
+details[open] { padding-bottom: 16px; }
+details > * + * { margin-top: 12px; }
+summary { cursor: pointer; padding: 12px 0; font-family: var(--font-display); font-weight: 600; font-size: 17px; }
+summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+
+p, ul, ol { max-width: 46em; }
+.wide table { min-width: 860px; }
+[id] { scroll-margin-top: 24px; }
+nav { max-height: calc(100vh - 48px); overflow-y: auto; }
+.tbl th:first-child { min-width: 7em; }
+.sources a { display: inline; }
+@media (max-width: 600px) {
+  body { font-size: 15px; }
+  main { gap: 40px; }
+  h1 { font-size: 29px; }
+  h2 { font-size: 24px; }
+  th, td { padding: 10px; }
+  .tbl table { min-width: 600px; }
+  nav { max-height: none; }
+}
+@media print {
+  :root { color-scheme: light; --bg:#fff; --surface:#fff; --ink:#15202f; --muted:#586577; --line:#d6dce5; --accent:#1d4cd0; }
+  .page { display:block; padding:0; }
+  nav { display:none; }
+  main { display:block; }
+  section { display:block; margin:24px 0; }
+  section > * { margin-bottom:12px; }
+  .tbl { overflow:visible; }
+  .wide table, .tbl table { min-width:0; }
+  table { font-size:10px; }
+  th,td { padding:6px; }
+  tr, .ask { break-inside:avoid; }
+  h2,h3 { break-after:avoid; }
+  pre { white-space:pre-wrap; }
+}
+</style>
+</head>
+<body>
+<div class="page">
+<nav aria-label="目录">
+  <div class="label">报告目录</div>
+  <ol>
+    <li><a href="#summary">摘要</a></li>
+    <li><a href="#brief">1　职责与工作过程</a></li>
+    <li><a href="#requirements">2　宿主能力需求</a></li>
+    <li><a href="#ecosystems">3　外部生态实践</a></li>
+    <li><a href="#icode">4　iCode 现状与差距</a></li>
+    <li><a href="#proposal">5　变更建议与验收</a></li>
+    <li><a href="#alternatives">附录 A　替代路径</a></li>
+    <li><a href="#evidence">附录 B　依据与范围</a></li>
+  </ol>
+</nav>
+<main>
+<header class="top">
+  <div class="kicker">工程分析报告 · 2026-12-08 · 修订版 3</div>
+  <h1>brief 宿主能力依赖<br>与 iCode 接入建议</h1>
+  <p class="lede">以任务执行中的需求、判断和证据维护为起点，分析持续运行的插件需要哪些宿主能力，并据此评估 iCode 的接入机制。</p>
+</header>
+
+<section id="summary">
+  <h2>摘要</h2>
+  <p>brief 在 Agent 执行任务期间维护需求与证据的对应关系，持续形成可供后续决策使用的任务简报。它需要获取工具和模型运行信息，协调跨入口的业务状态，并在合适的请求边界将更新结果送回模型。</p>
+  <p>外部生态已通过扩展生命周期、模型事件和上下文接口支持这类需求。各系统的对象作用域、事件粒度和消息语义不同，但多个生态允许插件在公开接入机制内维护状态、使用宿主能力并释放资源。</p>
+  <p>iCode 内核已经具备逐次模型回复采集和请求前处理能力。当前 Compass 插件通过专属 Builder 接线使用这些能力，并借用用户插话机制交付 Brief。主要差距在于公开插件装配和消息来源语义，而非底层能力缺失。</p>
+  <p>本报告建议保留当前进程内共享运行实例与持久化方案，将必要接线纳入 iCode 的通用扩展机制。建议集中为两项，具体接口形式由 iCode 设计确定。</p>
+  <div class="asks">
+    <div class="ask"><span class="tag">建议 01 · 运行接入</span><h3>插件装配与 Middleware 注册</h3><p>宿主提供运行依赖、实例绑定和清理入口，使插件能够注册模型采集与交付处理，替代 Compass 专属的 Builder 接线。</p></div>
+    <div class="ask"><span class="tag">建议 02 · 上下文交付</span><h3>保留插件来源的上下文消息</h3><p>使 Brief 在同一轮的后续请求中生效，保留插件来源和独立展示策略，并确认完整内容进入请求。</p></div>
+  </div>
+</section>
+
+<section id="brief">
+  <h2><span class="num">1</span>brief 的职责与工作过程</h2>
+  <p>Agent 完成任务需要不断读取信息、形成判断、修改产物并验证结果。执行记录会持续增长，而需求的满足程度、结论的证据强度和仍待解决的问题，需要跨这些操作保持一致。brief 负责维护这一任务状态。</p>
+  <p>brief 将用户要求表示为 Requirement，将执行过程中形成的判断表示为 Claim，并把可核查的观察和结果组织为 Evidence。Brief 是这些状态的面向主 Agent 的摘要；主 Agent 仍负责行动选择与最终答复。</p>
+  <div class="tbl"><table>
+    <thead><tr><th>工作环节</th><th>业务职责</th><th>结果</th></tr></thead>
+    <tbody>
+      <tr><th>观察与记录</th><td>收集工具执行结果、模型判断及其发生顺序，识别可用于验证的证据。</td><td>有来源和关联关系的观察记录。</td></tr>
+      <tr><th>持续维护</th><td>依据新证据更新 Claim，评估相关 Requirement 的满足情况。</td><td>更新后的任务状态及判断依据。</td></tr>
+      <tr><th>简报交付</th><td>汇总未满足的需求、不确定的判断和证据缺口，供后续决策使用。</td><td>可追踪版本的 Brief。</td></tr>
+      <tr><th>查询与复查</th><td>通过 Inspect 查询历史和依据，通过 Review 执行收尾检查。</td><td>可追溯的说明和待处理事项。</td></tr>
+    </tbody>
+  </table></div>
+  <p>一次测试完成后，结果可以成为新证据。维护过程据此调整某个 Claim，再更新关联需求的状态并形成新版 Brief。之后的模型请求应能读取这次更新；Review 则应看到相同的证据处理进度。各环节可能由不同入口触发，却共同推进一份业务状态。</p>
+  <p>这种工作过程形成三类宿主依赖：输入侧提供信息与来源，中间处理侧承载持续状态和执行资源，输出侧将维护结果交付给模型。以下先定义这些依赖，再比较外部实现，最后分析 iCode 的具体接入。</p>
+</section>
+
+<section id="requirements">
+  <h2><span class="num">2</span>宿主能力需求</h2>
+  <h3>2.1 Input：信息范围、来源与时机</h3>
+  <div class="tbl"><table>
+    <thead><tr><th>信息</th><th>用途</th><th>接入要求</th></tr></thead>
+    <tbody>
+      <tr><th>工具输入、输出及执行状态</th><td>识别操作与验证证据，判断哪些结果需要维护。</td><td>提供工具身份、参数、结果、失败状态及调用关联；明确内置、MCP、子 Agent 和服务端工具的覆盖边界。</td></tr>
+      <tr><th>主模型回复</th><td>记录 Agent 的判断和计划，将其与实际执行结果核对。</td><td>提供逐次模型调用的回复，而不只有整轮最终回答；可读推理按宿主实际可见范围提供。明确流式片段、完成回复和放弃尝试的区别。</td></tr>
+      <tr><th>会话与运行基本信息</th><td>绑定业务状态、定位存档、区分主会话及其他调用来源。</td><td>提供稳定身份、工作目录、持久化位置和运行来源，并定义重建与恢复时的变化规则。</td></tr>
+      <tr><th>已执行的历史轨迹</th><td>恢复状态、追溯依据，以及在必要时补齐此前记录。</td><td>说明可读范围、记录顺序、稳定性和读取方式；区分原始执行轨迹、当前模型上下文与插件自建账本。</td></tr>
+    </tbody>
+  </table></div>
+  <p>实时观察与历史读取承担不同职责。实时入口需要在目标事件之前就绪；历史接口用于恢复与追溯。历史回补能恢复已有记录，但无法补回一个已经错过的模型干预时机。</p>
+
+  <h3>2.2 Processing：共享运行实例与资源生命周期</h3>
+  <p>brief 当前方案使用共享运行实例，统一管理证据处理进度、维护任务、Brief 版本和交付状态。工具事件、显式查询或维护调用、模型处理入口共同访问这一实例，避免各自持有无法协调的进度副本。</p>
+  <p>运行实例与持久化分别承担运行协调和状态保存。实例管理并发访问、维护执行及模型资源复用；持久化使状态在重启或恢复后延续。运行对象可以随宿主重建而更换，但需要重新绑定到正确的业务状态。</p>
+  <p>宿主因此需要提供创建或绑定入口、必要运行依赖，以及关闭和重建时的清理责任。实例作用域必须明确，确保不同会话相互隔离，并使同一运行绑定下的各入口访问一致的状态。</p>
+  <p>模型依赖应包含实际可用的调用能力。brief 的维护需要调用模型、记录用量并释放相关资源，仅提供模型名称或配置对象并不自动满足这些要求。</p>
+  <p>模型请求和响应处理适合通过 Middleware 或等价公开扩展点接入。它们持续负责采集与交付；实例创建和生命周期管理则通过宿主装配入口承接。将这些职责连接起来，可以保留当前业务实现和状态协调方式。</p>
+  <p>改用临时处理器和事务存储会把并发协调、版本提交与恢复转移到另一套机制中，同时仍需要模型事件和交付入口。本报告将这些方案作为替代路径记录，主方案继续采用共享运行实例与持久化。</p>
+
+  <h3>2.3 Output：请求内生效与来源语义</h3>
+  <p>Brief 必须能在同一轮运行的后续模型请求中更新，保留插件来源，并按独立策略展示。它不应被解释为真人新增的任务指令，也不应因界面展示而进入用户输入处理流程。</p>
+  <p>插件还需要知道哪一版 Brief 完整进入了请求。本报告将“交付确认”定义为：宿主在约定的最终请求准备边界确认该版本完整存在。队列接收、请求实际发送和供应商响应是不同阶段，不互相替代。</p>
+  <div class="tbl"><table>
+    <thead><tr><th>交付属性</th><th>需要保证的行为</th></tr></thead>
+    <tbody>
+      <tr><th>时机</th><td>在有待交付更新时，能够进入同轮后续请求，不依赖额外用户输入或下一次工具完成。</td></tr>
+      <tr><th>来源与展示</th><td>宿主保留插件身份；内容可独立展示或隐藏，不混同真人发言。</td></tr>
+      <tr><th>完整性与确认</th><td>确认关联到明确版本；排队或被截断不能算完整交付，重试时确认应幂等。</td></tr>
+      <tr><th>保留与恢复</th><td>明确消息进入历史、恢复及压缩后的行为，避免插件和宿主分别假设对方会保留最新状态。</td></tr>
+    </tbody>
+  </table></div>
+  <p>这些要求属于宿主内部的运行和消息语义，不要求模型供应商新增协议角色。消息映射、历史保留和缓存策略应由宿主在既有机制中统一设计。</p>
+</section>
+
+<section id="ecosystems">
+  <h2><span class="num">3</span>外部生态的实现方式</h2>
+  <p>比较以可公开接入的能力为单位。目录自动发现、事件回调和 Middleware 注册是不同机制；进程内或子进程运行也不直接决定能否访问模型请求。以下以 pi、DSH、Claude Code、Codex 和 OpenCode 为主要对象，并以 Gemini CLI、Cline 补充运行形态的差异。</p>
+
+  <h3>3.1 信息获取：事件接口与历史接口分开评估</h3>
+  <div class="tbl wide"><table>
+    <thead><tr><th>生态与入口</th><th>工具输入输出</th><th>模型回复</th><th>会话与历史</th><th>主要边界</th></tr></thead>
+    <tbody>
+      <tr><th>pi 扩展 <a href="#s-pi">[1]</a></th><td><code>tool_call</code>、<code>tool_result</code> 等事件。</td><td><code>message_end</code>、<code>turn_end</code> 等事件。</td><td><code>sessionManager</code> 提供会话记录与分支读取。</td><td>事件粒度不同；需按最终结果、未执行调用和恢复场景选择入口。</td></tr>
+      <tr><th>DSH 插件 <a href="#s-dsh">[2]</a></th><td>工具执行管线提供策略、结果变换与最终观察入口。</td><td>流式事件与持久化的 assistant 记录。</td><td>Session 日志、状态服务及模型消息投影。</td><td>瞬时流与持久化完成记录不同；启用的能力随启动配置和插件组合变化。</td></tr>
+      <tr><th>Claude Code mods <a href="#s-claude-mods">[3]</a></th><td><code>tool.call</code> 等事件。</td><td><code>turn.step</code> 可包装逐次请求并观察流及完成结果。</td><td><code>$.session.messages()</code> 等 API。</td><td>应与设置型 Hook 分开比较；具体事件和字段受版本约束。</td></tr>
+      <tr><th>Claude Code 设置型 Hook <a href="#s-claude-hooks">[4]</a></th><td><code>PreToolUse</code>、<code>PostToolUse</code> 等。</td><td><code>Stop</code> 可提供最近回复文本。</td><td>事件身份及 transcript 路径。</td><td>回合结束信息不等于逐次模型完成事件；自行读取 transcript 还需处理格式与时机。</td></tr>
+      <tr><th>Codex Hook <a href="#s-codex">[5]</a></th><td><code>PreToolUse</code>、<code>PostToolUse</code>；覆盖范围由事件规范限定。</td><td><code>Stop</code> 的 <code>last_assistant_message</code> 提供最近回复文本。</td><td>会话、回合身份及 transcript 路径。</td><td>这里已核实的是生命周期与工具 Hook；不据此宣称具备逐次模型完成回调。</td></tr>
+      <tr><th>OpenCode 插件 <a href="#s-opencode">[6]</a></th><td>工具 Hook 与事件接口。</td><td>可订阅事件并读取会话内容；最终回复事件的提交边界需按目标版本核验。</td><td><code>ctx.session.get()</code>、<code>context()</code>。</td><td>历史读取与同步模型回调不同；请求 Hook 对当前请求的修改不自动写回历史。</td></tr>
+      <tr><th>Gemini CLI Hook <a href="#s-gemini">[7]</a></th><td><code>BeforeTool</code>、<code>AfterTool</code>。</td><td><code>AfterModel</code>；流式模式按块触发。</td><td>会话身份、transcript 路径，<code>BeforeModel</code> 提供请求消息。</td><td>命令 Hook 也能参与模型前后处理；流式块需要自行组织为所需记录。</td></tr>
+    </tbody>
+  </table></div>
+  <p>这些机制说明，工具输入输出已有广泛接入实践，差异主要在模型信息的粒度、历史记录的范围和回调所处的执行阶段。报告中的“可获取”不意味着覆盖所有工具，也不意味着获得完全相同的回复与推理字段。</p>
+
+  <h3>3.2 状态与生命周期：宿主承接，插件维护</h3>
+  <div class="tbl"><table>
+    <thead><tr><th>机制</th><th>运行与清理方式</th><th>对 brief 的参考</th></tr></thead>
+    <tbody>
+      <tr><th>pi <a href="#s-pi">[1]</a></th><td>扩展运行在宿主进程内；会话启动、关闭及替换时有明确事件，扩展可恢复状态并清理资源。</td><td>会话状态持续存在，生命周期由公开事件连接。</td></tr>
+      <tr><th>OpenCode <a href="#s-opencode">[6]</a></th><td>插件通过 <code>setup</code> 初始化，可返回卸载清理函数；运行期注册项可释放。</td><td>初始化与回调注册由插件机制承接。插件生命周期不能直接视为每个会话的生命周期。</td></tr>
+      <tr><th>DSH <a href="#s-dsh">[2]</a></th><td>插件贡献服务、事件与可撤销注册；Agent 创建、销毁及作用域机制承接运行资源。</td><td>业务状态可由服务或按 Agent 的作用域承载，注册与释放有统一归属。</td></tr>
+      <tr><th>Cline <a href="#s-cline">[8]</a></th><td>默认每插件、每会话一个 worker；<code>setup</code> 接收会话上下文，<code>onDispose</code> 登记清理。</td><td>共享状态可位于会话 worker 内；跨线程传递的数据与主线程对象引用有不同约束。</td></tr>
+      <tr><th>命令型 Hook <a href="#s-codex">[5]</a><a href="#s-gemini">[7]</a></th><td>事件调用独立命令；生命周期事件可通知外部逻辑，但命令间不会自动共享同一个内存对象。</td><td>适合事件处理；若用于持续状态，需要另行定义存储或服务协调。</td></tr>
+    </tbody>
+  </table></div>
+  <p>由这些机制可以归纳出共同职责：宿主控制扩展何时接入、提供何种运行上下文、何时释放资源，插件维护自身业务状态。共享运行状态和生命周期支持已在多个生态中获得正式接口承载，具备作为通用扩展能力的依据。</p>
+
+  <h3>3.3 上下文交付：请求修改与持久消息是两类入口</h3>
+  <div class="tbl"><table>
+    <thead><tr><th>机制</th><th>生效时机与语义</th><th>可参考之处与约束</th></tr></thead>
+    <tbody>
+      <tr><th>pi 自定义消息与 <code>context</code> <a href="#s-pi">[1]</a></th><td>自定义消息携带类型并控制显示；<code>context</code> 在模型请求前处理消息。</td><td>来源、模型内容和界面显示可分别设计；请求副本修改与持久消息需区分。</td></tr>
+      <tr><th>OpenCode <a href="#s-opencode">[6]</a></th><td>请求 <code>context</code> Hook 修改本次调用；<code>synthetic</code> 和实验性的 <code>instructions.entry</code> 提供会话级输入方式。</td><td>可按消息或具名指令管理内容。后者在步骤边界生效，不必生成新的用户输入轮次。</td></tr>
+      <tr><th>DSH <code>agent.inject()</code> <a href="#s-dsh">[2]</a></th><td>扩展内容进入后续获准的请求；待处理输入与请求执行有各自的阶段。</td><td>可追踪输入的处理过程，但队列领取不等于完整进入最终请求。</td></tr>
+      <tr><th>Codex <code>additionalContext</code> <a href="#s-codex">[5]</a></th><td>支持的事件可追加 developer context；后台 Hook 的结果在后续安全边界交付。</td><td>扩展上下文有独立通道；事件限制和输出长度处理仍须遵循宿主规范。</td></tr>
+      <tr><th>Gemini CLI <code>BeforeModel</code> <a href="#s-gemini">[7]</a></th><td>可在请求发送前修改标准化请求对象。</td><td>证明命令型 Hook 也可提供请求前能力；不据此推断持久化或界面显示语义。</td></tr>
+    </tbody>
+  </table></div>
+  <p>跨生态最有参考价值的是能力边界，而非接口名称。注册入口、运行作用域、请求处理、消息持久化和界面展示需要分别比较。一个接口名为“delivered”的事件，也必须结合其触发阶段判断能否满足 brief 的交付确认要求。</p>
+</section>
+
+<section id="icode">
+  <h2><span class="num">4</span>iCode 当前接入方式与能力差距</h2>
+  <p>本节基于 <code>iCode-brief-yisen-latest</code> 提交 <code>9ce9359c</code>。Compass 是 brief 的插件载体；当前业务对象驻留在 iCode 进程内，并将状态保存到插件的会话目录。对象随当前 Agent 构建绑定，重建时可以更换，业务状态通过存档延续。<a href="#i-runtime">[I2]</a></p>
+
+  <h3>4.1 已有信息入口</h3>
+  <div class="tbl"><table>
+    <thead><tr><th>依赖</th><th>当前路径</th><th>能力差距</th></tr></thead>
+    <tbody>
+      <tr><th>工具信息</th><td>公开 <code>after_tool</code> 获取调用、结果和状态。Compass 按工具类别筛选证据。<a href="#i-api">[I1]</a></td><td>服务端工具及外部 Agent 工具不自动被覆盖；独立退出码字段尚未提供，当前有结果文本解析。</td></tr>
+      <tr><th>主模型回复</th><td>插件的采集 Middleware 获取完成回复和可读推理。<a href="#i-capture">[I3]</a></td><td>内核能力已有，公开扩展接口缺少注册入口。原生 <code>after_turn</code> 只提供状态、用量等，不携带回复正文。<a href="#i-turn">[I4]</a></td></tr>
+      <tr><th>会话与依赖</th><td><code>TurnContext</code> / <code>ToolContext</code> 提供身份和目录；Builder 另行传入模型及调用来源等。<a href="#i-api">[I1]</a><a href="#i-runtime">[I2]</a></td><td>公开上下文尚未完整承接当前绑定所需依赖。</td></tr>
+      <tr><th>历史记录</th><td>Compass 从工具和模型观察累积自己的账本，并从存档恢复。</td><td>公开扩展接口未提供通用宿主历史读取能力；当前路径不覆盖插件启用前的信息。</td></tr>
+    </tbody>
+  </table></div>
+  <p>当前工具后维护可以在配置的超时范围内执行。宿主 Hook 默认超时为 10 秒，但支持配置，Compass 的维护 Hook 声明了 250 秒。工具后入口既可记录观察，也可按策略触发维护，具体超时与调度由各入口约定。<a href="#i-hooks">[I5]</a></p>
+
+  <h3>4.2 实例与 Middleware 的装配</h3>
+  <p>Builder 在启用 Compass 时调用插件 <code>prepare()</code>。Adapter 创建实例、绑定会话并登记关闭函数，返回的对象由宿主作为 ContextProvider 使用；其 <code>before_run()</code> 将采集和交付 Middleware 装入调用链。<a href="#i-runtime">[I2]</a><a href="#i-capture">[I3]</a></p>
+  <pre aria-label="当前 iCode 装配关系"><code>iCode Builder
+  |
+  +-- 提供模型、用量上报和调用来源等依赖
+  +-- 调用 Compass prepare()
+        |
+        +-- Adapter 创建、绑定共享实例
+        +-- 将关闭函数登记给宿主资源所有者
+        +-- 返回采集对象
+              |
+              +-- before_run() 装入采集与交付 Middleware
+
+运行期间：Hook / Tool / Middleware 共同访问绑定实例</code></pre>
+  <p>这条路径已经工作。当前需要主干完善的是通用装配机制，使插件声明能够完成同类注册，替代按插件名称编写的 Builder 分支。Compass 已在清单中声明 Session 和 Middleware 入口，并标注需要宿主接线。</p>
+  <p>此外，当前模型 Adapter 调用 iCode 内部的客户端创建、请求和参数处理接口。公开依赖设计应提供实际可用的模型调用能力；仅传递模型配置，不能直接消除这些依赖。<a href="#i-model">[I6]</a></p>
+
+  <h3>4.3 交付路径与来源限制</h3>
+  <div class="tbl"><table>
+    <thead><tr><th>当前机制</th><th>生效边界</th><th>与 brief 需求的差距</th></tr></thead>
+    <tbody>
+      <tr><th>扩展 Context</th><td>每轮开始时获取内容，参与系统提醒处理。</td><td>不能据此实现同一轮工具循环中的持续更新。</td></tr>
+      <tr><th>工具结果追加</th><td>工具结束后将 Brief 追加到结果文本。</td><td>依赖工具时机，内容与结果混合；后续改写和截断影响完整性。</td></tr>
+      <tr><th>原生 Hook 系统提醒</th><td>规定的用户提交事件提供提醒。</td><td>该入口不等价于每次模型请求前的交付入口。</td></tr>
+      <tr><th>当前 Injection 交付</th><td>Compass 在请求前将待发版本交给宿主 InjectionMiddleware。</td><td>复用用户消息及其展示语义；缺少专门的插件消息合同。</td></tr>
+    </tbody>
+  </table></div>
+  <p>当前默认路径复用宿主已有的插话队列及历史处理，因此能够在请求边界交付，但内容沿用户消息路径表示。这说明需要独立的插件来源语义，并不意味着内核只能通过用户插话才能修改请求。<a href="#i-delivery">[I7]</a></p>
+  <p>Compass 已自行关联版本和消息内容，观察完整 Brief 是否进入请求。该观察处于请求准备阶段，不是网络发送成功回执。公开 after_tool 本身不提供确认，当前 Compass 的工具模式通过配套 Middleware 实现了确认。<a href="#i-delivery">[I7]</a><a href="#i-request">[I8]</a></p>
+</section>
+
+<section id="proposal">
+  <h2><span class="num">5</span>变更建议与验收</h2>
+  <p>建议在现有内核能力上增加公开插件接入机制，保持 Compass 的共享实例与持久化架构。对外接口应兼容既有扩展，宿主内部完成必要的装配、调用链和消息处理改动。</p>
+
+  <h3>5.1 插件级装配与 Middleware 自动注册</h3>
+  <p>宿主应在启用插件时调用其声明的装配入口，提供必要依赖，承接返回的运行绑定与清理责任，并注册采集和交付处理。插件 Adapter 继续负责创建业务实例和转换宿主对象。</p>
+  <div class="tbl"><table>
+    <thead><tr><th>职责</th><th>iCode</th><th>Compass Adapter</th></tr></thead>
+    <tbody>
+      <tr><th>启用与装配</th><td>发现声明、确定启用范围，在所需事件发生前完成注册。</td><td>声明入口，创建实例，注册业务所需的处理器。</td></tr>
+      <tr><th>运行依赖</th><td>提供会话身份、目录、运行来源及可用模型调用和用量接口。</td><td>将宿主依赖转换为 brief 接口，不自行复制宿主路由和资源策略。</td></tr>
+      <tr><th>实例共享</th><td>使同一插件绑定下的 Hook、Tool、Middleware 能访问一致实例。</td><td>维护业务状态、处理进度和版本。</td></tr>
+      <tr><th>资源释放</th><td>在构建失败、重建及关闭时调用登记的清理。</td><td>持久化必要状态，停止自身任务并释放所拥有的资源。</td></tr>
+    </tbody>
+  </table></div>
+  <p>通用机制需要说明主 Agent、子 Agent 和工作流构建路径的适用性，并允许插件声明作用范围。Compass 当前只服务主会话；本项不要求同时扩展其业务覆盖。</p>
+
+  <h3>5.2 具有插件来源语义的上下文交付</h3>
+  <p>建议提供专用于扩展内容的交付合同，使内容在后续模型请求边界生效，同时保留插件身份、版本关联、展示策略和确认状态。“Tool Injection Middleware”可作为实现方向，具体类型名称和模型协议映射由 iCode 确定。</p>
+  <p>宿主应区分待交付、完整进入最终请求、因取消或限制而未交付等结果。确认必须指向具体版本；重试不得导致业务重复确认，被截断或丢弃的内容不能作为完整交付处理。</p>
+  <p>按 key 更新、历史追加方式、压缩后的重投策略及复用系统提醒，均可作为设计选项。应与 iCode 的历史一致性和缓存规则一并评审，而不在本报告中预先锁定。</p>
+
+  <h3>5.3 可观察的验收结果</h3>
+  <div class="tbl"><table>
+    <thead><tr><th>验收项</th><th>通过条件</th></tr></thead>
+    <tbody>
+      <tr><th>公开装配</th><td>按插件声明启用后自动接入，Compass 专属 Builder 分支可移除；原有扩展继续工作。</td></tr>
+      <tr><th>实例与时机</th><td>同一绑定下的 Hook、Tool、Middleware 访问一致实例；首次目标事件发生前采集入口已就绪，不同会话状态隔离。</td></tr>
+      <tr><th>模型信息与调用</th><td>取得约定范围内的完成回复和可读推理；明确失败及放弃尝试的处理。维护可通过约定的宿主能力调用模型并记录用量。</td></tr>
+      <tr><th>恢复与释放</th><td>恢复和重建后业务状态延续；关闭、重建和构建失败路径都释放旧资源。</td></tr>
+      <tr><th>请求交付</th><td>同轮后续请求包含待交付 Brief 的完整版本；确认关联该版本，并验证重试、取消和截断场景。</td></tr>
+      <tr><th>来源与界面</th><td>各运行表面遵循约定的插件展示策略，Brief 不进入真人输入处理路径；历史记录保留来源信息。</td></tr>
+    </tbody>
+  </table></div>
+  <p>实施上可以先开放装配和运行依赖，移除专属 Builder 接线，再以独立的交付合同替换用户插话路径。两项能力可分别评审，版本身份与确认边界需要共同约定。</p>
+  <p>退出码字段、插件斜杠命令和状态面板属于其他扩展缺口，可另行排期，不作为上述两项变更完成的前提。内部导入的移除范围也应以实际开放的能力为准，避免承诺一次消除全部宿主依赖。</p>
+</section>
+
+<section id="alternatives">
+  <h2>附录 A　替代路径与适用条件</h2>
+  <p>本节供评审比较工程成本使用，不改变本轮保留共享运行实例的实施方向。</p>
+  <details><summary>延迟初始化与首次 Hook 接入</summary>
+    <p>共享实例可以延迟到首次需要时创建。该选择不自动提供创建所需依赖，也不自动安装模型采集和交付入口。若采用首次工具 Hook 安装，还需解决当前调用链访问、安装何时生效、重复注册和重建清理。</p>
+    <p>历史回补取决于宿主是否保存并开放所需记录。即使记录能够补齐，也不能使已发生的第一次模型请求重新获得当时未交付的 Brief。无工具调用的运行还需要其他入口。</p>
+    <p>项目此前的延迟创建试改仍依赖 Builder 提供 Binding 和 Middleware 接线，未完成去除专属接线的目标。该记录不构成延迟初始化不可行的证明，也不是首次 Hook 动态安装方案的验证。</p>
+  </details>
+  <details><summary>三种状态协调形式</summary>
+    <div class="tbl"><table><thead><tr><th>形式</th><th>协调位置</th><th>新增或主要工程责任</th></tr></thead><tbody>
+      <tr><th>共享运行实例＋持久化</th><td>同一运行对象协调，存储负责保存与恢复。</td><td>对象绑定、并发访问、资源释放。</td></tr>
+      <tr><th>按次处理器＋事务存储</th><td>存储承担权威状态和跨调用协调。</td><td>版本提交、冲突处理、任务领取和恢复协议。</td></tr>
+      <tr><th>独立服务＋持久化</th><td>服务统一维护状态，宿主通过通信接口调用。</td><td>部署、启动、通信及服务生命周期。</td></tr>
+    </tbody></table></div>
+    <p>例如维护基于旧版本开始后又收到新证据，提交结果时必须保证新证据不会被覆盖。共享实例通过其协调逻辑处理；事务存储方案需要相应的并发提交协议。单次文件原子写入不等于完成这套协调。</p>
+    <p>状态协调形式与模型事件接入是独立问题。即使状态放在存储或外部服务中，采集主模型回复和在请求前交付内容仍需要宿主接口。</p>
+  </details>
+  <details><summary>现有工具与 Hook 路径的覆盖边界</summary>
+    <p>工具结果追加可以承载 Brief，但更新依赖工具时机。原生 Hook 可以提供生命周期通知，但不会自动共享宿主进程内的业务对象。MCP 服务可承载常驻状态；能否观察主模型或主动交付上下文，仍取决于宿主额外开放的机制。</p>
+    <p>这些路径可以作为特定约束下的备选。它们不直接满足本报告要求的完整输入范围、运行绑定和独立插件消息语义。</p>
+  </details>
+</section>
+
+<section id="evidence">
+  <h2>附录 B　依据、范围与源码定位</h2>
+  <p>外部依据为 2026-12-08 阅读的官方文档或源码。主要结论引用到具体接口；文档未确认的能力保留为待核验，不按“未提及”推断为“不支持”。本报告没有对所有生态执行运行测试，也不把框架构造参数视为宿主插件自动装配的证明。</p>
+  <p>比较范围为前文列明的七个生态。Cursor 及其他 Agent 框架不属于本次主要样本；本报告不以样本比例推断整个行业的支持程度，也不以未经复验的任务运行统计论证需求。</p>
+  <div class="sources">
+    <div id="s-pi"><b>[1] pi · 扩展与生命周期</b><a href="https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/extensions.md">Extensions：事件、会话资源、状态与自定义消息</a></div>
+    <div id="s-dsh"><b>[2] DeepSeek Harness · 固定源码版本</b><a href="https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/docs/architecture.md">Architecture：作用域、执行阶段与交付</a><br><a href="https://github.com/deepseek-ai/deepseek-harness/blob/da0d9842537f4ce472691d53ad9467eaa5a0b0a8/docs/cookbook/extension-cookbook.md">Extension cookbook：工具与事件接入</a></div>
+    <div id="s-claude-mods"><b>[3] Claude Code · mods</b><a href="https://code.claude.com/docs/en/plugins/mods/events#follow-a-turn">turn.step 及回合事件</a><br><a href="https://code.claude.com/docs/en/plugins/mods/api">会话与存储 API</a></div>
+    <div id="s-claude-hooks"><b>[4] Claude Code · 设置型 Hook</b><a href="https://code.claude.com/docs/en/hooks">Hooks reference：工具与回合事件</a></div>
+    <div id="s-codex"><b>[5] Codex · Hook</b><a href="https://learn.chatgpt.com/docs/hooks">事件字段、additionalContext、后台 Hook 与限制</a></div>
+    <div id="s-opencode"><b>[6] OpenCode · 插件</b><a href="https://opencode.ai/docs/build/plugins/server/">Server：Lifecycle、Sessions 与 Hooks</a><br><a href="https://opencode.ai/docs/build/plugins">插件加载与组成</a></div>
+    <div id="s-gemini"><b>[7] Gemini CLI · Hook</b><a href="https://github.com/google-gemini/gemini-cli/blob/main/docs/hooks/reference.md#model-hooks">BeforeModel / AfterModel 与工具事件</a></div>
+    <div id="s-cline"><b>[8] Cline · 插件</b><a href="https://docs.cline.bot/sdk/plugins#how-plugins-run">会话 worker、setup 与 onDispose</a></div>
+  </div>
+  <h3>iCode 核查基线</h3>
+  <p>源码基线为 <code>9ce9359cb5cdc140f1c9ea51ba8baa2e5a651f90</code>，对比基准为 <code>acefa0ea</code>。差异涉及 5 个宿主源码文件，增加 71 行、删除 19 行；其中还包含 UI 和评测配置改动，不能全部归因于实例接入。</p>
+  <div class="tbl"><table>
+    <thead><tr><th>文件</th><th>增加／删除行数</th><th>用途</th></tr></thead>
+    <tbody>
+      <tr><th><code>orchestration/engine/build/builder.py</code></th><td>+9 / −0</td><td>Compass 装配。</td></tr>
+      <tr><th><code>app/tui/screens/main/commands.py</code></th><td>+13 / −0</td><td>状态界面接入。</td></tr>
+      <tr><th><code>app/tui/screens/main/screen.py</code></th><td>+13 / −0</td><td>状态界面接入。</td></tr>
+      <tr><th><code>app/tui/screens/main/suggestions.py</code></th><td>+30 / −19</td><td>命令提示。</td></tr>
+      <tr><th><code>foundation/platform/__init__.py</code></th><td>+6 / −0</td><td>隔离评测配置，与两项核心请求分开处理。</td></tr>
+    </tbody>
+  </table></div>
+  <p>以下为该提交内的源码定位。宿主路径以 <code>src/chrys/</code> 为前缀；插件路径以 <code>plugins/compass/</code> 为前缀。原始代码和运行日志未随本 HTML 打包。</p>
+  <div class="tbl"><table>
+    <thead><tr><th>引用</th><th>位置</th><th>核查事项</th></tr></thead>
+    <tbody>
+      <tr id="i-api"><th>[I1]</th><td>宿主 <code>extensions.py</code></td><td>公开工具、Context、Hook 接口及默认限制。</td></tr>
+      <tr id="i-runtime"><th>[I2]</th><td>宿主 <code>orchestration/engine/build/builder.py</code>；插件 <code>extensions/compass/adapters/session/__init__.py</code></td><td>prepare、依赖、实例绑定与清理登记。</td></tr>
+      <tr id="i-capture"><th>[I3]</th><td>插件 <code>extensions/compass/adapters/middleware/capture.py</code></td><td>before_run 装配与完成回复采集。</td></tr>
+      <tr id="i-turn"><th>[I4]</th><td>宿主 <code>orchestration/engine/run/turn_hooks.py</code></td><td>after_turn 载荷不携带回复正文。</td></tr>
+      <tr id="i-hooks"><th>[I5]</th><td>插件 <code>hooks/compass.yaml</code>、<code>extensions/compass/adapters/hooks.py</code></td><td>可配置超时与工具后维护。</td></tr>
+      <tr id="i-model"><th>[I6]</th><td>插件 <code>extensions/compass/adapters/model.py</code></td><td>实际模型调用及内部依赖。</td></tr>
+      <tr id="i-delivery"><th>[I7]</th><td>插件 <code>extensions/compass/adapters/middleware/delivery.py</code></td><td>Injection、工具两种路径与版本确认。</td></tr>
+      <tr id="i-request"><th>[I8]</th><td>宿主 <code>kernel/client.py</code>、<code>kernel/middleware.py</code></td><td>请求准备阶段的观察边界。</td></tr>
+    </tbody>
+  </table></div>
+  <p>需在接口设计阶段继续确认的事项包括：最终请求观察相对后续变换的位置、失败重试的版本确认规则、各运行表面的插件消息呈现，以及历史恢复和压缩后的保留策略。这些事项限定验收合同，不要求重构 brief 的业务状态协调方式。</p>
+</section>
+<footer>本报告用于 iCode 扩展接口评审。需求、当前事实和实现建议分别陈述；具体公开接口与内部装配方式由 iCode 团队评审确定。</footer>
+</main>
+</div>
+</body>
+</html>

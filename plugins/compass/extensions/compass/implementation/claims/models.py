@@ -13,7 +13,9 @@ logger = logging.getLogger(__name__)
 
 ClaimKind = Literal["observation", "stated", "activity"]
 ClaimGrounding = Literal["repo", "issue", "agent_only", "self_check", "new_test", "repo_test"]
-CoverageLevel = Literal["none", "self_check", "stated", "repo", "new_test", "repo_test"]
+ReviewLevel = Literal["", "!", "?"]
+CoverageLevel = Literal["none", "self_check", "stated", "repo", "new_test", "repo_test", "", "!", "?"]
+REVIEW_LEVELS: Final[frozenset[str]] = frozenset(get_args(ReviewLevel))
 
 CLAIM_KINDS: Final[frozenset[str]] = frozenset(get_args(ClaimKind))
 CLAIM_GROUNDINGS: Final[frozenset[str]] = frozenset(get_args(ClaimGrounding))
@@ -119,7 +121,7 @@ class ClaimRecord:
 
 @dataclass(frozen=True, slots=True)
 class RequirementCoverage:
-    """Host-computed support level and active Claim IDs for one requirement.
+    """Support level, or explicit review verdict, and active Claim IDs for one requirement.
 
     Links hold only active Claims. ``expired_ids`` are stale Claims this requirement lost
     and has not yet replaced with support at least as strong: the closing review and the
@@ -129,6 +131,7 @@ class RequirementCoverage:
     claim_ids: tuple[str, ...] = ()
     level: CoverageLevel = "none"
     expired_ids: tuple[str, ...] = ()
+    reason: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -406,6 +409,7 @@ def serialize_claims(snapshot: ClaimSnapshot) -> dict[str, object]:
                     "claim_ids": list(coverage.claim_ids),
                     "level": coverage.level,
                     "expired_ids": list(coverage.expired_ids),
+                    "reason": coverage.reason,
                 }
                 for requirement_id, coverage in snapshot.state.requirement_coverage.items()
             },
@@ -531,16 +535,26 @@ def _parse_requirement_coverage(
         claim_ids = raw_coverage
         expired_ids: object = ()
         level: CoverageLevel = "none"
+        reason = ""
         if isinstance(raw_coverage, dict):
             claim_ids = raw_coverage.get("claim_ids")
             expired_ids = raw_coverage.get("expired_ids")
-            raw_level = _text(raw_coverage.get("level"))
-            if raw_level in COVERAGE_LEVELS:
+            raw_level = raw_coverage.get("level")
+            reason = _text(raw_coverage.get("reason"))[:600]
+            if (
+                isinstance(raw_level, str)
+                and raw_level in COVERAGE_LEVELS
+                and (raw_level not in REVIEW_LEVELS or reason)
+            ):
                 level = raw_level  # type: ignore[assignment]
+        linked = _strings(claim_ids)
+        if level in REVIEW_LEVELS and any(value not in known_claim_ids for value in linked):
+            level, reason = "none", ""
         result[requirement_id] = RequirementCoverage(
-            claim_ids=tuple(value for value in _strings(claim_ids) if value in known_claim_ids),
+            claim_ids=tuple(value for value in linked if value in known_claim_ids),
             level=level,
             expired_ids=tuple(value for value in _strings(expired_ids) if value in recorded_ids),
+            reason=reason if level in REVIEW_LEVELS else "",
         )
     return result
 

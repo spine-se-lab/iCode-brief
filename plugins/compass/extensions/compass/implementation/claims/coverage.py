@@ -3,7 +3,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from .models import WEAK_COVERAGE_LEVELS, ClaimRecord, RequirementCoverage
+from .models import REVIEW_LEVELS, WEAK_COVERAGE_LEVELS, ClaimRecord, RequirementCoverage
 
 
 def is_weak_coverage(coverage: RequirementCoverage | None, claims: Mapping[str, ClaimRecord]) -> bool:
@@ -13,6 +13,8 @@ def is_weak_coverage(coverage: RequirementCoverage | None, claims: Mapping[str, 
     stated scope, not proof that a requirement is satisfied. Conflicts and
     observations invalidated by later changes remain review signals.
     """
+    if coverage is not None and coverage.level in REVIEW_LEVELS:
+        return coverage.level != ""
     if coverage is None or coverage.level in WEAK_COVERAGE_LEVELS:
         return True
     return not any(

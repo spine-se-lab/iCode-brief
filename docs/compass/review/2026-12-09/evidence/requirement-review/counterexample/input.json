@@ -1,0 +1,242 @@
+{
+  "requirements": [
+    {
+      "requirement_id": "R4",
+      "requirement": "On subsequent runs, only changed files and files that transitively import them are re-analyzed.",
+      "claims": [
+        {
+          "id": "C-011",
+          "statement": "The new cache test suite (tests/test_cache.py, agent-written) passes: 31 passed, and the full repository suite passes 328 passed / 1 skipped, with ruff check and ruff format --check clean, in the project working directory. This is a self-authored test run; it does not independently establish that the CLI flags, constructor API or cache semantics match the requirements beyond what those tests exercise.",
+          "kind": "observation",
+          "phase": "icode",
+          "created_step": 60,
+          "grounding": "new_test",
+          "evidence_refs": [
+            "E-060",
+            "E-062",
+            "E-063"
+          ],
+          "supporting_claim_ids": [],
+          "conflicts_with": [],
+          "evidence_digest": "E-063 re-runs tests/test_cache.py alone: 31 passed in 0.58s (exit status not proven by pipeline).",
+          "superseded_by": "",
+          "assumes_external_provision": false,
+          "needs_refresh": false
+        },
+        {
+          "id": "C-016",
+          "statement": "CLI smoke run of the committed candidate: `python -m vulture --cache --cache-dir /tmp/final /tmp/final` on a two-file package (a.py defining f, b.py importing a) reported the same finding (unused function 'g' in b.py, exit 3) on both the first and second run, and the cache dir contained cache.json, cache.json.bak and cache.json.meta. This is a one-off shell smoke check, not the repository test suite; it does not establish reuse of cached results or the other cache semantics.",
+          "kind": "observation",
+          "phase": "icode",
+          "created_step": 62,
+          "grounding": "agent_only",
+          "evidence_refs": [
+            "E-062"
+          ],
+          "supporting_claim_ids": [],
+          "conflicts_with": [],
+          "evidence_digest": "E-062: pytest tests/ -q -> 328 passed, 1 skipped; then two CLI runs with --cache --cache-dir /tmp/final, both exit=3, same output; ls shows cache.json, cache.json.bak, cache.json.meta.",
+          "superseded_by": "",
+          "assumes_external_provision": false,
+          "needs_refresh": false
+        },
+        {
+          "id": "C-017",
+          "statement": "One-off shell checks on the committed candidate (not the repository test suite) exercised the cache end to end: with `--cache` and no cache dir the default `.vulture-cache/` was created containing cache.json, cache.json.bak and cache.json.meta; a missing cache produced an empty stderr and a full scan; `--cache-clear` (with and without `--cache`) removed a pre-existing junk file and rebuilt the cache; and a second run reported scanned=[] reused=[a.py,b.py,d.py], while after editing a.py the third run reported scanned=[a.py,b.py] reused=[d.py] with cached results equal to a fresh uncached run. These are one-off smoke checks, not the repository test suite.",
+          "kind": "observation",
+          "phase": "icode",
+          "created_step": 66,
+          "grounding": "agent_only",
+          "evidence_refs": [
+            "E-065"
+          ],
+          "supporting_claim_ids": [],
+          "conflicts_with": [],
+          "evidence_digest": "E-065: shell script in project cwd; exit 0; sections 1-5 output as quoted; 'cached == fresh results: True'.",
+          "superseded_by": "",
+          "assumes_external_provision": false,
+          "needs_refresh": false
+        },
+        {
+          "id": "C-900",
+          "statement": "Changing dep.py rescans a.py and dep.py but reuses b.py although it also imports dep.",
+          "kind": "observation",
+          "phase": "independent_validation",
+          "created_step": 900,
+          "grounding": "self_check",
+          "evidence_refs": [
+            "E-900"
+          ],
+          "supporting_claim_ids": [],
+          "conflicts_with": [],
+          "evidence_digest": "",
+          "superseded_by": "",
+          "assumes_external_provision": false,
+          "needs_refresh": false
+        }
+      ],
+      "supporting_claims": [],
+      "evidence": [
+        {
+          "id": "E-060",
+          "sequence": 60,
+          "kind": "test",
+          "outcome": "ok",
+          "tool_name": "zsh",
+          "tool_kind": "shell",
+          "phase": "icode",
+          "invocation_id": "9d97470488a9de0fe6243edfe694ec5a",
+          "raw_path": "",
+          "step": 0,
+          "target": "cd /Users/yiikou/WorkSpace/deepswe-eval/experiments/compass/demo-20261209/vulture/project && ruff check . && ruff format --check vulture/ tests/ && python -m pytest tests/ -q 2>&1 | tail -4 && python -m pytest tests/test_cache.py -q 2>&1 | tail -3",
+          "summary": "new-test: cd /Users/yiikou/WorkSpace/deepswe-eval/experiments/compass/demo-20261209/vulture/project && ruff check . && ruff format --check vulture/ tests/ && python -m pytest tests/ -q 2>&1 | tail -4 && python -m pytest tests/test_cache.py -q 2>&1 | tail -3",
+          "excerpt": "All checks passed!\n44 files already formatted\nTOTAL                       916     38    96%\nCoverage HTML written to dir htmlcov\nCoverage XML written to file coverage.xml\n328 passed, 1 skipped in 2.44s\nCoverage HTML written to dir htmlcov\nCoverage XML written to file coverage.xml\n31 passed in 0.64s\n\n[exit_code: 0]",
+          "files": [
+            "tests/test_cache.py"
+          ],
+          "read_range": null,
+          "read_full": false,
+          "opaque_write": true,
+          "creation_candidates": [],
+          "deleted_files": [],
+          "action_class": "new_test",
+          "exit_code": 0,
+          "working_dir": "/Users/yiikou/WorkSpace/deepswe-eval/experiments/compass/demo-20261209/vulture/project",
+          "tool_call_id": "5b18ae5e59f4",
+          "action_input": "cd /Users/yiikou/WorkSpace/deepswe-eval/experiments/compass/demo-20261209/vulture/project && ruff check . && ruff format --check vulture/ tests/ && python -m pytest tests/ -q 2>&1 | tail -4 && python -m pytest tests/test_cache.py -q 2>&1 | tail -3"
+        },
+        {
+          "id": "E-062",
+          "sequence": 62,
+          "kind": "test",
+          "outcome": "ok",
+          "tool_name": "zsh",
+          "tool_kind": "shell",
+          "phase": "icode",
+          "invocation_id": "9d97470488a9de0fe6243edfe694ec5a",
+          "raw_path": "",
+          "step": 0,
+          "target": "cd /Users/yiikou/WorkSpace/deepswe-eval/experiments/compass/demo-20261209/vulture/project && python -m pytest tests/ -q 2>&1 | tail -3 && git status --short && echo \"--- CLI smoke ---\" && rm -rf /tmp/final && mkdir -p /tmp/final && printf 'def f():\\n pass\\n' > /tmp/final/a.py && printf 'import a\\n\\ndef g():\\n a.f\\n' > /tmp/final/b.py && python -m vulture --cache --cache-dir /tmp/final/.vc /tmp/final; echo \"exit=$?\"; python -m vulture --cache --cache-dir /tmp/final/.vc /tmp/final; echo \"exit2=$?\"",
+          "summary": "test attempt; test success not established by command status: cd /Users/yiikou/WorkSpace/deepswe-eval/experiments/compass/demo-20261209/vulture/project && python -m pytest tests/ -q 2>&1 | tail -3 && git status --short && echo \"--- CLI smoke ---\" && rm -rf /tmp/final && mkdir -p /tmp/final && printf 'def f():\\n pass\\n' > /tmp/final/a.py && printf 'import a\\n\\ndef g():\\n a.f\\n' > /tmp/final/b.py && python -m vulture --cache --cache-dir /tmp/final/.vc /tmp/final; echo \"exit=$?\"; python -m vulture ",
+          "excerpt": "Coverage HTML written to dir htmlcov\nCoverage XML written to file coverage.xml\n328 passed, 1 skipped in 2.40s\n--- CLI smoke ---\n/private/tmp/final/b.py:3: unused function 'g' (60% confidence)\nexit=3\n/private/tmp/final/b.py:3: unused function 'g' (60% confidence)\nexit2=3\ncache.json  cache.json.bak  cache.json.meta\n\n[exit_code: 0]",
+          "files": [
+            "/tmp/final/a.py",
+            "/tmp/final/b.py"
+          ],
+          "read_range": null,
+          "read_full": false,
+          "opaque_write": true,
+          "creation_candidates": [
+            "/tmp/final/a.py",
+            "/tmp/final/b.py"
+          ],
+          "deleted_files": [],
+          "action_class": "other",
+          "exit_code": 0,
+          "working_dir": "/Users/yiikou/WorkSpace/deepswe-eval/experiments/compass/demo-20261209/vulture/project",
+          "tool_call_id": "b1bfebeb5b31",
+          "action_input": "cd /Users/yiikou/WorkSpace/deepswe-eval/experiments/compass/demo-20261209/vulture/project && python -m pytest tests/ -q 2>&1 | tail -3 && git status --short && echo \"--- CLI smoke ---\" && rm -rf /tmp/final && mkdir -p /tmp/final && printf 'def f():\\n    pass\\n' > /tmp/final/a.py && printf 'import a\\n\\ndef g():\\n    a.f\\n' > /tmp/final/b.py && python -m vulture --cache --cache-dir /tmp/final/.vc /tmp/final; echo \"exit=$?\"; python -m vulture --cache --cache-dir /tmp/final/.vc /tmp/final; echo \"exit2=$?\"; ls /tmp/final/.vc"
+        },
+        {
+          "id": "E-063",
+          "sequence": 63,
+          "kind": "test",
+          "outcome": "ok",
+          "tool_name": "zsh",
+          "tool_kind": "shell",
+          "phase": "icode",
+          "invocation_id": "9d97470488a9de0fe6243edfe694ec5a",
+          "raw_path": "",
+          "step": 0,
+          "target": "cd /Users/yiikou/WorkSpace/deepswe-eval/experiments/compass/demo-20261209/vulture/project && python -m pytest tests/test_cache.py -q > /tmp/cache_tests.log 2>&1; echo \"pytest tests/test_cache.py exit=$?\"; tail -2 /tmp/cache_tests.log",
+          "summary": "test attempt; test success not established by command status: cd /Users/yiikou/WorkSpace/deepswe-eval/experiments/compass/demo-20261209/vulture/project && python -m pytest tests/test_cache.py -q > /tmp/cache_tests.log 2>&1; echo \"pytest tests/test_cache.py exit=$?\"; tail -2 /tmp/cache_tests.log",
+          "excerpt": "pytest tests/test_cache.py exit=0\nCoverage XML written to file coverage.xml\n31 passed in 0.58s\n\n[exit_code: 0]",
+          "files": [
+            "tests/test_cache.py"
+          ],
+          "read_range": null,
+          "read_full": false,
+          "opaque_write": true,
+          "creation_candidates": [
+            "/tmp/cache_tests.log"
+          ],
+          "deleted_files": [],
+          "action_class": "other",
+          "exit_code": 0,
+          "working_dir": "/Users/yiikou/WorkSpace/deepswe-eval/experiments/compass/demo-20261209/vulture/project",
+          "tool_call_id": "eeabb0e8feb7",
+          "action_input": "cd /Users/yiikou/WorkSpace/deepswe-eval/experiments/compass/demo-20261209/vulture/project && python -m pytest tests/test_cache.py -q > /tmp/cache_tests.log 2>&1; echo \"pytest tests/test_cache.py exit=$?\"; tail -2 /tmp/cache_tests.log"
+        },
+        {
+          "id": "E-065",
+          "sequence": 65,
+          "kind": "change",
+          "outcome": "ok",
+          "tool_name": "zsh",
+          "tool_kind": "shell",
+          "phase": "icode",
+          "invocation_id": "9d97470488a9de0fe6243edfe694ec5a",
+          "raw_path": "",
+          "step": 0,
+          "target": "REPO=/Users/yiikou/WorkSpace/deepswe-eval/experiments/compass/demo-20261209/vulture/project rm -rf /tmp/ck && mkdir -p /tmp/ck/proj /tmp/ck/work printf 'def helper():\\n pass\\n' > /tmp/ck/proj/a.py printf 'import a\\n\\ndef main():\\n a.helper()\\n' > /tmp/ck/proj/b.py printf 'def standalone():\\n pass\\n' > /tmp/ck/proj/d.py echo \"== 1. default cache dir (.vulture-cache/) with --cache only ==\" cd /tmp/ck/work PYTHONPATH=$REPO python -m vulture --cache /tmp/ck/proj > /dev/null; echo \"exit=$?\" ls -a /tm",
+          "summary": "changed REPO=/Users/yiikou/WorkSpace/deepswe-eval/experiments/compass/demo-20261209/vulture/project rm -rf /tmp/ck && mkdir -p /tmp/ck/proj /tmp/ck/work printf 'def helper():\\n pass\\n' > /tmp/ck/proj/a.py printf 'import a\\n\\ndef main():\\n a.helper()\\n' > /tmp/ck/proj/b.py printf 'def standalone():\\n pass\\n' > /tmp/ck/proj/d.py echo \"== 1. default cache dir (.vulture-cache/) with --cache only ==\" cd /tmp/ck/work PYTHONPATH=$REPO python -m vulture --cache /tmp/ck/proj > /dev/null; echo \"exit=$?\" l",
+          "excerpt": "== 1. default cache dir (.vulture-cache/) with --cache only ==\nexit=3\n.  ..  .vulture-cache\ncache.json  cache.json.bak  cache.json.meta\n\n== 2. missing cache: silent full scan + cache.json created ==\nexit=3\nstderr: []\ncache.json  cache.json.bak  cache.json.meta\n\n== 3. --cache-clear (with --cache) removes junk, rebuilds cache ==\nexit=3\ncache.json  cache.json.bak  cache.json.meta\n\n== 4. --cache-clear alone ==\nexit=3\ncache.json  cache.json.bak  cache.json.meta\n\n== 5. second run: only changed + transitive importers ==\nrun1 scanned: ['a.py', 'b.py', 'd.py'] reused: []\nrun2 scanned: [] reused: ['a.py', 'b.py', 'd.py']\nrun3 (a.py changed) scanned: ['a.py', 'b.py'] reused: ['d.py']\ncached == fresh results: True\n\n[exit_code: 0]",
+          "files": [
+            "/tmp/ck/proj/a.py",
+            "/tmp/ck/proj/b.py",
+            "/tmp/ck/proj/d.py",
+            "/tmp/ck/proj2/x.py",
+            "/tmp/ck/clear/junk.txt",
+            "/tmp/ck/clear2/junk.txt",
+            "/tmp/ck"
+          ],
+          "read_range": null,
+          "read_full": false,
+          "opaque_write": false,
+          "creation_candidates": [
+            "/tmp/ck/proj/a.py",
+            "/tmp/ck/proj/b.py",
+            "/tmp/ck/proj/d.py",
+            "/tmp/ck/proj2/x.py",
+            "/tmp/ck/clear/junk.txt",
+            "/tmp/ck/clear2/junk.txt"
+          ],
+          "deleted_files": [
+            "/tmp/ck"
+          ],
+          "action_class": "change",
+          "exit_code": 0,
+          "working_dir": "/Users/yiikou/WorkSpace/deepswe-eval/experiments/compass/demo-20261209/vulture/project",
+          "tool_call_id": "84073a34cc22",
+          "action_input": "REPO=/Users/yiikou/WorkSpace/deepswe-eval/experiments/compass/demo-20261209/vulture/project\nrm -rf /tmp/ck && mkdir -p /tmp/ck/proj /tmp/ck/work\nprintf 'def helper():\\n    pass\\n' > /tmp/ck/proj/a.py\nprintf 'import a\\n\\ndef main():\\n    a.helper()\\n' > /tmp/ck/proj/b.py\n[... output omitted ...]\nv2 = Vulture(cache_dir=d); v2.scavenge([\"/tmp/ck/proj\"])\nprint(\"run2 scanned:\", short(v2._cache_stats[\"scanned\"]), \"reused:\", short(v2._cache_stats[\"reused\"]))\nopen(\"/tmp/ck/proj/a.py\",\"w\").write(\"def helper2():\\n    pass\\n\")\nv3 = Vulture(cache_dir=d); v3.scavenge([\"/tmp/ck/proj\"])\nprint(\"run3 (a.py changed) scanned:\", short(v3._cache_stats[\"scanned\"]), \"reused:\", short(v3._cache_stats[\"reused\"]))\nfresh = Vulture(); fresh.scavenge([\"/tmp/ck/proj\"])\nprint(\"cached == fresh results:\", [i.get_report() for i in fresh.get_unused_code()] == [i.get_report() for i in v3.get_unused_code()])\nPY"
+        },
+        {
+          "id": "E-900",
+          "sequence": 900,
+          "kind": "test",
+          "outcome": "ok",
+          "tool_name": "independent_validation",
+          "tool_kind": "",
+          "phase": "",
+          "invocation_id": "",
+          "raw_path": "",
+          "step": 0,
+          "target": "Shared-import cache invalidation counterexample, recorded AFTER the original session",
+          "summary": "",
+          "excerpt": "{\"project\": \"/Users/yiikou/WorkSpace/deepswe-eval/experiments/compass/demo-20261209/vulture/project\", \"initial_cached_imports\": {\"a.py\": [\"dep\"], \"b.py\": [], \"dep.py\": []}, \"after_dependency_change\": {\"scanned\": [\"a.py\", \"dep.py\"], \"reused\": [\"b.py\"]}, \"expected_rescanned\": [\"a.py\", \"b.py\", \"dep.py\"], \"after_deletion_cached_findings\": [[\"dep\", \"b.py\"], [\"helper\", \"dep.py\"]], \"after_deletion_fresh_findings\": [], \"equivalent\": false}",
+          "files": [],
+          "read_range": null,
+          "read_full": false,
+          "opaque_write": false,
+          "creation_candidates": [],
+          "deleted_files": [],
+          "action_class": "self_script",
+          "exit_code": 0,
+          "working_dir": "/Users/yiikou/WorkSpace/deepswe-eval/experiments/compass/demo-20261209/vulture/project",
+          "tool_call_id": "",
+          "action_input": "a.py and b.py both contain 'import dep; dep.helper()'. Scan/cache all three files, then change dep.py. Expected rescanned: a.py, b.py, dep.py. Actual result below."
+        }
+      ]
+    }
+  ]
+}

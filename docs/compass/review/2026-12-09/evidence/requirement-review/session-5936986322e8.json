@@ -1,0 +1,175 @@
+{
+  "session_id": "5936986322e8",
+  "source_sha256": "f2ffebb3f5e06298c9f966377f62cee86b403c6e849bff3fce21c1c069bf13b1",
+  "observed_reviews": [
+    {
+      "evidence_seq": 40,
+      "revision": 7,
+      "closing_ran": true,
+      "open_before": 22,
+      "open_after": 22,
+      "explained": 0,
+      "unchanged": false,
+      "requirements_reviewed": 0,
+      "requirement_review_error": "",
+      "groups_returned": 4,
+      "items_omitted": 0
+    },
+    {
+      "evidence_seq": 41,
+      "revision": 12,
+      "closing_ran": true,
+      "open_before": 22,
+      "open_after": 22,
+      "explained": 0,
+      "unchanged": false,
+      "requirements_reviewed": 0,
+      "requirement_review_error": "",
+      "groups_returned": 5,
+      "items_omitted": 0
+    },
+    {
+      "evidence_seq": 45,
+      "revision": 14,
+      "closing_ran": true,
+      "open_before": 22,
+      "open_after": 22,
+      "explained": 0,
+      "unchanged": false,
+      "requirements_reviewed": 0,
+      "requirement_review_error": "",
+      "groups_returned": 4,
+      "items_omitted": 0
+    }
+  ],
+  "maintenance_rejections": [
+    {
+      "key": "deactivate:C-001",
+      "operation": "deactivate",
+      "index": 0,
+      "payload": {
+        "id": "C-001",
+        "evidence_refs": [
+          "E-030",
+          "E-039"
+        ],
+        "reason_kind": "state_changed",
+        "superseded_by": "<new:0>"
+      },
+      "reason": "state change requires a current observation replacement: successor_not_observation; C-007 is stated",
+      "revision": 4,
+      "evidence_ids": [
+        "E-002",
+        "E-003",
+        "E-005",
+        "E-023",
+        "E-028",
+        "E-029",
+        "E-030",
+        "E-031",
+        "E-032",
+        "E-033",
+        "E-034",
+        "E-035",
+        "E-036",
+        "E-037",
+        "E-038",
+        "E-039",
+        "E-040"
+      ],
+      "new_claim_bindings": {
+        "<new:0>": "C-007",
+        "<new:1>": "C-008",
+        "<new:2>": "C-009",
+        "<new:3>": "C-010"
+      }
+    },
+    {
+      "key": "deactivate:C-001",
+      "operation": "deactivate",
+      "index": 0,
+      "payload": {
+        "id": "C-001",
+        "evidence_refs": [
+          "E-039"
+        ],
+        "reason_kind": "state_changed",
+        "superseded_by": "<new:0>"
+      },
+      "reason": "state change requires a current observation replacement: no_eligible_newer_observation; previous_max_seq=39; E-039: seq=39, kind=observation, action=safe; a previous test requires a newer test observation",
+      "revision": 11,
+      "evidence_ids": [
+        "E-004",
+        "E-036",
+        "E-037",
+        "E-039"
+      ],
+      "new_claim_bindings": {
+        "<new:0>": "C-012"
+      }
+    },
+    {
+      "key": "augment:C-015",
+      "operation": "augment",
+      "index": 1,
+      "payload": {
+        "id": "C-015",
+        "evidence_refs": [
+          "E-045"
+        ],
+        "evidence_digest": "E-045: --cache-clear removed pre-existing junk.txt and sub/ from the cache dir before the run; cache.json/.bak/.meta remained; vulture run exited 3."
+      },
+      "reason": "evidence references are outside this maintenance window: ['E-045']",
+      "revision": 14,
+      "evidence_ids": [
+        "E-036",
+        "E-039",
+        "E-044"
+      ],
+      "new_claim_bindings": {
+        "<new:0>": "C-016",
+        "<new:1>": "C-017"
+      }
+    },
+    {
+      "key": "deactivate:C-001",
+      "operation": "deactivate",
+      "index": 0,
+      "payload": {
+        "id": "C-001",
+        "evidence_refs": [
+          "E-039"
+        ],
+        "reason_kind": "state_changed",
+        "superseded_by": "<new:1>"
+      },
+      "reason": "deactivate references inactive claim: C-001",
+      "revision": 14,
+      "evidence_ids": [
+        "E-036",
+        "E-039",
+        "E-044"
+      ],
+      "new_claim_bindings": {
+        "<new:0>": "C-016",
+        "<new:1>": "C-017"
+      }
+    }
+  ],
+  "original_levels": {
+    "repo": 1,
+    "none": 19,
+    "self_check": 2
+  },
+  "replay_mode": "Controlled model and maintenance responses; real final ledger and real CompassGate.review_brief. No paid call, no semantic verdict.",
+  "replay": {
+    "requirements_reviewed": 22,
+    "model_calls": 4,
+    "outcome": "review_incomplete",
+    "maintenance_error": "partial_delta",
+    "claims_unchanged": true,
+    "rejections_preserved": true,
+    "source_unchanged": true,
+    "review_explanations_absent_from_brief": true
+  }
+}

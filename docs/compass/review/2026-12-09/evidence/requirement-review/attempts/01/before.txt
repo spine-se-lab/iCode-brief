@@ -1,0 +1,50 @@
+Goal: Add a caching layer to Vulture so that on subsequent runs only changed files and files that transitively import them are re-analyzed, exposed via new `--cache`, `--cache-clear`, and `--cache-dir=PATH` CLI flags and a `cache_dir`/`cache_settings` constructor API, with a new `vulture.cache` module providing path normalization, cache path resolution, runtime-signature invalidation, checksum verification, safe concurrent writes, and cache statistics.
+
+Requirements:
+Legend (also used below): ! = no usable support or recorded noncompliance; ? = partial support or uncertainty. Read the review reason when present. Parenthesized C-IDs link related claims, not necessarily proof of completion. Use inspect_compass_brief(["R1"]) to inspect a requirement and its linked claims.
+Unmarked = sufficient support in explicit review, or repository-original test backing before review. These markers do not certify completion.
+  ? R1: `--cache` and `--cache-clear` flags are added to the CLI, with an optional `--cache-dir=PATH` (default `.vulture-cache/`). (C-011, C-014, C-016, C-017)
+  ? R2: `--cache-clear` removes all contents of the cache directory before running. (C-011, C-016, C-017, C-020)
+  ? R3: The `Vulture` constructor accepts `cache_dir` and an optional `cache_settings` dict. (C-011, C-016)
+  ? R4: On subsequent runs, only changed files and files that transitively import them are re-analyzed. (C-011, C-016, C-017)
+  ? R5: The top-level cache structure contains a `"modules"` key mapping normalized file paths to their cached analysis results. (C-011, C-016)
+  ? R6: `vulture.cache.normalize_path(path)` normalizes file paths with case-insensitive handling on Windows. (C-011, C-016, C-021)
+  ? R7: `vulture.cache.get_cache_path(cache_dir)` returns a pathlib.Path pointing to the main cache file (cache.json). (C-011, C-016)
+  ? R8: Cache entries are automatically invalidated when the runtime signature changes. (C-011, C-016)
+  ? R9: The runtime signature consists of `cache.__version__`, `sys.version`, and the vulture package version. (C-011, C-012, C-016)
+  ? R10: The vulture package version must be obtained via `importlib.metadata.version`, and `importlib` must be imported at module scope in `vulture.cache`. (C-011, C-012, C-016, C-022)
+  ? R11: `cache_settings` changes also trigger a full re-scan. (C-011, C-016)
+  ? R12: A missing cache triggers a silent full scan. (C-011, C-016, C-017)
+  ? R13: A corrupt or unreadable cache triggers a warning containing `"cache is corrupted or unreadable"` to stderr followed by a full scan. (C-011, C-016)
+  ? R14: On load, the SHA-256 checksum in `cache.json.meta` is verified against the actual contents of `cache.json`; a mismatch is treated as corruption and triggers the same warning and full rescan as any other corrupt cache. (C-011, C-016, C-018)
+  ? R15: Whitelist file changes invalidate affected modules. (C-011, C-016)
+  ? R16: Deleted or renamed files are cleaned from the cache automatically. (C-011, C-016)
+  ? R17: `vulture.core.Vulture` exposes `_cache_stats` with keys `"scanned"` and `"reused"`, each a set of normalized file paths. (C-011, C-016)
+  ? R18: `KeyboardInterrupt` during a scan saves the partial cache safely and then re-raises the exception. (C-011, C-016)
+  ? R19: On every successful save, both a backup of the cache (`cache.json.bak`) and a metadata hash file (`cache.json.meta`) must be written, even on the very first save. (C-011, C-016, C-017, C-018)
+  ? R20: The `cache.json.meta` file is a JSON object containing the SHA-256 checksum under the key `"sha256"`. (C-011, C-016, C-018)
+
+Constraints:
+  ? K1: Please work on this in a new branch from main and commit everything when you are done. (C-015)
+  ! K2: Concurrent vulture processes must not corrupt the cache. (C-018, C-023)
+
+Claims (24 total, 14 active, 10 shown):
+Use inspect_compass_brief(["claims"]) for all recorded Claims, including inactive history.
+Claims index recorded observations and assessments.
+Key: grounding describes a Claim's recorded basis, not certainty. Options shown here:
+  - code-read = repository content was read, not behavior-tested
+  - agent-only = agent-originated statements or work without stronger grounding recorded; this can include tool results and self-checks
+  - session-test = test added in this session
+  - self-check = execution check recorded, not necessarily passed
+Parenthesized E-IDs link evidence. Use inspect_compass_brief(["C-001"]) for a full Claim or inspect_compass_brief(["E-001"]) for evidence details.
+- C-015 [grounding=code-read] The agent committed the caching feature on branch feature/vulture-cache (commit 4687644, parent main 1eb212f) with all changes staged: modified .gitignore, CHANGELOG.md, README.md, tests/test_config.py, vulture/config.py, vulture/core.py and new tests/test_cache.py, vulture/cache.py (8 files, 1260 insertions, 16 deletions). Commit only; it does not establish behavior beyond what the tests exercise. (E-061, E-067)
+- C-018 [grounding=agent-only] Concurrency smoke check on the committed candidate: six simultaneous `python -m vulture --cache --cache-dir /tmp/ck/conc /tmp/ck/proj` processes all exited 3 with empty stderr, and afterwards cache.json parsed as valid JSON with modules a.py, b.py, d.py, its sha256 matched cache.json.meta, cache.verify_checksum(d) returned True, and cache.json.bak was byte-identical to cache.json. One-off shell check, not the repository test suite; it does not establish behavior for other process counts or interleavings. (E-066)
+- C-017 [grounding=agent-only] One-off shell checks on the committed candidate (not the repository test suite) exercised the cache end to end: with `--cache` and no cache dir the default `.vulture-cache/` was created containing cache.json, cache.json.bak and cache.json.meta; a missing cache produced an empty stderr and a full scan; `--cache-clear` (with and without `--cache`) removed a pre-existing junk file and rebuilt the cache; and a second run reported scanned=[] reused=[a.py,b.py,d.py], while after editing a.py the third run reported scanned=[a.py,b.py] reused=[d.py] with cached results equal to a fresh uncached run. These are one-off smoke checks, not the repository test suite. (E-065)
+- C-011 [grounding=session-test] The new cache test suite (tests/test_cache.py, agent-written) passes: 31 passed, and the full repository suite passes 328 passed / 1 skipped, with ruff check and ruff format --check clean, in the project working directory. This is a self-authored test run; it does not independently establish that the CLI flags, constructor API or cache semantics match the requirements beyond what those tests exercise. (E-060, E-062, E-063)
+- C-016 [grounding=agent-only] CLI smoke run of the committed candidate: `python -m vulture --cache --cache-dir /tmp/final /tmp/final` on a two-file package (a.py defining f, b.py importing a) reported the same finding (unused function 'g' in b.py, exit 3) on both the first and second run, and the cache dir contained cache.json, cache.json.bak and cache.json.meta. This is a one-off shell smoke check, not the repository test suite; it does not establish reuse of cached results or the other cache semantics. (E-062)
+- C-012 [grounding=self-check] vulture.cache.get_vulture_version() returns the installed distribution version via importlib.metadata when a vulture dist-info is on sys.path (observed 9.9.9 from a synthetic dist-info), and falls back to the package's own version (observed 2.15) when no distribution metadata is present; get_runtime_signature() returned a dict with keys cache_version, python_version and vulture_version. Checked only by a one-off shell script, not by the repository test suite. (E-058)
+- C-014 [grounding=agent-only] Documentation was updated for the caching feature: README gains a 'caches analysis results with `--cache`' feature bullet and a '## Caching' section describing `--cache`, `--cache-dir PATH`, `--cache-clear`, default `.vulture-cache/`, automatic invalidation on Python/Vulture/cache-format change, whitelist-change invalidation, silent missing cache, and a stderr report for corrupt/unreadable cache; CHANGELOG 'next (unreleased)' gains an entry for the three flags. Documentation only; it does not establish runtime behavior. (E-055, E-056, E-057)
+- C-023 [grounding=agent-only] [stated] The agent states that concurrent-safety relies on advisory locking with a fallback to atomic replacement without locking on non-`fcntl` platforms, and that K2 was re-checked on the final code with 6 processes on only one platform/interleaving. The non-`fcntl` fallback path is stated as untested. (no tool evidence)
+- C-022 [grounding=agent-only] [stated] The agent states that `importlib.metadata.version("vulture")` is called at signature time with a fallback to `vulture.version.__version__` when no distribution metadata exists, and that both paths were exercised in this checkout (which has no installed dist). This is the agent's stated implementation and self-check, not repository-test verification. (no tool evidence)
+- C-021 [grounding=agent-only] [stated] The agent states that `normalize_path` returns a string (lowercased on Windows) rather than a pathlib.Path, because JSON keys and `_cache_stats` need strings; the Windows branch was checked only by simulating `sys.platform == "win32"`. This is the agent's stated design choice, not independently verified. (no tool evidence)
+Evidence recorded: E-067; Steps since last reminder: 0.
