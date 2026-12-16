@@ -40,6 +40,36 @@ class BriefStatus:
     evidence_records: tuple[EvidenceRecord, ...] = ()
 
 
+def assessment_label(snapshot: ClaimSnapshot, identity: str) -> str:
+    """A lapsed verdict never counts as met. Keep missing assessments visible."""
+    row = snapshot.state.requirement_status.get(identity)
+    coverage = snapshot.state.requirement_coverage.get(identity)
+    if (row and row.expired) or (coverage and coverage.expired_ids and not coverage.assessed):
+        return "expired"
+    return row.status if row else "unassessed"
+
+
+def status_counts(snapshot: BriefStatus) -> str:
+    counts = {}
+    for identity, _ in snapshot.contracts:
+        label = assessment_label(snapshot.claim_snapshot, identity)
+        counts[label] = counts.get(label, 0) + 1
+    return " · ".join(f"{key} {value}" for key, value in counts.items()) or "No requirements"
+
+
+def status_report(snapshot: BriefStatus) -> str:
+    """Only send IDs, status labels and counts to the chat model, never raw evidence or goal text."""
+    items = [f"{key} {assessment_label(snapshot.claim_snapshot, key)}" for key, _ in snapshot.contracts]
+    return "\n".join(
+        [
+            f"Brief status · revision {snapshot.revision}",
+            status_counts(snapshot),
+            f"Active claims {snapshot.active_claims} · pending evidence {snapshot.pending_evidence} · queued observations {snapshot.queued_observations}",
+            *items,
+        ]
+    )
+
+
 def status_snapshot(runtime: ToolBrief) -> BriefStatus:
     """No ready/flush/restore/save: viewing cannot advance state or write artifacts."""
     gate = runtime.gate

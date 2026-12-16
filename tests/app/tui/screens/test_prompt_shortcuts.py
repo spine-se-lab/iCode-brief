@@ -881,3 +881,27 @@ async def test_a_quote_label_among_shortcut_arguments_stays_one_argument(
         )
         assert chat.chat_draft().sent_text() == "Use a formal tone for:\n> the meeting moved to noon"
         assert sent.texts == []
+
+
+@pytest.mark.parametrize("command", ["/brief-status", "/brief status"])
+async def test_brief_status_dispatches_before_the_brief_shortcut(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    """One Enter reaches the local action even when the Brief shortcut is installed."""
+    _global_shortcut("brief", "Inspect $1")
+    opened: list[str] = []
+
+    def record_status(_screen: MainScreen, arg: str) -> None:
+        opened.append(arg)
+
+    monkeypatch.setattr(MainScreen, "action_brief_status", record_status)
+    app = make_chrys_app(tmp_path / "state")
+    async with app.run_test(size=(120, 40)) as pilot:
+        main, chat, sent = await _ready(pilot, monkeypatch)
+        for other in ("/brief check R10", "/brief update brief", "/brief status extra"):
+            assert main._suggestions.resolve_typed_name(other).kind == "shortcut"
+        await _type(pilot, command)
+        await pilot.press("enter")
+        assert opened == [""]
+        assert chat.text == ""
+        assert sent.texts == []

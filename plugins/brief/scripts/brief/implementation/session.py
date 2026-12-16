@@ -116,6 +116,16 @@ _ASSESS_RULES = (
     "on the other. Use the baseline assertion after the first action, before the protected subject acts. "
     "Compare the literal initial value, the expected unchanged value and the observed assertion. "
     "A change from the baseline contradicts isolation even if a later action leaves that new value unchanged. "
+    "Copy observable as the exact source identifier from the quoted assertion. Do not describe it in prose. "
+    "A test may pass because its own assertion expects the forbidden side effect. In that case report "
+    "partial and identify the conflicting behavior. Compare only fixtures with the same dependencies. "
+    "Use isolation_windows as ordered quotations from passing tests, not as verdicts. Select the "
+    "window with an independent actor and an untouched protected subject. Map role IDs to the two "
+    "operations, not to the order of mentions in the requirement. Do not swap the actor and the protected "
+    "operation. Distinguish first activation of an explicit dependency from REPEATING an activation. "
+    "When the contract forbids repetition, a required dependency running once does not contradict an "
+    "independent fixture showing an unrelated subject unchanged. Verify non-repetition separately in "
+    "the already-active case. A protected-first case cannot replace the independent-first witness. "
     "Compare every supplied order, including sibling tests. A parent-first or already-active case "
     "only proves non-repetition. Choose the independent-first case and report a contradictory assertion "
     "even if another test passes. Include every prior activation of the protected subject in other_action. "
@@ -134,7 +144,11 @@ _ASSESS_RULES = (
     "expectation choosing the coupled reading leaves the public requirement partial. For other items omit this object.\n"
     "- met, for a repository_state item only: a cited command that just inspects the repository (git status, git "
     "log, git branch, ls) succeeded (exit code 0) and the end of its output shows that state after the last "
-    "change. For a request to commit all changes, a clean final working tree on the requested branch plus a "
+    "change. For repository state, check observations in evidence sequence order. After an amend, "
+    "never present the pre-amend commit as current. Use the latest HEAD and distinguish the committed "
+    "tree from index-only operations. If a required clean status is contradicted by later output, "
+    "request one read-only branch/HEAD/status check. "
+    "For a request to commit all changes, a clean final working tree on the requested branch plus a "
     "visible commit and evidence of the requested starting branch suffice. A complete file-by-file stat is needed "
     "only when the requirement names particular files. Leave scope_gap empty for repository_state; describe a "
     "missing repository fact in check. No test run is needed. A behaviour item is never met without a passing test run.\n"
@@ -233,7 +247,8 @@ def _test_sources(root, files, names, requirements):
             overlap = len(tokens(title) & terms)
             # Order excerpts for comparison only. Negation is not a passing observation.
             contrast = negative and re.search(r"\b(?:not|never|untouched|unchanged)\b", title, re.IGNORECASE)
-            return bool(contrast and overlap), overlap
+            # Generic negation plus one common verb must not hide a matching actor or subject.
+            return overlap, bool(contrast and overlap)
 
         ranked = sorted(candidates, key=relevance, reverse=True)
         matches = [title for title in ranked[:3] if terms & tokens(title)]
@@ -269,6 +284,50 @@ def _baseline_conflict(before: str, assertion: str, observable: str) -> str:
     return ""
 
 
+def _isolation_windows(sources: dict[str, dict[str, str]]) -> list[dict[str, str]]:
+    """Show ordered observations, not verdicts. The reviewer still binds the roles and checks dependencies."""
+    windows = []
+    for ref, tests in sources.items():
+        for title, source in tests.items():
+            code = " ".join(source.split())
+            # Two distinct receivers of the same operation, with a counter assertion between them.
+            for first in re.finditer(r"\b(?:await )?(\w+)\.(\w+)\(\)", code):
+                action, method = first[1], first[2]
+                if re.search(rf"\.\s*{method}\s*\(", code[: first.start()]):
+                    continue
+                after = code[first.end() :]
+                second = re.search(rf"\b(?:await )?(\w+)\.{method}\(\)", after)
+                if not second or second[1] == action or "[... omitted ...]" in code[: first.end() + second.end()]:
+                    continue
+                assertion = re.search(
+                    r"expect\((\w+)\)\.to(?:Be|Equal|HaveBeenCalledTimes)\(\d+\)", after[: second.start()]
+                )
+                if not assertion:
+                    continue
+                initial = re.search(rf"\b(?:let|var|const) {assertion[1]}\s*=\s*\d+\b", code[: first.start()])
+                baselines = re.findall(
+                    rf"expect\({re.escape(assertion[1])}\)\.to(?:HaveBeenCalledTimes|Be|Equal)\(\d+\)",
+                    code[: first.start()],
+                )
+                baseline = baselines[-1] if baselines else initial[0] if initial else ""
+                if baseline:
+                    windows.append(
+                        {
+                            "evidence": ref,
+                            "test": title,
+                            "baseline": baseline,
+                            "first_action": first[0],
+                            "assertion": assertion[0],
+                            "observable": assertion[1],
+                            "other_action": second[0],
+                        }
+                    )
+                    break
+            if len(windows) == 4:
+                return windows
+    return windows
+
+
 def _isolation_conflict(code: str, action: str, quote: str, observable: str, siblings) -> str:
     """Check the quoted order against the source even if the model omitted the earlier activation."""
     start = code.index(action)
@@ -285,6 +344,9 @@ def _isolation_conflict(code: str, action: str, quote: str, observable: str, sib
     for body in siblings:
         other = invocation.search(body)
         if not other or other[1] != receiver or "[... omitted ...]" in body[: other.start()]:
+            continue
+        # Equal variable names alone cannot transfer an observation from a dependency fixture.
+        if not first or body[: other.start()].strip() != code[: first.start()].strip():
             continue
         next_call = invocation.search(body, other.end())
         interim = body[other.end() : next_call.start() if next_call else None]
@@ -1071,8 +1133,13 @@ class BriefSession:
                     ref: evidence[ref].get("test_source_excerpts", {})
                     for claim in item["claims"]
                     for ref in claim["evidence"]
-                    if ref in evidence
+                    if ref in item["met_candidates"]["behaviour"] and ref in evidence
                 }
+                windows = _isolation_windows(probe_sources[item["id"]])
+                if windows:
+                    item["isolation_windows"] = windows
+
+        window_ids = {item["id"] for item in items if "isolation_windows" in item}
 
         def parse(reply) -> dict[str, RequirementStatus]:
             requirements_by_id = dict(requirements)
@@ -1095,6 +1162,7 @@ class BriefSession:
                         check = gap or "Identify and verify the unmet condition in the requirement."
                     elif gap and not blocks and status == "met":
                         why = f"{why[:155]} Advisory: {gap[:74]}"
+                diagnosis = ""
                 if entry["about"] == "behaviour" and identity in probe_sources:
                     probe = entry.get("isolation_observation") or {}
                     quote = " ".join(probe.get("assertion", "").split())
@@ -1115,15 +1183,22 @@ class BriefSession:
                     grounded_action = ""
                     grounded_observable = ""
                     witnessed = False
+                    after_both = False
                     conflict = ""
                     for ref in entry["evidence_refs"]:
                         code = " ".join(probe_sources[identity].get(ref, {}).get(title, "").split())
                         start = code.find(action)
                         observed = code.find(quote, start + len(action))
                         if action and start >= 0:
+                            # A quote after both operations cannot tell us which receiver should act first.
+                            after_both |= bool(later and quote and start < code.find(later) < observed)
                             grounded_action = action
                             observable = probe.get("observable", "")
-                            if quote and quote in code and observable in quote:
+                            # Resolve a descriptive model label only to a literal, uniquely quoted mock.
+                            mock = re.fullmatch(r"expect\((\w+)\)\.toHaveBeenCalledTimes\(\d+\)", quote)
+                            if mock and observable in {f"{mock[1]} call count", f"{mock[1]} calls"}:
+                                observable = mock[1]
+                            if quote and quote in code and observable and observable in quote:
                                 grounded_observable = observable
                         if (
                             action
@@ -1143,6 +1218,7 @@ class BriefSession:
                     if not (named and witnessed and probe.get("effect") == "unchanged"):
                         if status == "met":
                             status = "partial"
+                        diagnosis = "missing_isolation" if roles else ""
                         why = "The cited self-authored checks do not establish isolation with the other subject still in its initial state."
                         if not named:
                             first, other = "the independent subject", "the other subject"
@@ -1153,7 +1229,15 @@ class BriefSession:
                             f"Run only `{operation}`. Immediately assert the baseline still holds "
                             "before activating the other subject."
                         )
+                        if roles and not witnessed and (identity in window_ids or after_both):
+                            check = (
+                                "Separate an independent-first check from the already-active case. "
+                                f"Act only on {roles['actor']!r} and check the untouched subject before it acts. "
+                                "Do not confuse first use of a dependency with reactivation."
+                            )
                         if conflict:
+                            if roles and "must stay at" in conflict:
+                                diagnosis = "conflicting_evidence"
                             why = conflict
                             actor = roles["actor"] if roles else first
                             check = f"Start only the independent subject ({actor}). {conflict} A passing assertion for a changed value cannot prove isolation. Verify initial state, action order and implementation before retesting."
@@ -1166,6 +1250,7 @@ class BriefSession:
                     check=check,
                     evidence_refs=tuple(str(ref) for ref in entry["evidence_refs"]),
                     about=entry["about"],
+                    diagnosis=diagnosis,
                 )
             return records
 
@@ -1191,6 +1276,15 @@ class BriefSession:
         """Bounded, actionable checks; delivery and Claim wording cannot close them."""
         snapshot = self._current_claims()
         requirements = dict(requirement_entries(self.goals.snapshot()))
+        # A fresh assessment on the linked evidence takes precedence over historical
+        # questions (which remain available via contract_review).
+        actions = {
+            rid: row.guidance
+            for rid, row in snapshot.state.requirement_status.items()
+            if row.guidance
+            and rid in requirements
+            and (snapshot.state.requirement_coverage.get(rid) or RequirementCoverage()).assessed
+        }
         records = {c.id: c for c in snapshot.claims}
         active = {
             c.id: c
@@ -1198,7 +1292,9 @@ class BriefSession:
             if c.id in snapshot.state.active_ids and not c.needs_refresh and not c.superseded_by
         }
         checks = [
-            c for c in snapshot.state.requirement_checks if c.requirement_text == requirements.get(c.requirement_id)
+            c
+            for c in snapshot.state.requirement_checks
+            if c.requirement_id not in actions and c.requirement_text == requirements.get(c.requirement_id)
         ]
         # Resolutions are source-quoted by the existing maintenance call. Keep
         # the original open items so later candidate invalidation reopens them.
@@ -1333,7 +1429,8 @@ class BriefSession:
                 f"Claim replacement or another passing suite does not resolve it.{more}"
                 + (f" [{', '.join(dict.fromkeys(refs))}]" if refs else "")
             )
-        return tuple((specific + current_tensions + lines + historical_tensions)[:5])
+        current = [f"{rid}: {action}" for rid, action in actions.items()]
+        return tuple((current + specific + current_tensions + lines + historical_tensions)[:5])
 
     async def exploration_context(self, budget: int = 60_000, per_item: int = 8_000) -> str:
         """Recorded tool output so far, newest first within ``budget`` characters, for grounding a task contract."""

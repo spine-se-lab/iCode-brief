@@ -81,10 +81,26 @@ def _template_prefix() -> str:
     return body.removesuffix("$ARGUMENTS")
 
 
+@cache
+def _shortcut_prefixes() -> tuple[str, ...]:
+    """An existing installation may still have the previous shortcut without the status line."""
+    current = _template_prefix()
+    previous = re.sub(r"(?m)^- `status`.*\n", "", current)
+    return current, current.replace(" 或 `check status`", ""), previous
+
+
+def status_requested(text: str) -> bool:
+    """Match a complete user command, never a mention or an arbitrary prompt ending in status."""
+    command = text.strip()
+    return any(command in {prefix + "status", prefix + "check status"} for prefix in ("/brief ", *_shortcut_prefixes()))
+
+
 def task_input(text: str) -> str | None:
     """Unknown or edited prompts stay intact; only the exact shipped template is recognized."""
-    prefix = _template_prefix()
-    if not text.startswith(prefix):
+    if status_requested(text):
+        return None
+    prefix = next((item for item in _shortcut_prefixes() if text.startswith(item)), None)
+    if prefix is None:
         return text
     argument = text[len(prefix) :].strip()
     if re.fullmatch(r"update\s+goal(?:\s+(.*))?", argument, re.DOTALL):

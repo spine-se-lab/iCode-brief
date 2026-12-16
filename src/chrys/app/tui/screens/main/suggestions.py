@@ -168,6 +168,11 @@ def _prompt_row_value(shortcut: PromptShortcut) -> str:
     return f"/{shortcut.name}"
 
 
+def _local_command_text(text: str) -> str:
+    """Resolve only the status request locally, before the /brief shortcut expands."""
+    return "/brief-status" if text.split() == ["/brief", "status"] else text
+
+
 class SuggestionHandler:
     """Manages the suggestion list popup lifecycle for /, @, #, and $ triggers.
 
@@ -267,7 +272,7 @@ class SuggestionHandler:
 
     def dispatch_slash_command(self, text: str, *, draft: ChatDraft | None = None) -> bool:
         """Try to match and execute a slash command. Returns True if handled."""
-        slash = parse_slash_draft(text)
+        slash = parse_slash_draft(_local_command_text(text))
         if slash is None or not slash.name:
             return False
         name = slash.name
@@ -808,7 +813,7 @@ class SuggestionHandler:
         name that is no command or skill is ``pending``: acted on now, a
         shortcut would go to the model as plain text, unexpanded.
         """
-        slash = parse_slash_draft(text.strip())
+        slash = parse_slash_draft(_local_command_text(text.strip()))
         if slash is None or not slash.name:
             return TypedName("none")
         name, arguments = slash.name, slash.arguments

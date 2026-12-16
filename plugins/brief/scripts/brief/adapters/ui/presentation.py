@@ -10,6 +10,7 @@ from ...implementation.briefing.render import attention_lines, claim_legend, cla
 from ...implementation.claims.models import ClaimSnapshot
 from ...implementation.task_contract.extraction import requirement_entries
 
+from .commands import assessment_label
 from .details import DetailEntry
 
 
@@ -94,11 +95,21 @@ def brief_entries(goal, claims, evidence):
         for identity, content in contracts:
             if not identity.startswith(prefix):
                 continue
+            label = assessment_label(claims, identity)
+            assessment = state.requirement_status.get(identity)
             item = coverage.get(identity)
             refs = item.claim_ids if item else ()
             body = Text().append("Requirement" if prefix == "R" else "Constraint", style="bold")
             body.append("\n  " + content + "\n\n", style="none").append("Associated Claims", style="bold")
             body.append("\n  " + (", ".join(refs) or "No related claims recorded"))
+            body.append("\n\nStatus", style="bold").append(f"  {label}")
+            if assessment:
+                if assessment.evidence_refs:
+                    body.append("\n" + ", ".join(assessment.evidence_refs))
+                if assessment.why:
+                    body.append("\n" + assessment.why)
+                if label != "expired" and assessment.guidance:
+                    body.append("\n\nNext check", style="bold").append("\n" + assessment.guidance)
             original = contract_details[identity]
             if original.evidence_refs:
                 body.append("\n").append("Evidence:", style="bold")
@@ -109,7 +120,7 @@ def brief_entries(goal, claims, evidence):
                 related_tensions = [line for line in tensions if identity in re.findall(r"\b[RK]\d+\b", line)]
                 if related_tensions:
                     body.append("\n\n").append("Tensions", style="bold").append("\n" + "\n".join(related_tensions))
-            summary = content + (f" [{', '.join(refs)}]" if refs else "")
+            summary = f"[{label}] {content}" + (f" [{', '.join(refs)}]" if refs else "")
             entries.append(
                 _entry(identity, identity, summary, body, "" if refs else coverage_summary(item, compact=True), refs)
             )

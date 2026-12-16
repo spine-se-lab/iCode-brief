@@ -157,6 +157,25 @@ class RequirementStatus:
     claim_ids: tuple[str, ...] = ()
     expired: bool = False
     about: str = "behaviour"
+    diagnosis: str = ""
+
+    @property
+    def guidance(self) -> str:
+        """One current instruction for inspection, refresh and review. Never revive expired support."""
+        if self.expired or self.status == "met":
+            return ""
+        if self.diagnosis in {"conflicting_evidence", "missing_isolation"}:
+            return (
+                f"{self.check} Separate independence from non-repetition. Reuse already-active and "
+                "explicit dependency checks only for those cases. Inspect the production code now. "
+                "Use one discriminating regression: give the actor its own work with NO dependency on "
+                "the protected subject. Activate only the actor. Assert its work ran AND the unrelated "
+                "subject remains at its initial value. If an existing test asserts the opposite, correct "
+                "that expectation against the contract. If this check fails, edit the implementation "
+                "that selects or activates unrelated work, preserve required dependencies, then rerun "
+                "the same check. Do not finish with a test-only change that blesses the observed behavior."
+            )
+        return self.check
 
 
 @dataclass(frozen=True, slots=True)
@@ -602,6 +621,7 @@ def _parse_requirement_status(raw: object) -> dict[str, RequirementStatus]:
                 evidence_refs=_strings(row.get("evidence_refs")),
                 claim_ids=_strings(row.get("claim_ids")),
                 expired=row.get("expired") is True,
+                diagnosis=_text(row.get("diagnosis"))[:40],
                 about=about if (about := _text(row.get("about"))) in REQUIREMENT_SUBJECTS else "behaviour",
             )
     return result

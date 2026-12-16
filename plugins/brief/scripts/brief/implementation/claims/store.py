@@ -1902,15 +1902,51 @@ def _claims_staled_by_changes(
     return stale
 
 
-def _could_change_test_candidate(change: EvidenceRecord, repo_path: str) -> bool:
-    """Known writes outside the candidate do not invalidate every test run.
+_INDEX_FILE = r"\.git/index(?:\.[\w-]+|\d+)?"
+_INDEX_WRITE = re.compile(
+    rf"(?:cp {_INDEX_FILE} {_INDEX_FILE}|rm -f {_INDEX_FILE}|ln -s index(?:\.[\w-]+|\d+) \.git/index"
+    r"|git reset --mixed HEAD(?:\s*>/dev/null)?)"
+)
+_INDEX_READ = re.compile(
+    rf"(?:ls -[la]+ (?:{_INDEX_FILE}\*?)(?: {_INDEX_FILE})*(?: 2>&1)?|sha1sum {_INDEX_FILE}"
+    r"|git ls-files|git status --porcelain(?:=v1)?|wc -l|head -\d+|sleep \d+|echo '[\w :.-]+')"
+)
 
-    Keep opaque writes, unknown paths and any repository change conservative;
-    explicit external test inputs are handled by path intersection above.
+
+def _only_index_changes(change: EvidenceRecord, repo_path: str) -> bool:
+    """Exempt only fully accounted-for index maintenance from broad test invalidation.
+
+    Keep the original change for direct path dependencies and repository checks.
+    A path alone cannot rule out a checkout, a hard reset or a second write.
+    """
+    if change.tool_kind != KIND_SHELL or not repo_path or not change.working_dir or change.opaque_write:
+        return False
+    if _normalized_path(change.working_dir, repo_path) != _normalized_path(repo_path, ""):
+        return False
+    paths = (*change.files, *change.creation_candidates, *change.deleted_files)
+    if not paths or not all(re.fullmatch(_INDEX_FILE, path) for path in paths):
+        return False
+    # Match complete segments, not arbitrary prefixes. No expansion, alternate
+    # redirections, chains with unknown commands, or workspace destinations.
+    command = change.action_input.strip()
+    if "\n" in command or "\r" in command:
+        return False
+    parts = re.split(r"\s*(?:&&|;|\|)\s*", command)
+    return any(_INDEX_WRITE.fullmatch(p) for p in parts) and all(
+        _INDEX_WRITE.fullmatch(p) or _INDEX_READ.fullmatch(p) for p in parts
+    )
+
+
+def _could_change_test_candidate(change: EvidenceRecord, repo_path: str) -> bool:
+    """Only proven index operations and known writes outside the tree escape broad invalidation.
+
+    Path intersections still invalidate tests that directly depend on those files.
     """
     paths = _unique((*change.files, *change.creation_candidates, *change.deleted_files))
     if not repo_path or change.opaque_write or not paths:
         return True
+    if _only_index_changes(change, repo_path):
+        return False
     command = change.action_input or change.target
     for path in paths:
         if "$" in path:

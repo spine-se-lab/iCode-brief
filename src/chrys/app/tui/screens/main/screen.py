@@ -220,6 +220,11 @@ logger = logging.getLogger(__name__)
 type StartupRestore = Literal["restored", "declined", "failed"] | Error
 """Startup restore result; ``declined`` means the user chose no folder for a session whose folder is gone."""
 
+_BRIEF_UNAVAILABLE = msg(
+    "tui.brief.unavailable", fallback="No Brief is available for this session. Enable Brief and send a task first."
+)
+_BRIEF_USAGE = msg("tui.brief.usage", fallback="Use /brief-status or /brief status.")
+_BRIEF_ERROR = msg("tui.brief.error", fallback="Could not read the Brief for this session.")
 _BYPASS_STARTUP_WARNING = msg(
     "tui.startup.approval.bypass",
     fallback="Approval mode is bypass. Tool calls will run without asking for approval.",
@@ -1031,7 +1036,53 @@ class MainScreen(RightClickScreenCopyMixin, Screen):
                 start_index=start_index,
             ),
             warn=self._warn_slash_command,
+            open_brief_status=self.action_brief_status,
         )
+
+    def action_brief_status(self, arg: str) -> None:
+        """Open the loaded extension's read-only dialog for this session only."""
+        import sys
+        from importlib import import_module
+
+        if arg.strip():
+            self._warn_slash_command(_BRIEF_USAGE.bind())
+            return
+        provider = self._services.engine_provider
+        engine = provider() if provider is not None else None
+        plugin = sys.modules.get("_chrys_extension_brief")
+        if (
+            engine is None
+            or plugin is None
+            or not engine.session_dir
+            or not engine.agent_profile
+            or "brief" not in engine.agent_profile.extensions
+            or (self.chat_session_id and self.chat_session_id != engine.session_id)
+        ):
+            self._warn_slash_command(_BRIEF_UNAVAILABLE.bind())
+            return
+        directory = engine.session_dir / "extension-data" / "brief"
+        try:
+            sessions = import_module(f"{plugin.__name__}.scripts.brief.adapters.session.tool_session")
+            runtime = sessions.command_session(directory, engine.session_id)
+            if runtime is None:
+                # A restored chat may have no attached turn. Read only its checkpoint.
+                if not (directory / "session.json").is_file():
+                    self._warn_slash_command(_BRIEF_UNAVAILABLE.bind())
+                    return
+                runtime = sessions.ToolBrief(directory, directory, session_id=engine.session_id)
+                runtime.artifacts = sessions.Artifacts()
+                runtime.gate = sessions.BriefGate(
+                    model=None,
+                    artifacts=runtime.artifacts,
+                    directory=directory,
+                    cwd=directory,
+                    session_id=engine.session_id,
+                    phase="icode",
+                )
+                runtime.gate.bind()
+            plugin._show_status(runtime)
+        except ImportError, AttributeError, OSError, ValueError, RuntimeError, KeyError, TypeError:
+            self._warn_slash_command(_BRIEF_ERROR.bind())
 
     def action_btw(self, question: str) -> None:
         """Ask a side question, or reopen this session's completed questions."""

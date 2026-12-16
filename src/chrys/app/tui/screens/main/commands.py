@@ -145,6 +145,9 @@ _DESCRIPTION_RUNTIME = msg(
     "tui.commands.description.runtime",
     fallback="Show active model, tools, skills, and files",
 )
+_DESCRIPTION_BRIEF_STATUS = msg(
+    "tui.commands.description.brief_status", fallback="View Brief status and history (/brief status)"
+)
 _DESCRIPTION_USAGE = msg(
     "tui.commands.description.usage",
     fallback="Show token usage and speed across all sessions",
@@ -569,6 +572,7 @@ class SlashCommandActionPort(Protocol):
     def reload_settings(self) -> None: ...
     def runtime_details(self) -> None: ...
     def usage(self) -> None: ...
+    def brief_status(self, arg: str) -> None: ...
     def open_settings(self, tab: str) -> None: ...
     def show_man_pages(self, pages: list[ManPageSpec], *, start_index: int = 0) -> None: ...
     def notify_warning(
@@ -622,6 +626,7 @@ class SlashCommandActions:
     show_manual_pages: Callable[[list[ManPageSpec], int], None]
     warn: Callable[[MessageRef | str, MessageRef | str, float | None], None]
     run_workspace_command: Callable[[str], None] = lambda _arg: None
+    open_brief_status: Callable[[str], None] = lambda _arg: None
     is_workspace_assigned: Callable[[], bool] = lambda: False
     list_workspace_choices: Callable[[str], list[tuple[str, str]]] = lambda _action: []
     refresh_workspace_choices: Callable[[str], None] = lambda _action: None
@@ -735,6 +740,9 @@ class SlashCommandActions:
 
     def usage(self) -> None:
         self.show_usage()
+
+    def brief_status(self, arg: str) -> None:
+        self.open_brief_status(arg)
 
     def open_settings(self, tab: str) -> None:
         self.configure_settings(tab)
@@ -1219,6 +1227,13 @@ class MainSlashCommandRegistry:
                 aliases=["details"],
                 allow_while_running=True,
                 man_page=_MAN_RUNTIME_BODY.bind(),
+            ),
+            SlashCommandDef(
+                "brief-status",
+                _DESCRIPTION_BRIEF_STATUS.bind(),
+                action=actions.brief_status,
+                allow_while_running=True,
+                synopsis="/brief-status",
             ),
             SlashCommandDef(
                 "usage",

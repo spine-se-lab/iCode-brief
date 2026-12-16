@@ -5579,6 +5579,25 @@ msgstr "切换视图"
 msgid "tui.binding.trajectory"
 msgstr "轨迹"
 
+#. English: Could not read the Brief for this session.
+#. chrys-meta={"fingerprint":"09715eb5fedab8a6fe991342537de0b633a449dd49cae5a321e3c19f0233ab5f","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/screen.py
+msgid "tui.brief.error"
+msgstr "无法读取当前会话的 Brief。"
+
+#. English: No Brief is available for this session. Enable Brief and send a
+#. task first.
+#. chrys-meta={"fingerprint":"503a3e426a376c6a962044ad60683809b966c440f244788d3162f3c813a9ad33","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/screen.py
+msgid "tui.brief.unavailable"
+msgstr "当前会话没有可查看的 Brief，请启用 Brief 并先发送一个任务。"
+
+#. English: Use /brief-status or /brief status.
+#. chrys-meta={"fingerprint":"1fab00624bf71e6c89409dc01f2f34fd4a9de898148dedc5edcaada6bb561965","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/screen.py
+msgid "tui.brief.usage"
+msgstr "请使用 /brief-status 或 /brief status。"
+
 #. English: Answer
 #. chrys-meta={"fingerprint":"4a0af57df1047a39b77bfcd4c6c440fd72a7bd4fe7633d6b27867ce1a315e7dc","multiline":false,"placeholders":[]}
 #: src/chrys/app/tui/widgets/btw.py
@@ -6333,6 +6352,12 @@ msgstr "管理智能体配置"
 #: src/chrys/app/tui/screens/main/commands.py
 msgid "tui.commands.description.approval"
 msgstr "切换审批模式：manual → auto → bypass"
+
+#. English: View Brief status and history (/brief status)
+#. chrys-meta={"fingerprint":"ce5d9a9a32732e80866048efee39237502f739db569d4c08a44d7459eddd0773","multiline":false,"placeholders":[]}
+#: src/chrys/app/tui/screens/main/commands.py
+msgid "tui.commands.description.brief_status"
+msgstr "查看 Brief 状态和历史（/brief status）"
 
 #. English: Ask a side question without changing the main task
 #. chrys-meta={"fingerprint":"a4bd6b9c446277437e73faadd25d474ce39e9efc76e2d7fe80c58d5decb4141e","multiline":false,"placeholders":[]}

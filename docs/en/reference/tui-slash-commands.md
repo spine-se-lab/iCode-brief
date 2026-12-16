@@ -28,7 +28,7 @@ Use `/man` to view help for built-in slash commands:
 
 The table below lists all built-in slash commands in iCode.
 
-While the agent is running, most commands appear dimmed in the `/` list and show a warning if you press **Enter**. Only `/btw`, `/copy`, `/diff`, `/approval`, `/models`, `/agents`, `/runtime`, `/usage`, `/help`, and `/man` remain available.
+While the agent is running, most commands appear dimmed in the `/` list and show a warning if you press **Enter**. Only `/btw`, `/copy`, `/diff`, `/approval`, `/models`, `/agents`, `/brief-status`, `/runtime`, `/usage`, `/help`, and `/man` remain available.
 
 Notation:
 
@@ -65,6 +65,7 @@ Notation:
 | `/buddy [command]` | — | Manage your Buddy companion. Only `hatch` is available before hatching. | No argument: press **Space** or **Enter** to list commands.<br>`hatch`: hatch a new companion.<br>`info`: show companion info.<br>`pet`: interact and generate a reply.<br>`mute`: toggle notifications.<br>`name <new-name>`: rename to `new-name`. |
 | `/agents [target]` | `/agent`<br>`/config` | Open the agent configuration dialog. See [Open the agent configuration window](../guides/configuration/agents.md#open-the-agent-configuration-window). | No argument: press **Space** or **Enter** to list tabs.<br>`target`: open a specific tab (`basic`, `instructions`, `tools`, `sub-agents`, `skills`, `mcp`, `memory`, `compaction`).<br>Aliases: `subagents` -> `sub-agents`, `skill` -> `skills`. |
 | `/reload` | — | When idle with the theme editor closed, reload settings, agent and model profiles, [hooks](../guides/extensions/hooks.md#apply-edits-with-reload), memory files, skills, [themes](themes.md), and [shortcuts](../guides/extensions/shortcuts.md), and [reconnect MCP servers](../guides/extensions/mcp.md#reconnect-with-reload). | — |
+| `/brief-status` | `/brief status` | Open the read-only Brief dialog for this session. Press **Esc** to return to chat. No message is sent. | — |
 | `/runtime` | `/details` | Open the "Runtime Details" dialog to inspect the current model profile and model ID, built-in tools by kind, context tools, sub-agent tools, MCP tools by server, prompt shortcuts and skills by source, loaded hooks, and preconfigured memory files. | — |
 | `/usage` | — | Open the token usage window showing totals, trends, and speed across sessions. See [Check token usage and speed](../guides/daily-use/sessions.md#check-token-usage-and-speed). | — |
 | `/settings [tab]` | — | Open the settings dialog. See [Configure iCode settings](../guides/configuration/settings.md#settings-dialog). | `tab`: open a specific tab (`general`, `models`, `safety`, `sessions`, `tools`, `notifications`). Omit and press **Space** or **Enter** to list tabs. |
