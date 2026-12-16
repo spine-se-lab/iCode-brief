@@ -216,6 +216,7 @@ def test_manual_pages_render_english_byte_identically_and_translate_at_display(
         "  /agents       - Manage agent configs\n"
         "  /reload       - Reload settings, profiles, memory, skills, hooks, MCP servers, themes and prompt shortcuts\n"
         "  /runtime      - Show active model, tools, skills, and files\n"
+        "  /brief-status - View Brief status and history (/brief status)\n"
         "  /usage        - Show token usage and speed across all sessions\n"
         "  /settings     - Open the Settings panel\n"
         "  /workflow     - Open Workflow mode and select a workflow\n"
@@ -258,6 +259,7 @@ def test_manual_pages_render_english_byte_identically_and_translate_at_display(
     localized_new = ManPageDialog(pages, start_index=start_index)._render_page(new_page)
     assert "可用命令" in localized_index
     assert "  /new          - 开始新会话" in localized_index
+    assert "  /brief-status - 查看 Brief 状态和历史" in localized_index
     assert "开始一个全新的 iCode 会话。" in localized_new
 
 
