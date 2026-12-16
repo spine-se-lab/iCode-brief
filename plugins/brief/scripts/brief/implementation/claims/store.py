@@ -1181,6 +1181,94 @@ class ClaimStore:
                 raise
             return self._snapshot
 
+    async def resolve_obsolete_deactivations(self) -> bool:
+        """Retire impossible requests after reassessment, without accepting the rejected replacement."""
+        async with self._lock:
+            previous = self._snapshot
+            state = previous.state
+            if state.last_maintenance_error != "partial_delta":
+                return False
+            rows = list(state.maintenance_rejections)
+            for index, row in enumerate(rows):
+                if row.get("resolved_revision") or row.get("operation") != "deactivate":
+                    continue
+                if successor := self._verified_successor(row):
+                    rows[index] = dict(
+                        row, resolution="obsolete_after_expiry", resolved_revision=state.revision, resolved_by=successor
+                    )
+            if tuple(rows) == state.maintenance_rejections:
+                return False
+            pending = any(not row.get("resolved_revision") for row in rows)
+            updated = replace(
+                state,
+                maintenance_rejections=tuple(rows),
+                last_maintenance_ok=not pending,
+                last_maintenance_error="partial_delta" if pending else "",
+            )
+            self._snapshot = replace(previous, state=updated)
+            try:
+                await self._persist_audit()
+            except OSError:
+                self._snapshot = previous
+                raise
+            return True
+
+    def _verified_successor(self, row: dict) -> str:
+        """Only an independently superseded proposal can close a stale repository retirement."""
+        state = self._snapshot.state
+        payload = row.get("payload")
+        if (
+            not isinstance(payload, dict)
+            or payload.get("reason_kind") != "state_changed"
+            or "no_eligible_newer_observation;" not in row.get("reason", "")
+            or not 0 < row.get("revision", 0) < state.revision
+        ):
+            return ""
+        old = self._claims_by_id.get(payload.get("id"))
+        if not old or not old.needs_refresh or old.id in state.active_ids or old.kind != "observation":
+            return ""
+        if any(old.id in claim.supporting_claim_ids for claim in self.active_claims()):
+            return ""
+        target = payload.get("superseded_by")
+        proposed = self._claims_by_id.get(row.get("new_claim_bindings", {}).get(target, target))
+        current = self._claims_by_id.get(proposed.superseded_by) if proposed else None
+        if (
+            not current
+            or current.id not in state.active_ids
+            or current.kind != "observation"
+            or current.needs_refresh
+            or current.conflicts_with
+            or current.assumes_external_provision
+        ):
+            return ""
+        # Require every lost link to have a standing assessment on the same later observation.
+        affected = [key for key, links in state.requirement_coverage.items() if old.id in links.expired_ids]
+        if not affected:
+            return ""
+        shared = set(current.evidence_refs)
+        for key in affected:
+            status = state.requirement_status.get(key)
+            if (
+                state.requirement_coverage[key].assessed != "met"
+                or not status
+                or status.about != "repository_state"
+                or current.id not in status.claim_ids
+            ):
+                return ""
+            shared.intersection_update(status.evidence_refs)
+        rejected_refs = payload.get("evidence_refs", ())
+        prior = tuple(item for ref in rejected_refs if (item := self._evidence_lookup(ref)) is not None)
+        cutoff = max((parse_evidence_id(ref) or 0 for ref in (*old.evidence_refs, *rejected_refs)), default=0)
+        for ref in shared:
+            read = self._evidence_lookup(ref)
+            if (
+                read
+                and cutoff < read.sequence <= state.processed_evidence_seq
+                and _confirmed_commit(read, prior, current.statement)
+            ):
+                return current.id
+        return ""
+
     async def record_requirement_status(self, proposed: dict[str, RequirementStatus]) -> dict[str, str]:
         """Record the assessed statuses that hold on the current links; returns those accepted.
 
@@ -1599,6 +1687,36 @@ def _repository_observation(item: EvidenceRecord) -> bool:
         and item.kind == "observation"
         and item.tool_kind == "shell"
         and item.action_class in {"read", "search", "safe"}
+    )
+
+
+def _confirmed_commit(item: EvidenceRecord, prior: tuple[EvidenceRecord, ...], statement: str) -> bool:
+    """Corroborate a later assessed commit with a clean status and log in the same checkout."""
+    if not _repository_observation(item) or not item.working_dir:
+        return False
+    # Use the existing short-status check first. Long status is corroboration only:
+    # it must never authorize the original change or establish a requirement status.
+    if _git_replacement(item, prior, statement):
+        return True
+    command = item.action_input or item.target
+    if not re.search(r"(?:^|[;&])\s*git (?:--no-pager )?log --oneline(?: -\d+)?\s*(?:[;&]|$)", command):
+        return False
+    if not re.search(r"(?:^|[;&])\s*git status\s*$", command):
+        return False
+    status = re.search(r"(?m)^On branch (\S+)\nnothing to commit, working tree clean$", item.excerpt)
+    head = re.search(r"(?m)^([0-9a-f]{7,40})\b", item.excerpt)
+    if not status or not head:
+        return False
+    branch = re.escape(status[1])
+    return bool(
+        re.search(rf"(?<![\w./-]){branch}(?![\w/-])", statement)
+        and re.search(rf"\b{head[1]}[0-9a-f]*\b", statement)
+        and any(
+            _repository_observation(old)
+            and old.working_dir == item.working_dir
+            and re.search(rf"(?m)^On branch {branch}$", old.excerpt)
+            for old in prior
+        )
     )
 
 

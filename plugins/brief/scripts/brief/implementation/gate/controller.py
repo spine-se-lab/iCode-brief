@@ -855,9 +855,18 @@ class BriefGate:
                 "by_rule": requirement_count - sum(bool(status) for status in standing)
             }
             state = session.claims.snapshot().state
+            pending_steps = sum(item.sequence > state.processed_evidence_seq for item in session.evidence.snapshot())
+            if (
+                error == "partial_delta"
+                and not pending_steps
+                and not closing.get("error")
+                and await session.claims.resolve_obsolete_deactivations()
+            ):
+                state = session.claims.snapshot().state
+                error = session.maintenance_status().error
+                self.queue_brief(session)
             latest = self.latest_brief()
             failures = outcome["failure_review"]
-            pending_steps = sum(item.sequence > state.processed_evidence_seq for item in session.evidence.snapshot())
             priority = list(session.review_checks())
             # The full guidance is given once per turn; a later review of the turn refers back to it.
             first = not self.state()[STATE].get("guidance_shown")

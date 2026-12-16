@@ -1,4 +1,4 @@
-# Brief 0081 · iCode 目录扩展
+# Brief 0082 · iCode 目录扩展
 
 适配 iCode 0.39.0 的 main 快照 `f2edd1df`。直接使用 Python 扩展加载器，无需修改宿主、安装额外的 Brief 包或注册 TUI 命令。部分实现仍引用 iCode 内部 Python 类型，升级 iCode 后请重新验证。
 
@@ -19,6 +19,7 @@
 - 0079：上一版 Brief 显示已满足、这一版不再满足的需求，会在 Brief 开头列出，并按原因合并，例如“R1–R17 之前由 E-028 支持，E-034 改动了某个测试文件后需要重新验证”，同时给出可一次恢复它们的测试文件。原因相同或依赖同一条 Claim 的需求共用一次 `inspect_brief`，不再逐条提示。整套测试命令后面接了 `git add` 等命令时，仍按套件运行处理，测试名可从同一文件此前的单独运行中取回。
 - 插件目录：`icode.plugin.yaml` 和 `tools/`、`hooks/`、`contexts/`、`runtime/`、`model/`、`ui/` 六个扩展点配置在顶层；`hooks/` 里同时有工具钩子（after_tool、on_tool_result）和模型钩子（before_model、after_model），`runtime/` 对应 iCode 的 `@extension.runtime`。代码在 `scripts/brief/` 下，其中 `adapters/` 对接 iCode，`implementation/` 是不依赖 iCode 的核心。
 - 0081：名称统一为 brief，逻辑不变。扩展目录由 `extensions/compass/` 改为 `extensions/brief/`，Agent 的 `extensions` 列表里写 `brief`；四个工具改名为 `inspect_brief`、`update_brief_requirements`、`update_brief`、`review_brief`；配置文件由 `compass.json` 改为 `brief.json`，数据目录由 `extension-data/compass/` 改为 `extension-data/brief/`。从旧版升级时删除旧的 `extensions/compass/`，并按新名字改 Agent 配置、配置文件名和 `maintenance-profile.txt` 的位置。旧会话在 `extension-data/compass/` 下的记录不会被读取，Brief 从空开始。
+- 0082：最终复核会核对因缺少更新观察而被拒的仓库状态停用请求。如果旧结论已经过期、无活动依赖，原替代提案又被后续结论替代，所有受影响的仓库要求都已用更新的同目录、同分支提交和干净工作区证据确认，复核会将旧请求标为已失效并保留原拒绝记录。其余未解决操作仍会阻止复核完成。
 - `review_ready` 表示复核已生成。请同时看 `assessment` 和 `open_items`，有 `partial` 或 `unverified` 时仍要处理。提交后可用 `git status --short --branch && git log --oneline -1` 确认同仓库、同分支、干净工作区和提交号。行为需求仍需测试。
 - 独立版没有旧版的 `/brief` 面板和命令。可对包含 `extension-data/` 的会话目录执行以下只读查询。输出包含 Brief、需求状态、待处理观察数和延期标记，请按会话内容保护。
 
@@ -29,6 +30,8 @@ uv run python -I ~/.chrys/extensions/brief/status.py /absolute/path/to/session
 停用时取消勾选并重启。会话下的 `extension-data/brief/` 和用户模型配置均可保留。
 
 ## English
+
+In 0082, final review can retire an obsolete repository-state deactivation rejected for lack of a newer observation. The old claim must have expired without active dependents. A later successor must independently support every affected repository requirement with current evidence of a clean checkout and commit in the same directory and on the same branch. The original rejection remains in the audit history. Other unresolved operations still block review.
 
 Tested against iCode 0.39.0 at `f2edd1df`. Extract the ZIP into `~/.chrys/extensions/` (Windows `%APPDATA%/chrys/extensions/`) so that `brief/__init__.py` sits directly below that directory. Install trusted code only. Avoid duplicate Python entry points or files named brief. Restart iCode and enable brief under the agent's Tools → Extensions. Recheck compatibility after host upgrades because some internal Python types are still used.
 
