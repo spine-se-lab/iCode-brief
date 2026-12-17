@@ -115,6 +115,9 @@ class ClaimRecord:
     assumes_external_provision: bool = False
     # Host-owned freshness flag; never a model judgment about truth.
     needs_refresh: bool = False
+    dependency_files: tuple[str, ...] = ()
+    # After partial invalidation, a historical shared check is usable only for its surviving links.
+    current_for: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,8 +146,8 @@ REQUIREMENT_SUBJECTS: Final[tuple[str, ...]] = ("behaviour", "repository_state")
 class RequirementStatus:
     """A model's assessment of one requirement, validated by the host when it was recorded.
 
-    It stands only while the requirement is linked to exactly ``claim_ids``, the active Claims it
-    was assessed on: a Claim that expires, or a newly linked one, expires the record for good.
+    It stands while its cited support remains current and uncontradicted. New links alone
+    do not revoke it. An open check may be assessed again without dropping its old status.
     A later assessment writes a new record; an expired one is never revived. ``about`` is what the
     model said the requirement describes: code behaviour, which only a passing test run settles,
     or the state of the repository (a branch, a commit, a file), which a command inspecting it settles.
@@ -157,6 +160,28 @@ class RequirementStatus:
     claim_ids: tuple[str, ...] = ()
     expired: bool = False
     about: str = "behaviour"
+    diagnosis: str = ""
+    needs_assessment: bool = False
+    test_files: tuple[str, ...] = ()
+    test_names: tuple[str, ...] = ()
+
+    @property
+    def guidance(self) -> str:
+        """One current instruction for inspection, refresh and review. Never revive expired support."""
+        if self.expired or self.status == "met":
+            return ""
+        if self.diagnosis in {"conflicting_evidence", "missing_isolation"}:
+            return (
+                f"{self.check} Separate independence from non-repetition. Reuse already-active and "
+                "explicit dependency checks only for those cases. Inspect the production code now. "
+                "Use one discriminating regression: give the actor its own work with NO dependency on "
+                "the protected subject. Activate only the actor. Assert its work ran AND the unrelated "
+                "subject remains at its initial value. If an existing test asserts the opposite, correct "
+                "that expectation against the contract. If this check fails, edit the implementation "
+                "that selects or activates unrelated work, preserve required dependencies, then rerun "
+                "the same check. Do not finish with a test-only change that blesses the observed behavior."
+            )
+        return self.check
 
 
 @dataclass(frozen=True, slots=True)
@@ -442,7 +467,12 @@ def serialize_claims(snapshot: ClaimSnapshot) -> dict[str, object]:
             },
             "requirement_status": {
                 requirement_id: asdict(record)
-                | {"evidence_refs": list(record.evidence_refs), "claim_ids": list(record.claim_ids)}
+                | {
+                    "evidence_refs": list(record.evidence_refs),
+                    "claim_ids": list(record.claim_ids),
+                    "test_files": list(record.test_files),
+                    "test_names": list(record.test_names),
+                }
                 for requirement_id, record in snapshot.state.requirement_status.items()
             },
             "weak_requirement_since": dict(snapshot.state.weak_requirement_since),
@@ -469,6 +499,8 @@ def serialize_claim(record: ClaimRecord) -> dict[str, object]:
         "superseded_by": record.superseded_by,
         "assumes_external_provision": record.assumes_external_provision,
         "needs_refresh": record.needs_refresh,
+        "dependency_files": list(record.dependency_files),
+        "current_for": list(record.current_for),
     }
 
 
@@ -502,6 +534,8 @@ def _parse_record(raw: object) -> ClaimRecord | None:
         created_step=_nonnegative_int(raw.get("created_step")),
         grounding=grounding,  # type: ignore[arg-type]
         evidence_refs=evidence_refs,
+        dependency_files=_strings(raw.get("dependency_files")),
+        current_for=_strings(raw.get("current_for")),
         supporting_claim_ids=supporting,
         conflicts_with=conflicts,
         evidence_digest=_text(raw.get("evidence_digest"))[:MAX_CLAIM_DIGEST_LENGTH],
@@ -602,6 +636,10 @@ def _parse_requirement_status(raw: object) -> dict[str, RequirementStatus]:
                 evidence_refs=_strings(row.get("evidence_refs")),
                 claim_ids=_strings(row.get("claim_ids")),
                 expired=row.get("expired") is True,
+                needs_assessment=row.get("needs_assessment") is True,
+                test_files=_strings(row.get("test_files")),
+                test_names=_strings(row.get("test_names")),
+                diagnosis=_text(row.get("diagnosis"))[:40],
                 about=about if (about := _text(row.get("about"))) in REQUIREMENT_SUBJECTS else "behaviour",
             )
     return result

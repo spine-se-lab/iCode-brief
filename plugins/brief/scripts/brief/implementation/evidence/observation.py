@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from dataclasses import dataclass, field, replace
 
 from .actions import (
@@ -115,6 +116,8 @@ async def _record(tracker, observation: ToolObservation):
         phase=observation.phase,
         invocation_id=observation.invocation_id,
         tool_call_id=observation.tool_call_id,
+        edited_test=_edited_assertion(args) if kind == "change" and tool_name == "edit_file" else "",
+        added_test_case=kind == "change" and tool_name == "edit_file" and _added_case(args),
         action_input=observation.action_input
         or (command if tool_kind == "shell" else json.dumps(args, ensure_ascii=False, default=str)),
         step=observation.step,
@@ -130,6 +133,59 @@ async def _record(tracker, observation: ToolObservation):
         raw_result=result,
     )
     return items
+
+
+def _edited_assertion(args: dict) -> str:
+    """Only a single literal expectation changed inside a named test. Unknown edits stay broad."""
+    before, after = args.get("old_string"), args.get("new_string")
+    if args.get("replace_all") or not isinstance(before, str) or not isinstance(after, str):
+        return ""
+    old, new = before.strip().splitlines(), after.strip().splitlines()
+    if len(old) < 3 or len(old) != len(new):
+        return ""
+    title = re.fullmatch(r"""(?:it|test)\(\s*['"]([^'"\n]{1,120})['"],\s*(?:async\s*)?\(\)\s*=>\s*\{""", old[0])
+    changes = [(i, x, y) for i, (x, y) in enumerate(zip(old, new, strict=True)) if x != y]
+    if not title or len(changes) != 1:
+        return ""
+    index, left, right = changes[0]
+    literal = r"(\s*expect\([\w.]+\)\.toBe\()(?:true|false|null|\d+)(\);?)"
+    match = re.fullmatch(literal, left)
+    other = re.fullmatch(literal, right)
+    if not match or not other or match.groups() != other.groups():
+        return ""
+    depth = 1
+    for line in old[1:index]:
+        if re.search(r"\b(?:it|test|describe|beforeEach|afterEach|beforeAll|afterAll)\s*\(|[\x60]|/\*|\*/", line):
+            return ""
+        for ch in line:
+            depth += (ch == "{") - (ch == "}")
+            if depth < 1:
+                return ""
+    return title[1] if depth == 1 else ""
+
+
+def _added_case(args: dict) -> bool:
+    """Recognize one extra standalone Jest case before the input is truncated for storage."""
+    before, after = args.get("old_string"), args.get("new_string")
+    if not isinstance(before, str) or not isinstance(after, str) or not before.strip() or args.get("replace_all"):
+        return False
+    header = r"""(?:it|test)\(\s*['"][^'"\n]+['"],\s*(?:async\s*)?\(\)\s*=>\s*\{"""
+    if not re.fullmatch(header, before.strip()) or not after.endswith(before):
+        return False
+    extra = after[: -len(before)].strip()
+    lines = extra.splitlines()
+    if len(lines) < 3 or not re.fullmatch(header, lines[0]) or lines[-1].strip() not in {"})", "});"}:
+        return False
+    # Reject edits that close the new callback early, include other cases or install shared hooks.
+    depth = 1
+    for line in lines[1:-1]:
+        if re.search(r"\b(?:it|test|describe|beforeEach|beforeAll|afterEach|afterAll|jest\.mock)\s*\(", line):
+            return False
+        for char in line:
+            depth += (char == "{") - (char == "}")
+            if depth < 1:
+                return False
+    return depth == 1
 
 
 async def _git_dirty_paths(cwd: str) -> frozenset[str]:

@@ -12,7 +12,7 @@ from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import Button, OptionList, Static
 
-from .commands import BriefStatus
+from .commands import BriefStatus, status_counts
 from chrys.app.tui.binding_display import CLOSE_BINDING, localized_binding
 from chrys.app.tui.screens.dialogs.base import BaseDialog
 from chrys.app.tui.util.source_text import sanitize_source_text
@@ -24,9 +24,7 @@ from .presentation import brief_entries, section_legend
 from .zones import BriefZones, ZoneSpec
 
 _TITLE = msg("brief.status.title", fallback="Brief status")
-_READ_ONLY = msg(
-    "brief.status.read_only", fallback="Read-only snapshot · Viewing does not call a model or deliver a Brief."
-)
+_READ_ONLY = msg("brief.status.read_only", fallback="Read-only snapshot · No maintenance or Brief delivery.")
 _EMPTY = msg("brief.status.empty", fallback="No records yet.")
 _MAINTAIN = msg("brief.status.maintain", fallback="Update Brief")
 _PREVIEW = msg("brief.status.preview", fallback="Brief & History")
@@ -160,7 +158,7 @@ class BriefStatusDialog(BaseDialog[None]):
         s = self.snapshot
         self.query_one("#brief-summary", DetailLauncher).update(
             literal(
-                f"{s.phase} · Unprocessed evidence: {s.pending_evidence} · Queued observations: {s.queued_observations} · Revision: {s.revision}"
+                f"{status_counts(s)}\n{s.phase} · Unprocessed evidence: {s.pending_evidence} · Queued observations: {s.queued_observations} · Revision: {s.revision}"
             )
         )
         self.query_one("#brief-maintain", Button).disabled = self.on_maintain is None or s.phase == "busy"

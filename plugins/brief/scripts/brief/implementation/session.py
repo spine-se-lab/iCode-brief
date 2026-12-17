@@ -29,7 +29,7 @@ from .briefing.render import (
 from .claims.inspection import ClaimInspector
 from .claims.maintenance import ClaimMaintenance, closing_has_work
 from .claims.models import RequirementCoverage, RequirementStatus, evidence_id, statement_excerpt
-from .claims.store import ClaimDelta, ClaimStore, status_holds
+from .claims.store import ClaimDelta, ClaimStore, complete_file_pass, status_holds
 from .conversation.statements import StatementBuffer
 from .events import BriefUpdated, ClaimsUpdated, EvidenceUpdated, GoalUpdated, MaintenanceStatusUpdated
 from .evidence.actions import _test_invocations, is_test_attempt, is_test_command
@@ -79,6 +79,13 @@ _OPEN_CHECK = {
 _ASSESS_ITEMS = 40
 _ASSESS_TIMEOUT_SECONDS = 90
 _ASSESS_RULES = (
+    "For renewed runs, inspect the actual assertions, including checks nested in a differently named test. "
+    "Previous verdicts and test names are search hints only. Match the current evidence to each condition. "
+    "Decide every requirement independently. A Claim is reusable context, never a verdict. Reuse the same "
+    "test run for multiple items only when the specific assertions cover each item. A suite total is insufficient. "
+    "In test_files return the exact files of the checks supporting THIS item from verified_test_files, or [] "
+    "when unknown. In test_names list all exact supporting titles from the cited run's tests for this item, "
+    "or [] if none. Never infer the reverse order of operations. "
     "You give the final status of each requirement of a coding task, for the agent's final review. 'evidence' lists "
     "each recorded Evidence once: kind, test or check class, exit code, command, the end of its output and, for a "
     "test run, 'tests': the names of the tests it ran ('tests_from' says whether they were read from its output or "
@@ -116,6 +123,16 @@ _ASSESS_RULES = (
     "on the other. Use the baseline assertion after the first action, before the protected subject acts. "
     "Compare the literal initial value, the expected unchanged value and the observed assertion. "
     "A change from the baseline contradicts isolation even if a later action leaves that new value unchanged. "
+    "Copy observable as the exact source identifier from the quoted assertion. Do not describe it in prose. "
+    "A test may pass because its own assertion expects the forbidden side effect. In that case report "
+    "partial and identify the conflicting behavior. Compare only fixtures with the same dependencies. "
+    "Use isolation_windows as ordered quotations from passing tests, not as verdicts. Select the "
+    "window with an independent actor and an untouched protected subject. Map role IDs to the two "
+    "operations, not to the order of mentions in the requirement. Do not swap the actor and the protected "
+    "operation. Distinguish first activation of an explicit dependency from REPEATING an activation. "
+    "When the contract forbids repetition, a required dependency running once does not contradict an "
+    "independent fixture showing an unrelated subject unchanged. Verify non-repetition separately in "
+    "the already-active case. A protected-first case cannot replace the independent-first witness. "
     "Compare every supplied order, including sibling tests. A parent-first or already-active case "
     "only proves non-repetition. Choose the independent-first case and report a contradictory assertion "
     "even if another test passes. Include every prior activation of the protected subject in other_action. "
@@ -132,9 +149,13 @@ _ASSESS_RULES = (
     "expects an effect to have happened, say changed, even when a later action does not repeat the effect. "
     "Use unknown if the necessary order or intermediate observation is missing. An unconfirmed self-authored "
     "expectation choosing the coupled reading leaves the public requirement partial. For other items omit this object.\n"
-    "- met, for a repository_state item only: a cited command that just inspects the repository (git status, git "
+    "- met, for a repository_state item only: a cited inspection, including the final status and log after a successful commit in the same command, (git status, git "
     "log, git branch, ls) succeeded (exit code 0) and the end of its output shows that state after the last "
-    "change. For a request to commit all changes, a clean final working tree on the requested branch plus a "
+    "change. For repository state, check observations in evidence sequence order. After an amend, "
+    "never present the pre-amend commit as current. Use the latest HEAD and distinguish the committed "
+    "tree from index-only operations. If a required clean status is contradicted by later output, "
+    "request one read-only branch/HEAD/status check. "
+    "For a request to commit all changes, a clean final working tree on the requested branch plus a "
     "visible commit and evidence of the requested starting branch suffice. A complete file-by-file stat is needed "
     "only when the requirement names particular files. Leave scope_gap empty for repository_state; describe a "
     "missing repository fact in check. No test run is needed. A behaviour item is never met without a passing test run.\n"
@@ -181,7 +202,7 @@ def _defined_tests(root: str, files) -> list[str]:
     return list(dict.fromkeys(names))
 
 
-def _test_sources(root, files, names, requirements):
+def _test_sources(root, files, names, requirements, *, limit=8):
     """Bounded context for interpreting self-authored test names, never independent execution evidence."""
     if not root or not files or not names:
         return {}
@@ -233,14 +254,15 @@ def _test_sources(root, files, names, requirements):
             overlap = len(tokens(title) & terms)
             # Order excerpts for comparison only. Negation is not a passing observation.
             contrast = negative and re.search(r"\b(?:not|never|untouched|unchanged)\b", title, re.IGNORECASE)
-            return bool(contrast and overlap), overlap
+            # Generic negation plus one common verb must not hide a matching actor or subject.
+            return overlap, bool(contrast and overlap)
 
         ranked = sorted(candidates, key=relevance, reverse=True)
         matches = [title for title in ranked[:3] if terms & tokens(title)]
         if _isolation_roles(requirement):
             for title in matches:
                 selected[title] = candidates[title]
-                if len(selected) == 8:
+                if len(selected) == limit:
                     return selected
         else:
             ranked_matches.append(matches)
@@ -249,8 +271,13 @@ def _test_sources(root, files, names, requirements):
             if rank < len(matches):
                 title = matches[rank]
                 selected[title] = candidates[title]
-                if len(selected) == 8:
+                if len(selected) == limit:
                     return selected
+    if limit > 8:
+        for title, body in candidates.items():
+            if len(selected) >= limit:
+                break
+            selected[title] = body
     return selected
 
 
@@ -269,6 +296,50 @@ def _baseline_conflict(before: str, assertion: str, observable: str) -> str:
     return ""
 
 
+def _isolation_windows(sources: dict[str, dict[str, str]]) -> list[dict[str, str]]:
+    """Show ordered observations, not verdicts. The reviewer still binds the roles and checks dependencies."""
+    windows = []
+    for ref, tests in sources.items():
+        for title, source in tests.items():
+            code = " ".join(source.split())
+            # Two distinct receivers of the same operation, with a counter assertion between them.
+            for first in re.finditer(r"\b(?:await )?(\w+)\.(\w+)\(\)", code):
+                action, method = first[1], first[2]
+                if re.search(rf"\.\s*{method}\s*\(", code[: first.start()]):
+                    continue
+                after = code[first.end() :]
+                second = re.search(rf"\b(?:await )?(\w+)\.{method}\(\)", after)
+                if not second or second[1] == action or "[... omitted ...]" in code[: first.end() + second.end()]:
+                    continue
+                assertion = re.search(
+                    r"expect\((\w+)\)\.to(?:Be|Equal|HaveBeenCalledTimes)\(\d+\)", after[: second.start()]
+                )
+                if not assertion:
+                    continue
+                initial = re.search(rf"\b(?:let|var|const) {assertion[1]}\s*=\s*\d+\b", code[: first.start()])
+                baselines = re.findall(
+                    rf"expect\({re.escape(assertion[1])}\)\.to(?:HaveBeenCalledTimes|Be|Equal)\(\d+\)",
+                    code[: first.start()],
+                )
+                baseline = baselines[-1] if baselines else initial[0] if initial else ""
+                if baseline:
+                    windows.append(
+                        {
+                            "evidence": ref,
+                            "test": title,
+                            "baseline": baseline,
+                            "first_action": first[0],
+                            "assertion": assertion[0],
+                            "observable": assertion[1],
+                            "other_action": second[0],
+                        }
+                    )
+                    break
+            if len(windows) == 4:
+                return windows
+    return windows
+
+
 def _isolation_conflict(code: str, action: str, quote: str, observable: str, siblings) -> str:
     """Check the quoted order against the source even if the model omitted the earlier activation."""
     start = code.index(action)
@@ -285,6 +356,9 @@ def _isolation_conflict(code: str, action: str, quote: str, observable: str, sib
     for body in siblings:
         other = invocation.search(body)
         if not other or other[1] != receiver or "[... omitted ...]" in body[: other.start()]:
+            continue
+        # Equal variable names alone cannot transfer an observation from a dependency fixture.
+        if not first or body[: other.start()].strip() != code[: first.start()].strip():
             continue
         next_call = invocation.search(body, other.end())
         interim = body[other.end() : next_call.start() if next_call else None]
@@ -357,6 +431,8 @@ _ASSESS_SCHEMA = {
                     "status": {"type": "string", "enum": ["met", "partial", "unverified"]},
                     "why": {"type": "string", "maxLength": 240},
                     "check": {"type": "string", "maxLength": 240},
+                    "test_names": {"type": "array", "items": {"type": "string"}},
+                    "test_files": {"type": "array", "items": {"type": "string"}},
                     "evidence_refs": {"type": "array", "items": {"type": "string", "pattern": r"^E-\d{3,}$"}},
                 },
             },
@@ -545,6 +621,7 @@ class BriefSession:
         self.goals = GoalTracker()
         self.evidence = EvidenceTracker(artifacts=artifacts)
         self.claims = ClaimStore(artifacts=artifacts)
+        self.claims.reassess_reruns = self._assess_reruns
         self.evidence.set_session_dir(directory)
         self.claims.set_session_dir(directory)
         self._trigger = MaintenanceTriggerState(
@@ -812,10 +889,19 @@ class BriefSession:
             break
         return {}
 
+    def needs_assessment(self, identity: str) -> bool:
+        state = self.claims.snapshot().state
+        status = state.requirement_status.get(identity)
+        return not (state.requirement_coverage.get(identity) or RequirementCoverage()).assessed or bool(
+            status and status.needs_assessment
+        )
+
     def assessment_focus(self) -> frozenset[str]:
         """A repository-test marker can disappear before an expired verdict is renewed."""
         statuses = self._current_claims().state.requirement_status
-        return frozenset(self.open_markers()).union(key for key, row in statuses.items() if row.expired)
+        return frozenset(self.open_markers()).union(
+            key for key, row in statuses.items() if row.expired or row.needs_assessment
+        )
 
     def closing_focus(self) -> tuple[str, ...]:
         """Requirements and constraints the Brief still marks ! or ?."""
@@ -844,7 +930,7 @@ class BriefSession:
             repeat=repeat,
         )
 
-    async def _assessment_evidence(self, refs, items) -> dict[str, dict]:
+    async def _assessment_evidence(self, refs, items, *, renewal=False) -> dict[str, dict]:
         """What the assessment is shown of each cited Evidence; a test run comes with the names of its tests.
 
         The names come from the run's saved output, else from the test files it ran, else, for a run that
@@ -928,24 +1014,51 @@ class BriefSession:
                             break
                         if old.sequence >= record.sequence or old.kind != "test" or old.exit_code != 0:
                             continue
-                        if len(old.files) != 1 or old.files[0] not in passed or old.files[0] in changed_after:
+                        matched = [path for path in old.files if path in passed and path not in changed_after]
+                        if len(matched) != 1:
                             continue
                         reads += 1
                         prior = await self.evidence.recorded_output(old)
                         titles = _test_names(_PASSED_TEST_RE, prior)
-                        if not titles or not re.search(r"(?m)^PASS\s+" + re.escape(old.files[0]) + r"(?:\s|$)", prior):
+                        if not re.search(r"(?m)^PASS\s+" + re.escape(matched[0]) + r"(?:\s|$)", prior):
                             continue
-                        definitions = await asyncio.to_thread(_defined_tests, self._repo_path(), old.files)
-                        if set(titles) != set(definitions) or len(names) + len(titles) > int(count[1]):
+                        definitions = await asyncio.to_thread(_defined_tests, self._repo_path(), matched)
+                        if (
+                            not titles
+                            and len(old.files) == 1
+                            and complete_file_pass(old)
+                            and complete_file_pass(record)
+                        ):
+                            # A silent single-file run supplies the count. The later suite must
+                            # explicitly pass the same file without intervening edits.
+                            total = re.search(r"(?m)^Tests:\s+(\d+) passed,", prior)
+                            if (
+                                total
+                                and len(definitions) == int(total[1])
+                                and not any(
+                                    item.kind == "change" and old.sequence < item.sequence < record.sequence
+                                    for item in records.values()
+                                )
+                            ):
+                                titles = definitions
+                        if not titles or set(titles) != set(definitions) or len(names) + len(titles) > int(count[1]):
                             continue
-                        files.extend(old.files)
+                        if not names:
+                            files = []
+                        files.extend(matched)
                         names.extend(titles)
-                        passed.remove(old.files[0])
-                        entry.setdefault("named_runs", {})[old.files[0]] = evidence_id(old.sequence)
+                        passed.remove(matched[0])
+                        entry.setdefault("named_runs", {})[matched[0]] = evidence_id(old.sequence)
                     if names:
-                        source = "current suite PASS by file; names from earlier output matched to current definitions"
+                        source = "current suite PASS by file; prior output or complete file count matched to current definitions"
+                if names and record.exit_code == 0:
+                    entry["verified_test_files"] = [
+                        path for path in dict.fromkeys(files) if re.search(r"test|spec", Path(path).name, re.IGNORECASE)
+                    ]
                 if names and scopes and record.exit_code == 0:
-                    excerpts = await asyncio.to_thread(_test_sources, self._repo_path(), files, names, scopes)
+                    excerpts = await asyncio.to_thread(
+                        _test_sources, self._repo_path(), files, names, scopes, limit=16 if renewal else 8
+                    )
                     if excerpts:
                         entry["test_source_excerpts"] = excerpts
                         matches = [
@@ -963,13 +1076,40 @@ class BriefSession:
             shown[ref] = entry
         return shown
 
+    async def _assess_reruns(self, staged: ClaimStore, keys: frozenset[str]) -> None:
+        # Never use observations beyond the transaction or publish a verdict across another edit.
+        end = staged.snapshot().state.processed_evidence_seq
+        if any(row.sequence > end for row in self.evidence.snapshot()):
+            return
+        # Include already linked repository checks from this same window. A verified
+        # workspace observation can settle a repository requirement, never a code claim.
+        state = staged.snapshot().state
+        start = self.claims.snapshot().state.processed_evidence_seq
+        claims = {c.id: c for c in staged.snapshot().claims}
+        observed = {
+            evidence_id(row.sequence)
+            for row in self.evidence.snapshot()
+            if row.sequence > start and row.kind == "observation" and row.exit_code == 0 and row.outcome == "ok"
+        }
+        repo_checks = frozenset(
+            key
+            for key, record in state.requirement_status.items()
+            if record.expired
+            and record.about == "repository_state"
+            and any(
+                observed.intersection(claims[cid].evidence_refs)
+                for cid in state.requirement_coverage.get(key, RequirementCoverage()).claim_ids
+            )
+        )
+        await self.assess_requirements(recheck=keys | repo_checks, staged=staged)
+
     async def assess_requirements(
-        self, *, linked_only: bool = False, recheck: frozenset[str] = frozenset()
+        self, *, linked_only: bool = False, recheck: frozenset[str] = frozenset(), staged: ClaimStore | None = None
     ) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
         """Assess the marked requirements that have no standing status, and record the statuses that hold.
 
-        A standing status is only revisited on explicit refresh after inspection of an open check.
-        Automatic windows assess only lapsed links. One small model call over the other marked requirements'
+        An open status can be revisited after inspection or new scoped evidence.
+        A valid met status survives additional positive evidence. One small model call over the other marked requirements'
         Claims and Evidence; it changes no Claim, link or level. The ledger accepts a status only
         when the Evidence it cites belongs to the requirement's current linked Claims, and ``met``
         only on a passing test run; otherwise the earlier marker stays. Returns (statuses accepted
@@ -978,20 +1118,21 @@ class BriefSession:
         leaves out requirements with no linked Claim: no status can hold on them, and only a review
         has a reader for the reason the model would give.
         """
-        snapshot = self.claims.snapshot_for_review(frozenset(), repo_path=self._repo_path())
+        store = staged or self.claims
+        snapshot = store.snapshot_for_review(frozenset(), repo_path=self._repo_path())
         coverage = snapshot.state.requirement_coverage
-        open_now = self.assessment_focus()
+        open_now = recheck if staged else self.assessment_focus()
         requirements = [
             row
             for row in requirement_entries(self.goals.snapshot())
             if row[0] in open_now
-            and (row[0] in recheck if recheck else not (coverage.get(row[0]) or RequirementCoverage()).assessed)
+            and (row[0] in recheck if recheck else self.needs_assessment(row[0]))
             and (not linked_only or (coverage.get(row[0]) or RequirementCoverage()).claim_ids)
         ]
         proposed: dict[str, RequirementStatus] = {}
 
         def result(accepted):
-            state = self._current_claims().state
+            state = (store.snapshot() if staged else self._current_claims()).state
             records = proposed | {
                 identity: record
                 for identity, record in state.requirement_status.items()
@@ -1009,13 +1150,18 @@ class BriefSession:
         claims = {claim.id: claim for claim in snapshot.claims}
         allowed: dict[str, set[str]] = {}
         items = []
+        current_refs = {}
         for identity, content in requirements[:_ASSESS_ITEMS]:
             linked = [
                 claims[ref] for ref in (coverage.get(identity) or RequirementCoverage()).claim_ids if ref in claims
             ]
             previous = snapshot.state.requirement_status.get(identity)
-            linked = linked[-4:]
-            allowed[identity] = {ref for claim in linked for ref in claim.evidence_refs}
+            # Preserve the strongest checks even if several later statements repeat a design.
+            linked = sorted(linked, key=lambda c: bool(c.evidence_refs))[-4:]
+            for claim in linked:
+                if claim.id not in current_refs:
+                    current_refs[claim.id] = store.assessment_refs(claim, self._repo_path())[-4:]
+            allowed[identity] = {ref for claim in linked for ref in current_refs[claim.id]}
             items.append(
                 {
                     "id": identity,
@@ -1027,13 +1173,19 @@ class BriefSession:
                         else {}
                     ),
                     "claims": [
-                        {"statement": statement_excerpt(claim.statement, 220), "evidence": claim.evidence_refs[-4:]}
+                        {
+                            "statement": statement_excerpt(claim.statement, 220),
+                            "id": claim.id,
+                            "evidence": current_refs[claim.id],
+                        }
                         for claim in linked
                     ],
                 }
             )
         evidence = await self._assessment_evidence(
-            {ref for item in items for claim in item["claims"] for ref in claim["evidence"]}, items
+            {ref for item in items for claim in item["claims"] for ref in claim["evidence"]},
+            items,
+            renewal=staged is not None,
         )
 
         # For explicit independence claims supported only by self-authored runs, a name
@@ -1071,8 +1223,13 @@ class BriefSession:
                     ref: evidence[ref].get("test_source_excerpts", {})
                     for claim in item["claims"]
                     for ref in claim["evidence"]
-                    if ref in evidence
+                    if ref in item["met_candidates"]["behaviour"] and ref in evidence
                 }
+                windows = _isolation_windows(probe_sources[item["id"]])
+                if windows:
+                    item["isolation_windows"] = windows
+
+        window_ids = {item["id"] for item in items if "isolation_windows" in item}
 
         def parse(reply) -> dict[str, RequirementStatus]:
             requirements_by_id = dict(requirements)
@@ -1095,6 +1252,7 @@ class BriefSession:
                         check = gap or "Identify and verify the unmet condition in the requirement."
                     elif gap and not blocks and status == "met":
                         why = f"{why[:155]} Advisory: {gap[:74]}"
+                diagnosis = ""
                 if entry["about"] == "behaviour" and identity in probe_sources:
                     probe = entry.get("isolation_observation") or {}
                     quote = " ".join(probe.get("assertion", "").split())
@@ -1115,15 +1273,22 @@ class BriefSession:
                     grounded_action = ""
                     grounded_observable = ""
                     witnessed = False
+                    after_both = False
                     conflict = ""
                     for ref in entry["evidence_refs"]:
                         code = " ".join(probe_sources[identity].get(ref, {}).get(title, "").split())
                         start = code.find(action)
                         observed = code.find(quote, start + len(action))
                         if action and start >= 0:
+                            # A quote after both operations cannot tell us which receiver should act first.
+                            after_both |= bool(later and quote and start < code.find(later) < observed)
                             grounded_action = action
                             observable = probe.get("observable", "")
-                            if quote and quote in code and observable in quote:
+                            # Resolve a descriptive model label only to a literal, uniquely quoted mock.
+                            mock = re.fullmatch(r"expect\((\w+)\)\.toHaveBeenCalledTimes\(\d+\)", quote)
+                            if mock and observable in {f"{mock[1]} call count", f"{mock[1]} calls"}:
+                                observable = mock[1]
+                            if quote and quote in code and observable and observable in quote:
                                 grounded_observable = observable
                         if (
                             action
@@ -1135,6 +1300,15 @@ class BriefSession:
                             and grounded_observable in quote
                             and (not later or code.find(later) > observed)
                         ):
+                            receiver = re.search(r"\b(\w+)\.\w+\s*\(", action)
+                            if roles and receiver:
+                                receiver_name = rf"\b{re.escape(receiver[1])}\b"
+                                if re.search(receiver_name, roles["protected"], re.IGNORECASE) and not re.search(
+                                    receiver_name, roles["actor"], re.IGNORECASE
+                                ):
+                                    # Starting the protected subject is not evidence of an unwanted side effect.
+                                    after_both = True
+                                    break
                             conflict = _isolation_conflict(
                                 code, action, quote, grounded_observable, probe_sources[identity][ref].values()
                             )
@@ -1143,6 +1317,7 @@ class BriefSession:
                     if not (named and witnessed and probe.get("effect") == "unchanged"):
                         if status == "met":
                             status = "partial"
+                        diagnosis = "missing_isolation" if roles else ""
                         why = "The cited self-authored checks do not establish isolation with the other subject still in its initial state."
                         if not named:
                             first, other = "the independent subject", "the other subject"
@@ -1153,19 +1328,81 @@ class BriefSession:
                             f"Run only `{operation}`. Immediately assert the baseline still holds "
                             "before activating the other subject."
                         )
+                        if roles and not witnessed and (identity in window_ids or after_both):
+                            check = (
+                                "Separate an independent-first check from the already-active case. "
+                                f"Act only on {roles['actor']!r} and check the untouched subject before it acts. "
+                                "Do not confuse first use of a dependency with reactivation."
+                            )
                         if conflict:
+                            if roles and "must stay at" in conflict:
+                                diagnosis = "conflicting_evidence"
                             why = conflict
                             actor = roles["actor"] if roles else first
                             check = f"Start only the independent subject ({actor}). {conflict} A passing assertion for a changed value cannot prove isolation. Verify initial state, action order and implementation before retesting."
                         if witnessed and not named and probe.get("effect") == "unchanged":
                             why = "The assertion is present, but its subjects were not mapped to the requirement."
                             check = "Match the recorded actions and assertion to the actor and protected subject before rerunning."
+                proposed_files = entry.get("test_files") or []
+                verified_files = {
+                    path
+                    for ref in entry["evidence_refs"]
+                    if ref in allowed[identity]
+                    for path in evidence.get(ref, {}).get("verified_test_files", ())
+                }
+                scoped = (
+                    tuple(proposed_files)
+                    if isinstance(proposed_files, list)
+                    and all(isinstance(p, str) and p in verified_files for p in proposed_files)
+                    else ()
+                )
+                names = entry.get("test_names") or []
+                verified_names = {
+                    name for ref in entry["evidence_refs"] for name in evidence.get(ref, {}).get("tests", ())
+                }
+                scoped_names = (
+                    tuple(names)
+                    if isinstance(names, list) and all(isinstance(n, str) and n in verified_names for n in names)
+                    else ()
+                )
+                if staged and entry["about"] != snapshot.state.requirement_status[identity].about:
+                    continue
+                if staged and status == "met" and entry["about"] == "behaviour" and (not scoped or not scoped_names):
+                    # A new observation of the same file is a candidate, never implicit proof.
+                    status = "partial"
+                    why = "A current named passing check and its test file are required to renew this verdict."
+                    check = "Inspect the rerun and identify the exact test file and passing case."
+                if (
+                    status == "met"
+                    and entry["about"] == "behaviour"
+                    and not scoped_names
+                    and any(
+                        ref in allowed[identity]
+                        and evidence.get(ref, {}).get("kind") == "test"
+                        and sum(
+                            any(
+                                cid in row.claim_ids
+                                for cid in coverage[identity].claim_ids
+                                if ref in current_refs.get(cid, ())
+                            )
+                            for row in coverage.values()
+                        )
+                        > 1
+                        for ref in entry["evidence_refs"]
+                    )
+                ):
+                    status = "partial"
+                    why = "No specific passing case was identified for this requirement in the shared run."
+                    check = "Inspect the relevant test and its result before closing this requirement."
                 records[identity] = RequirementStatus(
+                    test_files=scoped,
+                    test_names=scoped_names,
                     status=status,
                     why=why,
                     check=check,
                     evidence_refs=tuple(str(ref) for ref in entry["evidence_refs"]),
                     about=entry["about"],
+                    diagnosis=diagnosis,
                 )
             return records
 
@@ -1185,12 +1422,28 @@ class BriefSession:
             )
         except ModelCallError:
             return result({})  # the earlier markers and the ledger's own reasons stand in
-        return result(await self.claims.record_requirement_status(proposed))
+        if staged and any(row.sequence > snapshot.state.processed_evidence_seq for row in self.evidence.snapshot()):
+            return result({})
+        return result(
+            await store.record_requirement_status(
+                {key: row for key, row in proposed.items() if set(row.evidence_refs) <= allowed[key]},
+                verified_files={key: tuple(value.get("verified_test_files", ())) for key, value in evidence.items()},
+            )
+        )
 
     def review_checks(self) -> tuple[str, ...]:
         """Bounded, actionable checks; delivery and Claim wording cannot close them."""
         snapshot = self._current_claims()
         requirements = dict(requirement_entries(self.goals.snapshot()))
+        # A fresh assessment on the linked evidence takes precedence over historical
+        # questions (which remain available via contract_review).
+        actions = {
+            rid: row.guidance
+            for rid, row in snapshot.state.requirement_status.items()
+            if row.guidance
+            and rid in requirements
+            and (snapshot.state.requirement_coverage.get(rid) or RequirementCoverage()).assessed
+        }
         records = {c.id: c for c in snapshot.claims}
         active = {
             c.id: c
@@ -1198,7 +1451,9 @@ class BriefSession:
             if c.id in snapshot.state.active_ids and not c.needs_refresh and not c.superseded_by
         }
         checks = [
-            c for c in snapshot.state.requirement_checks if c.requirement_text == requirements.get(c.requirement_id)
+            c
+            for c in snapshot.state.requirement_checks
+            if c.requirement_id not in actions and c.requirement_text == requirements.get(c.requirement_id)
         ]
         # Resolutions are source-quoted by the existing maintenance call. Keep
         # the original open items so later candidate invalidation reopens them.
@@ -1333,7 +1588,8 @@ class BriefSession:
                 f"Claim replacement or another passing suite does not resolve it.{more}"
                 + (f" [{', '.join(dict.fromkeys(refs))}]" if refs else "")
             )
-        return tuple((specific + current_tensions + lines + historical_tensions)[:5])
+        current = [f"{rid}: {action}" for rid, action in actions.items()]
+        return tuple((current + specific + current_tensions + lines + historical_tensions)[:5])
 
     async def exploration_context(self, budget: int = 60_000, per_item: int = 8_000) -> str:
         """Recorded tool output so far, newest first within ``budget`` characters, for grounding a task contract."""

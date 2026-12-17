@@ -311,6 +311,9 @@ class ClaimInspector:
             basis = " on a repository-state check" if status.about == "repository_state" else ""
             lines.append(f"Assessed status: {status.status} [{state}]{basis}{cited}. {status.why}".rstrip())
         if coverage.assessed != "met" and (status or coverage.expired_ids or coverage.claim_ids):
+            guided = status and coverage.assessed and status.diagnosis and status.guidance
+            if guided:
+                lines.append(f"Current action ({status.diagnosis}): {guided}")
             candidates = inspection_candidates(content, status, self._evidence.snapshot())
             if status and status.expired:
                 lines.append(
@@ -360,7 +363,11 @@ class ClaimInspector:
                 lines.extend(
                     f"- {evidence_id(item.sequence)}: {item.target[:140]} → {item.excerpt[:220]}" for item in candidates
                 )
-            if status and status.check:
+            if guided:
+                lines.append(
+                    "Use the current action above. Historical claims and passing test names are not instructions."
+                )
+            elif status and status.check:
                 qualifier = (
                     "Previous check (reconfirm its scope)"
                     if status.expired
@@ -372,11 +379,11 @@ class ClaimInspector:
                         "Compare the initial value, required unchanged value and observed assertion immediately after the first action. "
                         "If the assertion expects a change, fix the conflict before rerunning. A later equal value proves only non-repetition."
                     )
-            if candidates:
+            if not guided and candidates:
                 lines.append(
                     "If the recorded output already answers the check, call update_brief() to link it now. Do not repeat the command. If it covers only part, verify just the missing condition."
                 )
-            else:
+            elif not guided:
                 lines.append(
                     "Run the missing check on the current code, then call update_brief() with the result recorded."
                 )

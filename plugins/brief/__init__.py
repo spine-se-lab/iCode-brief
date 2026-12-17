@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import sys
 
 from chrys.extensions import (
+    ContextUpdate,
     Extension,
     ModelReply,
     ModelRequest,
@@ -15,6 +17,7 @@ from chrys.extensions import (
     ToolResult,
     TurnContext,
     UserInput,
+    withdraw,
 )
 from chrys.foundation.config.settings_store import load_settings
 from chrys.foundation.platform import get_platform
@@ -25,7 +28,7 @@ from chrys.service.profiles.models.resolver import resolve_selectable_profile
 from chrys.service.profiles.models.schema import ModelProfile
 
 from .scripts.brief import extension as declarations
-from .scripts.brief.adapters.context import brief_tools, task_input
+from .scripts.brief.adapters.context import brief_tools, status_requested, task_input
 from .scripts.brief.adapters.hooks.capture import after_model
 from .scripts.brief.adapters.hooks.delivery import before_model
 from .scripts.brief.adapters.hooks.tool_calls import confirm_tool_result, observe_execution
@@ -123,11 +126,50 @@ async def start(ctx: ToolContext):
     return runtime
 
 
+def _show_status(runtime: ToolBrief) -> None:
+    """Use the active Textual app only inside an explicit, session-bound user request."""
+    if "textual.app" not in sys.modules:
+        return
+    from textual.app import active_app
+
+    app = active_app.get(None)
+    if app is None:
+        return
+    from chrys.app.tui.app import ChrysApp
+
+    if not isinstance(app, ChrysApp) or not app.is_running:
+        return
+    engine = app.engine
+    directory = engine.session_dir
+    if (
+        not directory
+        or engine.session_id != runtime.session_id
+        or runtime.directory != directory / "extension-data" / "brief"
+    ):
+        return
+    from .scripts.brief.adapters.ui.commands import brief_history, status_snapshot
+    from .scripts.brief.adapters.ui.status import BriefStatusDialog
+
+    if any(isinstance(screen, BriefStatusDialog) for screen in app.screen_stack):
+        return
+    # A frozen, read-only dialog must remain usable after the turn runtime closes.
+    snapshot = status_snapshot(runtime)
+    app.push_screen(BriefStatusDialog(snapshot, load_briefs=lambda: brief_history(runtime)))
+
+
 @extension.on_user_input
 async def capture(event: UserInput) -> None:
     if event.context.invocation_type != "turn":
         return
     runtime = tool_session(event.context)
+    if status_requested(event.text):
+        if not event.injected and event.source in {"user", "command"}:
+            runtime.status_invocation = event.context.invocation_id
+            try:
+                _show_status(runtime)
+            except Exception as exc:
+                logger.warning("Brief dialog unavailable (%s)", type(exc).__name__)
+        return
     info = runtime.information
     origin = info.check_origin(current_invocation_origin.get(), event.context)
     text = task_input(event.text)
@@ -188,6 +230,13 @@ async def maintain(ctx: ToolContext) -> None:
 async def instructions(ctx: TurnContext) -> str | None:
     if not isinstance(ctx.runtime, ToolBrief):
         return None
+    if status_requested(ctx.prompt):
+        from .scripts.brief.adapters.ui.commands import status_report, status_snapshot
+
+        ctx.runtime.status_invocation = ctx.invocation_id
+        return "Show only the following Brief status verbatim. Do not call any tools.\n" + status_report(
+            status_snapshot(ctx.runtime)
+        )
     await maintain(ctx)
     note = await brief_tools(ctx)
     if not note:
@@ -218,17 +267,36 @@ async def offer(event: ModelRequest):
     if event.context.invocation_type != "turn":
         return None
     runtime = tool_session(event.context)
+    if event.context.invocation_id and runtime.status_invocation == event.context.invocation_id:
+        return None
     runtime.gate.begin_request()
     if event.context.invocation_id and runtime.information.maintenance_invocation == event.context.invocation_id:
         runtime.information.maintenance_invocation = None
         if not runtime.gate.state().get(STATE, {}).get(_DEFERRED):
             _defer(runtime, "automatic")
-    return await before_model(event)
+    update = await before_model(event)
+    # Keep this separate from the acknowledged Brief. Never edit a tool result in transit.
+    key = "brief.resume_review"
+    saved = runtime.gate.state().get(STATE, {})
+    resume = saved.get("resume_review")
+    if resume and not runtime.gate._inspection_action():
+        followup = ContextUpdate(
+            key,
+            f"Inspection of {resume} is confirmed. The last review returned needs_inspect, not a verdict. "
+            "Call review_brief() alone now, before further checks or a final answer. Reuse current evidence.",
+        )
+    elif any(state.key == key and state.text is not None for state in event.states):
+        followup = withdraw(key)
+    else:
+        return update
+    return [update, followup] if update else followup
 
 
 @extension.after_model
 async def reply(event: ModelReply) -> None:
     if event.context.invocation_type != "turn":
+        return
+    if event.context.invocation_id and tool_session(event.context).status_invocation == event.context.invocation_id:
         return
     await after_model(event)
     # A text-only reply is a closing opportunity, not an authoritative turn-end event.

@@ -12,6 +12,7 @@ from typing import Any
 from ..briefing.failures import COMPLETION_REVIEW, failed_check_reviews
 from ..claims.coverage import inspection_candidates
 from ..claims.models import WEAK_COVERAGE_LEVELS, evidence_id, statement_excerpt
+from ..evidence.actions import _looks_like_test_source
 from ..evidence.observation import ToolObservation, record_observation
 from .maintenance import MaintenanceTriggerDecision
 from ..persistence.session_store import SessionStore
@@ -178,6 +179,10 @@ class BriefGate:
         inputs = saved.setdefault("user_inputs", [])
         if any(item["id"] == message_id for item in inputs):
             return
+        saved.pop("resume_review", None)
+        saved.pop("action_history", None)
+        saved.pop("last_open", None)
+        saved.get("delivery", {}).get("inspection_request", {}).pop("resume_review", None)
         inputs.append({"id": message_id, "text": text})
         self.store.save(saved)
 
@@ -287,13 +292,18 @@ class BriefGate:
             "next_check": f"Call inspect_brief({dump(refs)}) alone now. Wait for the result before choosing any other tool. Reuse matching evidence and check only missing conditions.",
         }
 
-    def _redirect_once(self) -> dict | None:
+    def _redirect_once(self, *, review: bool = False) -> dict | None:
         if not self.standalone or not (action := self._inspection_action()):
             return None
         request = self.state()[STATE]["delivery"]["inspection_request"]
         if request.get("redirected"):
             return None
         request["redirected"] = True
+        if review:
+            request["resume_review"] = True
+            action["next_check"] += (
+                " This was not a review. After inspection, call review_brief() again before finishing."
+            )
         self.store.save(self.state()[STATE])
         return {"outcome": "needs_inspect", "advisory_only": True, **action}
 
@@ -310,6 +320,10 @@ class BriefGate:
         request = saved.get("delivery", {}).get("inspection_request")
         if request and request.pop("received", False):
             request["confirmed"] = True
+            if condition := request.get("condition"):
+                saved.setdefault("action_history", {})[request["refs"][0]] = condition
+            if request.pop("resume_review", False):
+                saved["resume_review"] = request["refs"][0]
             if request["refs"][0] == "maintenance":
                 saved["delivery"]["inspected_maintenance"] = request["signature"]
             shown = saved["delivery"].setdefault("shown_inspect_gaps", {})
@@ -317,6 +331,37 @@ class BriefGate:
             # One inspection of the first member covers the group that shares its gap.
             shown.update(request.get("group") or {})
             self.store.save(saved)
+
+    def _conditions(self, session: BriefSession) -> dict[str, list]:
+        """Identify a gap across new citations and test-only edits. Unknown writes invalidate reuse."""
+        snapshot = session.current_claims().state
+        epoch = 0
+        for item in session.evidence.snapshot():
+            if item.kind != "change":
+                continue
+            paths = (*item.files, *item.creation_candidates, *item.deleted_files)
+            if item.opaque_write or not paths or not all(_looks_like_test_source(path) for path in paths):
+                epoch = item.sequence
+        conditions = {}
+        for key, text in requirement_entries(session.goals.snapshot()):
+            row = snapshot.requirement_status.get(key)
+            coverage = snapshot.requirement_coverage.get(key)
+            if not row or not row.guidance or not coverage or not coverage.assessed:
+                continue
+            # A different operation, observed mismatch or verification question reopens the path.
+            gap = row.why if row.diagnosis == "conflicting_evidence" else row.check
+            conditions[key] = [text, row.diagnosis, gap, epoch]
+        return conditions
+
+    def _repeat_actions(self, current: dict[str, list]) -> dict[str, str]:
+        history = self.state()[STATE].get("action_history", {})
+        return {
+            key: "Same gap on unchanged implementation. Do not rerun or add an equivalent passing test. "
+            "Trace the production path. If a distinct failing case is already confirmed, repair the cause "
+            "and retest it. If no discriminating check or repair remains, report the blocker and stop."
+            for key, signature in current.items()
+            if history.get(key) == signature
+        }
 
     def queue_brief(self, session: BriefSession) -> None:
         """Publish a budgeted view; full records remain in the session and inspection API."""
@@ -334,6 +379,9 @@ class BriefGate:
         states = _shown_states(snapshot, requirements)
         regressions = _regressions(delivery.get("shown_status", {}), states, evidence)
         gaps: dict[str, tuple[list[str], list]] = {}
+        conditions = self._conditions(session) if self.standalone else {}
+        repeats = self._repeat_actions(conditions)
+        repeated = []
         for identity, content in requirements:
             coverage = snapshot.state.requirement_coverage.get(identity)
             status = snapshot.state.requirement_status.get(identity)
@@ -345,6 +393,9 @@ class BriefGate:
                 )
             ):
                 continue
+            if identity in repeats and status and status.diagnosis:
+                repeated.append(identity)
+                continue
             candidates = inspection_candidates(content, status, evidence)
             expired = bool((status and status.expired) or (coverage.expired_ids and not coverage.assessed))
             linked = [cid for cid in coverage.claim_ids if not expired or (cid in claims and claims[cid].evidence_refs)]
@@ -355,6 +406,7 @@ class BriefGate:
                 list(coverage.expired_ids),
                 coverage.assessed,
                 status.check if status else "",
+                conditions.get(identity),
                 refs,
             ]
             gaps[identity] = (refs, signature)
@@ -399,6 +451,9 @@ class BriefGate:
                 other
                 for other, (other_refs, _) in gaps.items()
                 if other != identity
+                and not any(
+                    key in conditions and snapshot.state.requirement_status[key].diagnosis for key in (identity, other)
+                )
                 and (other in same or (claim is not None and len(other_refs) > 1 and other_refs[1] == claim))
             ][:20]
             group = {other: gaps[other][1] for other in members}
@@ -415,13 +470,19 @@ class BriefGate:
             )
             if not rejected:
                 delivery.pop("inspected_maintenance", None)
-            if not gap and rejected:
+            if not gap and repeated:
+                identity = repeated[0]
+                row = snapshot.state.requirement_status[identity]
+                notice = f"{identity}: {repeats[identity]} {row.guidance}\n\n" + notice
+            if not gap and rejected and not repeated:
                 gap = ["maintenance", [rejected, ["maintenance"]]]
                 notice = 'Maintenance has unresolved operations. Call inspect_brief(["maintenance"]) alone before closing.\n\n'
             if gap:
                 signature = gap[1]
                 if delivery.get("inspection_request", {}).get("signature") != signature:
                     delivery["inspection_request"] = {"refs": signature[-1], "signature": signature, "group": group}
+                    if gap[0] in conditions and snapshot.state.requirement_status[gap[0]].diagnosis:
+                        delivery["inspection_request"]["condition"] = conditions[gap[0]]
                     if gap[0] == "maintenance" and delivery.get("inspected_maintenance") == signature:
                         delivery["inspection_request"]["confirmed"] = True
                 if action := self._inspection_action():
@@ -517,6 +578,12 @@ class BriefGate:
                 sections.append(await session.inspect(rest))
                 searches = session.last_searches
             result = "\n\n".join(sections)
+            request = self.state()[STATE].get("delivery", {}).get("inspection_request", {})
+            for identity, instruction in self._repeat_actions(self._conditions(session)).items():
+                if identity in refs:
+                    result = f"{identity}: {instruction}\n" + result
+            if request.get("resume_review") and request["refs"][0] in refs:
+                result += "\n\nThe previous review was interrupted. Call review_brief() again as your next tool, alone. It will refresh the ledger before deciding what still needs verification."
             # One row per lookup: when it came and what kind it was.
             evidence = session.evidence.snapshot()
             self.state()[STATE]["inspections"] = [
@@ -700,6 +767,17 @@ class BriefGate:
                     identity
                 )
         plan = {}
+        current = self._conditions(session)
+        repeats = self._repeat_actions(current)
+        actions = {
+            key: {"diagnosis": row.diagnosis, "next": row.guidance, "evidence": list(row.evidence_refs)}
+            for key, row in state.requirement_status.items()
+            if row.diagnosis and row.guidance and key in current
+        }
+        if actions:
+            plan["requirement_actions"] = actions
+        if repeats:
+            plan["no_progress"] = repeats
         if expired:
             plan["still_expired"] = expired
         if pending:
@@ -738,6 +816,9 @@ class BriefGate:
             plan["next_check"] = "Resolve the pending maintenance operations before closing. Reuse passing tests."
         elif names:
             plan["next_check"] = "No outstanding requirement checks. Do not rerun passing subsets."
+        if actions and not expired:
+            focus = next(iter(actions))
+            plan["next_check"] = f"{focus}: " + repeats.get(focus, "") + " " + actions[focus]["next"]
         if self.standalone:
             plan.update(self._inspection_action())
         return plan
@@ -775,7 +856,7 @@ class BriefGate:
     async def review_brief(self) -> dict[str, Any]:
         """Refresh an existing Brief, then offer a ledger-based advisory review."""
         async with self.lock:
-            if redirect := self._redirect_once():
+            if redirect := self._redirect_once(review=True):
                 return redirect
             existing = self.latest_brief()
             bootstrap = False
@@ -819,13 +900,23 @@ class BriefGate:
             # Each requirement still marked and without a standing status is assessed from its cited
             # evidence and the status recorded in the ledger; where it does not hold, the earlier
             # marker stays. The others keep the status, reason and check the ledger already holds.
-            # A repeat with the same ledger and evidence returns the same review with no new call.
+            # A confirmed inspection may reopen its one target once, even on the same snapshot.
             seen = outcome["latest_evidence_seq"]
             assessed_at = [session.claims.snapshot().state.revision, seen]
             previous = self.state()[STATE].get("last_open")
             explanations: dict[str, str] = {}
             checks: dict[str, str] = {}
-            if previous is not None and previous.get("assessed_at") == assessed_at:
+            resume = self.state()[STATE].get("resume_review")
+            if (
+                resume
+                and previous is not None
+                and previous.get("assessed_at") == assessed_at
+                and resume in session.assessment_focus()
+            ):
+                accepted, explanations, checks = await session.assess_requirements(recheck=frozenset({resume}))
+                if accepted:
+                    self.queue_brief(session)
+            elif previous is not None and previous.get("assessed_at") == assessed_at:
                 explanations, checks = previous["explanations"], previous["checks"]
             elif session.assessment_focus():
                 accepted, explanations, checks = await session.assess_requirements()
@@ -835,20 +926,33 @@ class BriefGate:
             # review loop, whatever marker each carries: a status that lapsed and was assessed again
             # is no progress.
             still_open = list(session.open_markers())
+            conditions = self._conditions(session)
             unchanged = (
                 bool(still_open)
                 and previous is not None
                 and previous.get("open") == still_open
+                and previous.get("conditions", conditions) == conditions
                 and (previous["evidence_seq"] < seen or previous["unchanged"])
             )
             self.state()[STATE]["last_open"] = {
                 "open": still_open,
+                "conditions": conditions,
                 "explanations": explanations,
                 "checks": checks,
                 "assessed_at": assessed_at,
                 "evidence_seq": seen,
                 "unchanged": unchanged,
             }
+            state = session.current_claims().state
+            for key in conditions:
+                row = state.requirement_status[key]
+                if row.diagnosis:
+                    checks[key] = row.guidance
+            if self.standalone and unchanged:
+                self.state()[STATE].setdefault("action_history", {}).update(
+                    {key: value for key, value in conditions.items() if state.requirement_status[key].diagnosis}
+                )
+                self.queue_brief(session)
             standing = [item.assessed for item in session.current_claims().state.requirement_coverage.values()]
             requirement_count = len(requirement_entries(session.goals.snapshot()))
             assessment = {status: standing.count(status) for status in ("met", "partial", "unverified")} | {
@@ -872,6 +976,8 @@ class BriefGate:
             first = not self.state()[STATE].get("guidance_shown")
             self.state()[STATE]["guidance_shown"] = True
             open_items = session.open_items(explanations, checks, unchanged=unchanged, repeat=not first)
+            # Consume a confirmed continuation only when this review has actually run.
+            self.state()[STATE].pop("resume_review", None)
             # One row per review call: when it came, and what the closing pass left for the agent.
             self.state()[STATE]["reviews"] = [
                 *self.state()[STATE].get("reviews", [])[-19:],
@@ -899,6 +1005,17 @@ class BriefGate:
             # Avoid a second unbounded list of generic urgent items behind the focus list.
             review_items = [] if priority else list(session.final_review())[:5]
 
+            plan = await self._verification_plan(session)
+            if unchanged and self.standalone and plan.get("no_progress"):
+                # Do not rearm the same inspection in either the return or the next injected Brief.
+                if plan.get("next_action", {}).get("refs", [""])[0] in plan["no_progress"]:
+                    plan.pop("next_action")
+                plan["next_check"] = (
+                    "No progress on the same conditions. Do not repeat inspection, equivalent tests or review. "
+                    "Only continue for a distinct discriminating check or an implementation fix. "
+                    "Otherwise report the unresolved IDs and stop."
+                )
+                priority = []
             return {
                 "outcome": "review_incomplete"
                 if error
@@ -921,14 +1038,16 @@ class BriefGate:
                     if key not in {"key", "explanations", "checks", "statuses"}
                 },
                 "open_items": open_items,
-                **await self._verification_plan(session),
+                **plan,
                 "assessment": assessment,
                 "review_guidance": REVIEW_GUIDANCE if first else REVIEW_GUIDANCE_AGAIN,
                 "failure_evidence_ids": [item["evidence_id"] for item in failures],
                 "pending_maintenance_items": sum(
                     not item.get("resolved_revision") for item in state.maintenance_rejections
                 ),
-                "reminder": (
+                "reminder": plan["next_check"]
+                if unchanged and self.standalone and plan.get("no_progress")
+                else (
                     (
                         "Closing review failed. Check closing_maintenance.error before completion. "
                         if closing.get("error")
@@ -1071,11 +1190,8 @@ class BriefGate:
     async def _assess_lapsed(self, session: BriefSession, latest: int, when: str) -> None:
         """One assessment of the requirements still marked without a standing status, per ledger state.
 
-        A requirement's status is the model's, never the rule's: every maintenance window that
-        changes the ledger (new or expired Claims, changed links) lapses the statuses assessed
-        on the old links, so each window is followed by an assessment of what lapsed, and the
-        turn-end closing pass, which links a check run after the last review, by another. The
-        rule-based marker shows only until then, or when the ledger refuses the model's status.
+        New support can resolve open checks while their prior assessment remains visible.
+        A met requirement needs a new assessment only if its proof lapsed or was contradicted.
         No call when nothing marked has a linked Claim without a standing status, or when this
         ledger state was already assessed, by a review or here.
         """
@@ -1083,7 +1199,7 @@ class BriefGate:
         key = [session.claims.snapshot().state.revision, latest]
         coverage = session.current_claims().state.requirement_coverage
         if not any(
-            (row := coverage.get(identity)) is not None and row.claim_ids and not row.assessed
+            (row := coverage.get(identity)) is not None and row.claim_ids and session.needs_assessment(identity)
             for identity in session.assessment_focus()
         ) or key in (saved.get("assessed_at"), (saved.get("last_open") or {}).get("assessed_at")):
             return

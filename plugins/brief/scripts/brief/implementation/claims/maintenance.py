@@ -104,13 +104,18 @@ _MAINTENANCE_RESPONSE_SCHEMA: Final[dict[str, Any]] = {
     "properties": {
         "new_claims": {
             "type": "array",
-            "maxItems": 5,
+            "maxItems": 40,
             "description": "New evidence-backed claims. Use an empty array when there are none.",
             "items": {
                 "type": "object",
                 "additionalProperties": False,
                 "properties": {
                     "statement": {"type": "string", "maxLength": MAX_CLAIM_STATEMENT_LENGTH},
+                    "dependency_files": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Exact test paths for one isolated check. Add source dependencies only when complete. Use cited file paths only, [] for aggregate or unknown tests.",
+                    },
                     "kind": {"type": "string", "enum": ["observation", "stated", "activity"]},
                     "evidence_refs": {
                         "type": "array",
@@ -128,6 +133,7 @@ _MAINTENANCE_RESPONSE_SCHEMA: Final[dict[str, Any]] = {
                 },
                 "required": [
                     "statement",
+                    "dependency_files",
                     "kind",
                     "evidence_refs",
                     "evidence_digest",
@@ -423,7 +429,7 @@ _SYSTEM_RULES: Final[str] = """\
 You are a record keeper. You compress already-observed evidence into short, self-contained claims.
 Rules:
 - Only summarize what the evidence or the agent's own statements already say. Never infer root causes, impacts, or next steps.
-- Claims are the few facts and decisions later steps depend on. Emit at most 5 new_claims, most decision-relevant
+- Claims are the few facts and decisions later steps depend on. Emit at most 40 new_claims, most decision-relevant
   first; an empty list is correct when nothing new matters. Before routine check summaries, look for explicit
   assumptions that determine correctness: a library's behavior, a representation's scope, an API default,
   a type conversion, or why an observed failure is dismissed. Keep the condition and untested limitation in
@@ -531,8 +537,8 @@ Rules:
   pair leaves its previous conflict state unchanged.
 - Do not declare the task done or the fix verified unless the agent explicitly ran a test that says so; then state exactly which tests ran and their result.
 - Maintain a small set of evolving conclusions about the task's behaviors and unresolved problems.
-  A maintenance window is NOT a milestone and creates no obligation to add a Claim. Usually zero to two
-  new findings suffice; five is a ceiling, never a target. A new read, edit, input example or repeat run alone
+  A maintenance window is NOT a milestone and creates no obligation to add a Claim. When a run checks multiple
+  requirements, one finding can name several checked outcomes. A new read, edit, input example or repeat run alone
   does not deserve another Claim. Keep useful incomplete findings and failures promptly; do not wait for task completion.
 - Before creating a Claim, identify the existing conclusion for the same behavior/problem:
   * unchanged proposition and scope: augment its evidence, with no new Claim;
@@ -610,11 +616,19 @@ Rules:
 - requirement_coverage adds links to claims (existing or <new:i>) addressing the same field, behavior or artifact.
   This is relevance, NOT satisfaction. Empty covered_by or omitted rows mean NO CHANGE to existing links.
   For a previously unassessed requirement, an empty row records that no related claim has been found yet.
-- Link a test-run claim to EVERY requirement whose behaviour its tests exercise, not only to one: a test file or
-  suite that covers several functions or rules is relevant to each requirement it checks, even when the claim is
-  worded as "the suite passes". Judge from the test names and output in its evidence. When a requirement has a
-  current test-run claim and a one-off script or code-read claim about the same behaviour, link the test-run claim
-  too; never leave a requirement linked only to the weaker claim while a relevant test-run claim exists.
+- A Claim can be relevant to several requirements. Reuse its exact C-ID or <new:i> in every related
+  coverage row. Link a suite observation to each behaviour checked by a named case in that suite. Do not
+  attach every requirement by default. Include named checks and any explicitly untested conditions.
+  Relevance only permits independent assessment. A count, a design choice or another row's verdict is not proof.
+- A successful command that ends by inspecting Git status and history is an observation of the resulting
+  repository state. Preserve its E-ID, branch, HEAD, parent and cleanliness for relevant repository requirements.
+  Prefer observations over plans; never omit a usable check solely because a related design Claim already exists.
+- For a named check, list the exact test file(s) in dependency_files from cited Evidence. When the complete
+  implementation scope is known, include its source files and shared dependencies too, citing their reads/edits.
+  When only the test file is known, list only that file. Use [] for broad suites or uncertain test scope.
+- A passing rerun without a change in behavior is additional evidence. Augment only the matching Claim.
+  A new independent case does not replace unchanged checks. Report failed checks on their own requirement,
+  including conflicts with prior passes. Do not supersede a scoped finding just because suite counts changed.
 - coverage_retractions removes one existing link only when new evidence shows the association itself was wrong.
   Specify requirement_id, claim_id, a concrete reason and evidence_refs from evidence_delta (not retrieved history).
   Missing new evidence, a different phase, or not mentioning a claim this round is NOT a reason to unlink it.
@@ -1443,7 +1457,10 @@ class ClaimMaintenance:
 
         pending_refs = set()
         for row in self._store.snapshot().state.maintenance_rejections:
-            if not row.get("resolved_revision"):
+            if not row.get("resolved_revision") and not (
+                row.get("operation") == "requirement_coverage"
+                and str(row.get("reason", "")).startswith("Shared Claims ")
+            ):
                 pending_refs.update(re.findall(r"E-\d+", json.dumps(row.get("payload"))))
                 # Repair needs both sides of a rejected replacement, not just
                 # the (possibly wrong) proposed Evidence IDs.
@@ -1463,10 +1480,29 @@ class ClaimMaintenance:
                 if item.sequence > closing["latest_change_sequence"] and _is_check(item)
             )
 
+        # Preserve a final Git read-back alongside the tests when the task includes repository state.
+        repository_refs = set()
+        if closing and any(re.search(r"\b(?:branch|commit)\b", text, re.IGNORECASE) for _, text in requirements):
+            observations = [
+                item
+                for item in evidence
+                if item.kind == "observation"
+                and item.exit_code == 0
+                and re.search(r"\bgit\s+(?:status|log|branch|checkout|switch)\b", item.action_input or item.target)
+            ]
+            if observations:
+                repository_refs.update(evidence_id(item.sequence) for item in (observations[0], observations[-1]))
+
         def rank(item: EvidenceRecord) -> tuple[int, int]:
             tokens = _contradiction_tokens(_evidence_search_text(item))
             shared = max((len(tokens & query) for query in queries), default=0)
             same_path = bool(paths & _retrieval_paths(item))
+            if closing and item.sequence > closing["latest_change_sequence"] and _is_check(item):
+                return 4, item.sequence
+            if evidence_id(item.sequence) in repository_refs:
+                return 3, shared
+            if closing and item.kind == "test" and item.exit_code == 0 and item.files:
+                return 2, item.sequence
             return 2 if evidence_id(item.sequence) in pending_refs else int(same_path), shared
 
         history = [item for item in evidence if item.sequence <= processed_sequence and item.sequence not in delta_ids]
@@ -1479,7 +1515,12 @@ class ClaimMaintenance:
         enriched = []
         for index, (score, item) in enumerate(candidates):
             text = await self._evidence.recorded_output(item) if index < _MAX_RETRIEVAL_RAW_READS else item.excerpt
-            view = replace(item, excerpt=_retrieval_excerpt(text, terms))
+            view = replace(
+                item,
+                excerpt=item.excerpt[-640:]
+                if evidence_id(item.sequence) in repository_refs
+                else _retrieval_excerpt(text, terms),
+            )
             score = rank(view)
             if score[0] or score[1] >= 2:
                 enriched.append((score, view))
@@ -1857,7 +1898,13 @@ def _build_prompt(
         "fold_only": fold_only,
         "stage_end": stage_end,
         "pending_maintenance_operations": [
-            row for row in snapshot.state.maintenance_rejections if not row.get("resolved_revision")
+            row
+            for row in snapshot.state.maintenance_rejections
+            if not row.get("resolved_revision")
+            and not (
+                row.get("operation") == "requirement_coverage"
+                and str(row.get("reason", "")).startswith("Shared Claims ")
+            )
         ],
         "required_assessment": sorted(required_assessment),
         "recover_pending": list(recover_pending),
@@ -1894,7 +1941,7 @@ def _build_prompt(
             "Consolidate existing duplicates when material outcomes and limitations can all be retained. "
             "State the behavior, result and material gap in ordinary language; avoid literal input catalogues, "
             "method internals, file ranges, command transcripts and line counts. Leave routine details in Evidence. "
-            "Usually zero to two new findings are enough; do not emit five just because five actions occurred. "
+            "Reuse the same verification Claim in all and only the relevant rows. Prefer the latest passing check. "
             "Keep independent failures and scope-changing test edits explicit, even if that requires more findings. "
             "Ground new observations only in supplied evidence_delta/retrieved_evidence; do not invent evidence."
         )
@@ -1927,8 +1974,8 @@ def _build_prompt(
             "same condition whose sequence is greater than latest_change_sequence. If one exists, create a new "
             "Claim that states that check's result and cites that Evidence; the stale Claim has expired and is never "
             "reused. If none exists, add nothing for it. (2) Then link each requirement_ids "
-            "entry in requirement_coverage only to relevant current Claims, including the new ones, and to every current "
-            "test-run Claim whose tests exercise it. Do not invent Evidence, present an "
+            "entry only to current Claims for that specific behavior. Reuse relevant Claim IDs across rows, including a suite "
+            "Claim for several of its named checks. Keep unrelated requirements separate. Do not invent Evidence, present an "
             "earlier result as current, or reword a limitation to remove a marker; what stays weak is reported "
             "to the agent as it is. Always return one requirement_coverage row per closing_focus.requirement_ids "
             "entry even when no new Claim is justified. Use covered_by: [] if there are no links to add."
@@ -2041,6 +2088,7 @@ def _evidence_payload(item: EvidenceRecord) -> dict[str, object]:
         "tool_call_id": item.tool_call_id,
         "action_input": item.action_input,
         "files": list(item.files),
+        **({"added_test_case": True} if item.added_test_case else {}),
         "tool": item.tool_name,
         "target": item.target,
         "summary": item.summary,
@@ -2249,6 +2297,7 @@ def _new_claim(entry: dict[str, object]) -> NewClaim:
     if missing:
         raise ResponseSchemaError("new_claims." + min(missing), "required")
     if extra := set(entry) - {
+        "dependency_files",
         "statement",
         "kind",
         "evidence_refs",
@@ -2274,6 +2323,7 @@ def _new_claim(entry: dict[str, object]) -> NewClaim:
         ),
         kind=kind,  # type: ignore[arg-type]
         evidence_refs=_string_tuple(entry.get("evidence_refs"), "new_claims.evidence_refs"),
+        dependency_files=_string_tuple(entry.get("dependency_files", []), "new_claims.dependency_files"),
         evidence_digest=_optional_string(entry.get("evidence_digest")),
         assumes_external_provision=assumes_external_provision,
     )

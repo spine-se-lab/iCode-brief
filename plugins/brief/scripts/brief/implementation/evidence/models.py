@@ -170,6 +170,10 @@ class EvidenceRecord:
     action_input: str = ""
     """Bounded requested input for a completed action; not proof the edit succeeded."""
 
+    edited_test: str = ""
+    added_test_case: bool = False
+    """A standalone test insertion, identified before truncating tool arguments."""
+
 
 def parse_evidence(raw: object) -> tuple[EvidenceRecord, ...]:
     """Tolerantly decode a persisted ``chrys_evidence`` payload."""
@@ -212,6 +216,8 @@ def parse_evidence(raw: object) -> tuple[EvidenceRecord, ...]:
                 exit_code=_exit_code(entry.get("exit_code")),
                 working_dir=_text(entry.get("working_dir")),
                 tool_call_id=_text(entry.get("tool_call_id")),
+                edited_test=entry.get("edited_test") if isinstance(entry.get("edited_test"), str) else "",
+                added_test_case=entry.get("added_test_case") is True,
                 action_input=evidence_excerpt(_text(entry.get("action_input"))),
                 phase=_text(entry.get("phase")),
                 invocation_id=_text(entry.get("invocation_id")),
@@ -245,6 +251,8 @@ def serialize_evidence(items: tuple[EvidenceRecord, ...]) -> list[dict[str, obje
             "working_dir": item.working_dir,
             "tool_call_id": item.tool_call_id,
             "action_input": item.action_input,
+            **({"edited_test": item.edited_test} if item.edited_test else {}),
+            **({"added_test_case": True} if item.added_test_case else {}),
             "phase": item.phase,
             "invocation_id": item.invocation_id,
             "raw_path": item.raw_path,

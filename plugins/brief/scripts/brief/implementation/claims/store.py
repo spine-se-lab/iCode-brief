@@ -10,7 +10,7 @@ import json
 import logging
 import re
 import shlex
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Final, Literal
@@ -96,6 +96,7 @@ class NewClaim:
     evidence_digest: str = ""
     grounding: ClaimGrounding | None = None
     assumes_external_provision: bool = False
+    dependency_files: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,6 +169,7 @@ class ClaimStore:
         evidence_lookup: Callable[[str], EvidenceRecord | None] | None = None,
         session_created_paths: Callable[[], frozenset[str]] | None = None,
     ) -> None:
+        self.reassess_reruns: Callable[[ClaimStore, frozenset[str]], Awaitable[None]] | None = None
         self._artifacts = artifacts or MissingArtifactStore()
         self.task_documents = task_documents
         self._snapshot = ClaimSnapshot()
@@ -217,6 +219,133 @@ class ClaimStore:
         """Return the current immutable snapshot."""
         return self._snapshot
 
+    def assessment_refs(self, claim: ClaimRecord, repo_path: str) -> tuple[str, ...]:
+        """An aggregate with a current run can also cite older runs that predate a mutation."""
+        if not any((row := self._evidence_lookup(ref)) and row.kind == "test" for ref in claim.evidence_refs):
+            return claim.evidence_refs
+        result = []
+        for ref in claim.evidence_refs:
+            item = self._evidence_lookup(ref)
+            if item and item.kind == "test" and item.exit_code == 0:
+                later = frozenset(
+                    f"E-{i:03}" for i in range(item.sequence + 1, self._snapshot.state.processed_evidence_seq + 1)
+                )
+                if later and _claims_staled_by_changes(
+                    (replace(claim, evidence_refs=(ref,), supporting_claim_ids=()),),
+                    records=self._claims_by_id,
+                    evidence_lookup=self._evidence_lookup,
+                    evidence_delta_ids=later,
+                    processed_evidence_seq=item.sequence,
+                    repo_path=repo_path,
+                ):
+                    continue
+            result.append(ref)
+        return tuple(result)
+
+    def _invalidation(
+        self, stale: dict[str, tuple[str, ...]], repo_path: str, snapshot: ClaimSnapshot | None = None
+    ) -> dict[str, ClaimRecord]:
+        """Keep only independently assessed slices of shared checks outside known test edits."""
+        result = {}
+        state = (snapshot or self._snapshot).state
+        records = {c.id: c for c in snapshot.claims} if snapshot else self._claims_by_id
+        for cid, refs in stale.items():
+            claim = records[cid]
+            owners = [key for key, row in state.requirement_coverage.items() if cid in row.claim_ids]
+            surviving = []
+            if repo_path and (len(owners) > 1 or claim.current_for):
+                for key in owners:
+                    verdict = state.requirement_status.get(key)
+                    if not verdict or verdict.expired or cid not in verdict.claim_ids or not verdict.test_files:
+                        continue
+                    scope = frozenset(_normalized_path(p, repo_path) for p in verdict.test_files)
+                    # An unknown write, a production change or a shared fixture can affect every check.
+                    if all(
+                        (change := self._evidence_lookup(ref)) is not None
+                        and _outside_verdict(change, verdict, scope, repo_path)
+                        for ref in refs
+                    ):
+                        surviving.append(key)
+            if surviving:
+                result[cid] = replace(claim, current_for=tuple(sorted(surviving)))
+            else:
+                result[cid] = replace(claim, needs_refresh=True, evidence_refs=_unique((*claim.evidence_refs, *refs)))
+        return result
+
+    def _rerun_links(self, snapshot: ClaimSnapshot, changed: frozenset[str]) -> dict[str, tuple[str, ...]]:
+        """A rerun may replace lost support for the same file, never the previous verdict."""
+        state = snapshot.state
+        latest = state.processed_evidence_seq
+        start = self._snapshot.state.processed_evidence_seq
+        window = [item for i in range(start + 1, latest + 1) if (item := self._evidence_lookup(f"E-{i:03}"))]
+        boundary = max((x.sequence for x in window if x.kind == "change" or _failed_check(x)), default=start)
+        if boundary == latest:
+            return {}
+        current: dict[str, dict[str, tuple[int, bool]]] = {}
+        for claim in snapshot.claims:
+            if (
+                claim.id not in state.active_ids
+                or claim.kind != "observation"
+                or claim.conflicts_with
+                or claim.current_for
+                or claim.assumes_external_provision
+            ):
+                continue
+            for ref in claim.evidence_refs:
+                run = self._evidence_lookup(ref)
+                if not run or not boundary < run.sequence <= latest or not complete_file_pass(run):
+                    continue
+                for path in _passed_files(run):
+                    # Keep both the suite confirmation and the specific run whose assertions
+                    # it corroborates. Neither result grants automatic credit.
+                    by_claim = current.setdefault(path, {})
+                    if run.sequence > by_claim.get(claim.id, (0, False))[0]:
+                        by_claim[claim.id] = (run.sequence, run.files == (path,))
+        result = {}
+        for key, verdict in state.requirement_status.items():
+            if not verdict.expired or verdict.about != "behaviour" or key in changed or not verdict.claim_ids:
+                continue
+            if any(key in (a, b) and not note.startswith("resolved: ") for a, b, note in snapshot.conflict_notes):
+                continue
+            paths = set(verdict.test_files)
+            if not paths:
+                # Even an open judgment can have a previous single-file test citation.
+                paths = {
+                    path
+                    for ref in verdict.evidence_refs
+                    if (row := self._evidence_lookup(ref)) and row.kind == "test"
+                    for path in row.files
+                    if _TEST_FILE.search(Path(path).name)
+                }
+                if len(paths) != 1:
+                    continue
+            candidates = set.intersection(*(set(current.get(path, {})) for path in paths))
+            if candidates:
+                ranked = sorted(
+                    candidates, key=lambda cid: (min(current[path][cid][0] for path in paths), cid), reverse=True
+                )
+                focused = next((cid for cid in ranked if all(current[path][cid][1] for path in paths)), None)
+                result[key] = _unique((ranked[0], focused)) if focused else (ranked[0],)
+        return result
+
+    async def _renew_before_publish(
+        self, snapshot: ClaimSnapshot, retracted: tuple[CoverageRetraction, ...]
+    ) -> ClaimSnapshot:
+        """Stage links and model decisions together. Readers never see tentative new verdicts."""
+        if not self.reassess_reruns:
+            return snapshot
+        links = self._rerun_links(snapshot, frozenset(item.requirement_id for item in retracted))
+        if not links:
+            return snapshot
+        coverage = dict(snapshot.state.requirement_coverage)
+        for key, cids in links.items():
+            row = coverage.get(key, RequirementCoverage())
+            coverage[key] = replace(row, claim_ids=_unique((*row.claim_ids, *cids)))
+        staged = ClaimStore(evidence_lookup=self._evidence_lookup)
+        staged._install(replace(snapshot, state=replace(snapshot.state, requirement_coverage=coverage)))
+        await self.reassess_reruns(staged, frozenset(links))
+        return staged.snapshot()
+
     def snapshot_for_review(self, pending_evidence_ids: frozenset[str], *, repo_path: str = "") -> ClaimSnapshot:
         """Apply recorded pending mutations read-only, without advancing maintenance.
 
@@ -232,25 +361,27 @@ class ClaimStore:
             processed_evidence_seq=self._snapshot.state.processed_evidence_seq,
             repo_path=repo_path,
         )
-        claims = tuple(
-            replace(item, needs_refresh=True) if item.id in stale else item for item in self._snapshot.claims
-        )
+        affected = self._invalidation(stale, repo_path)
+        claims = tuple(affected.get(item.id, item) for item in self._snapshot.claims)
         records = {item.id: item for item in claims}
         active = _without_expired(self._snapshot.state.active_ids, records)
+        state = self._snapshot.state
+        coverage = _project_coverage(
+            {key: value.claim_ids for key, value in state.requirement_coverage.items()},
+            records,
+            set(active),
+            self._snapshot.conflict_notes,
+            expired=_expired_links(state.requirement_coverage),
+            statuses=state.requirement_status,
+        )
         return replace(
             self._snapshot,
             claims=claims,
             state=replace(
-                self._snapshot.state,
+                state,
                 active_ids=active,
-                requirement_coverage=_project_coverage(
-                    {key: value.claim_ids for key, value in self._snapshot.state.requirement_coverage.items()},
-                    records,
-                    set(active),
-                    self._snapshot.conflict_notes,
-                    expired=_expired_links(self._snapshot.state.requirement_coverage),
-                    statuses=self._snapshot.state.requirement_status,
-                ),
+                requirement_coverage=coverage,
+                requirement_status=_expire_statuses(state.requirement_status, coverage),
             ),
         )
 
@@ -313,8 +444,7 @@ class ClaimStore:
                 processed_evidence_seq=0,
                 repo_path=repo_path,
             )
-            for record_id in stale:
-                records[record_id] = replace(records[record_id], needs_refresh=True)
+            records.update(self._invalidation(stale, repo_path, snapshot))
             # A stale Claim has expired, including one an older version kept active.
             active = _without_expired(snapshot.state.active_ids, records)
             snapshot = replace(
@@ -484,12 +614,7 @@ class ClaimStore:
                 processed_evidence_seq=self._snapshot.state.processed_evidence_seq,
                 repo_path=repo_path,
             )
-            for record_id, change_refs in stale_reasons.items():
-                updated = replace(
-                    records[record_id],
-                    needs_refresh=True,
-                    evidence_refs=_unique((*records[record_id].evidence_refs, *change_refs)),
-                )
+            for record_id, updated in self._invalidation(stale_reasons, repo_path).items():
                 records[record_id] = updated
                 changed[record_id] = updated
 
@@ -545,6 +670,7 @@ class ClaimStore:
                         evidence_refs=_unique(item.evidence_refs),
                         evidence_digest=item.evidence_digest.strip()[:MAX_CLAIM_DIGEST_LENGTH],
                         assumes_external_provision=item.assumes_external_provision,
+                        dependency_files=_verified_dependencies(item, self._evidence_lookup, repo_path),
                     )
                     pending_changes = _claims_staled_by_changes(
                         (record,),
@@ -620,6 +746,17 @@ class ClaimStore:
                         ),
                     )
                     _validate_merge(resolved_item, records=records, active_set=active_set)
+                    owners = {
+                        key
+                        for key, row in self._snapshot.state.requirement_coverage.items()
+                        if any(
+                            child_to_parent.get(cid, cid) in resolved_item.supporting_claim_ids for cid in row.claim_ids
+                        )
+                    }
+                    if len(owners) > 1 or any(records[cid].current_for for cid in resolved_item.supporting_claim_ids):
+                        raise ClaimCommitError(
+                            "Keep findings for different requirements separate. Reuse Evidence instead."
+                        )
                     supporting, inherited_refs = _merge_sources(resolved_item.supporting_claim_ids, records)
                 except ClaimCommitError as exc:
                     if isolate_invalid:
@@ -988,6 +1125,13 @@ class ClaimStore:
                         reject("requirement_coverage", index, row, exc)
                     logger.info("claims: ignored invalid coverage for %s: %s", requirement_id, exc)
                     continue
+                # Sharing establishes relevance only. Stale slices cannot be linked back by the model.
+                if any(records[cid].current_for and requirement_id not in records[cid].current_for for cid in resolved):
+                    reason = "Expired evidence for this requirement; cite a new observation."
+                    if isolate_invalid:
+                        reject("requirement_coverage", index, row, reason)
+                        continue
+                    raise ClaimCommitError(reason)
                 coverage_ids[requirement_id] = _unique((*coverage_ids.get(requirement_id, ()), *resolved))
                 added_pairs.update((requirement_id, value) for value in resolved)
                 accept("requirement_coverage", row)
@@ -1000,8 +1144,7 @@ class ClaimStore:
                 evidence_ids=evidence_delta_ids,
                 added_pairs=added_pairs,
             )
-            # A status stands only on the links it was assessed on: one that no longer stands
-            # expires for good, and a changed task contract starts with none.
+            # A changed contract starts with no prior judgments.
             statuses = (
                 {}
                 if replace_requirement_coverage
@@ -1011,19 +1154,42 @@ class ClaimStore:
                     if not requirement_ids or requirement_id in requirement_ids
                 }
             )
-            # Augmenting a current Claim may answer an open check without changing the Claim ID.
+            # A new check can fill an open gap without invalidating the prior partial result.
+            # A new contradiction or failing test must never leave a green verdict in place.
+            previous_notes = set(self._snapshot.conflict_notes)
             for identity, status in statuses.items():
-                if (
-                    not status.expired
-                    and status.status != "met"
-                    and any(
-                        cid in self._claims_by_id
-                        and cid in records
-                        and records[cid].evidence_refs != self._claims_by_id[cid].evidence_refs
-                        for cid in status.claim_ids
-                    )
-                ):
+                if status.expired:
+                    continue
+                linked = coverage_ids.get(identity, ())
+                # A merge preserves its child evidence. A correction does not.
+                inherited = _unique(tuple(child_to_parent.get(cid, cid) for cid in status.claim_ids))
+                if inherited != status.claim_ids:
+                    status = statuses[identity] = replace(status, claim_ids=inherited)
+                previous = self._snapshot.state.requirement_coverage.get(identity, RequirementCoverage()).claim_ids
+                additions = {
+                    ref
+                    for cid in linked
+                    if cid in active_set
+                    for ref in records[cid].evidence_refs
+                    if cid not in previous or ref not in self._claims_by_id[cid].evidence_refs
+                }
+                conflict = any(
+                    identity in (a, b) and not note.startswith("resolved: ") and (a, b, note) not in previous_notes
+                    for a, b, note in notes
+                )
+                conflict |= any(
+                    records[cid].conflicts_with
+                    and (cid not in previous or records[cid].conflicts_with != self._claims_by_id[cid].conflicts_with)
+                    for cid in linked
+                    if cid in active_set
+                )
+                latest = max((parse_evidence_id(ref) or 0 for ref in status.evidence_refs), default=0)
+                fresh = [item for ref in additions if (item := self._evidence_lookup(ref)) and item.sequence > latest]
+                failed = any(_failed_check(item) for item in fresh)
+                if conflict or failed:
                     statuses[identity] = replace(status, expired=True)
+                elif status.status != "met" and (fresh or set(linked) - set(previous)):
+                    statuses[identity] = replace(status, needs_assessment=True)
             coverage = _project_coverage(
                 coverage_ids, records, active_set, tuple(notes), expired=expired_links, statuses=statuses
             )
@@ -1121,6 +1287,13 @@ class ClaimStore:
                 conflict_notes=tuple(notes),
                 latest_brief=self._snapshot.latest_brief,
             )
+            if (
+                maintenance_complete
+                and not replace_requirement_coverage
+                and evidence_delta_ids
+                and any(row.expired and row.about == "behaviour" for row in statuses.values())
+            ):
+                snapshot = await self._renew_before_publish(snapshot, retracted)
             persist_brief = brief_renderer is not None and append_brief
             if brief_renderer is not None:
                 rendered_brief = brief_renderer(snapshot)
@@ -1269,12 +1442,14 @@ class ClaimStore:
                 return current.id
         return ""
 
-    async def record_requirement_status(self, proposed: dict[str, RequirementStatus]) -> dict[str, str]:
+    async def record_requirement_status(
+        self, proposed: dict[str, RequirementStatus], *, verified_files: dict[str, tuple[str, ...]] | None = None
+    ) -> dict[str, str]:
         """Record the assessed statuses that hold on the current links; returns those accepted.
 
         A status must cite Evidence of the requirement's current linked Claims (``met`` a passing
-        test run or, for a repository-state requirement, a successful inspecting command). An accepted one replaces the requirement's earlier record and stands until its
-        links change. No Claim, link or level changes, and the revision does not advance.
+        test run or, for a repository-state requirement, a successful inspecting command). An accepted one replaces the requirement's earlier record and stands while its
+        cited support remains current. No Claim, link or level changes, and the revision does not advance.
         """
         async with self._lock:
             previous = self._snapshot
@@ -1287,7 +1462,32 @@ class ClaimStore:
                 if requirement_id in coverage and status_holds(
                     record.status, record.evidence_refs, allowed, self._evidence_lookup, record.about
                 ):
-                    statuses[requirement_id] = replace(record, claim_ids=linked, expired=False)
+                    # Never accept a path merely proposed by the model. Match it to a successful run.
+                    tested = set()
+                    for ref in record.evidence_refs:
+                        item = self._evidence_lookup(ref)
+                        if (
+                            ref in allowed
+                            and item
+                            and item.kind == "test"
+                            and item.exit_code == 0
+                            and item.outcome == "ok"
+                        ):
+                            tested.update((verified_files or {}).get(ref, ()))
+                            tested.update(path for path in item.files if _TEST_FILE.search(Path(path).name))
+                            tested.update(re.findall(r"(?m)^PASS\s+(\S+\.[jt]sx?)\s*(?:\(.*\))?$", item.excerpt))
+                    if not set(record.test_files) <= tested:
+                        record = replace(record, test_files=())
+                    # Bind the verdict to the findings the model actually cited. Ancillary
+                    # links remain inspectable, but losing one cannot revoke unrelated proof.
+                    support = tuple(
+                        cid
+                        for cid in linked
+                        if set(record.evidence_refs).intersection(self._claims_by_id[cid].evidence_refs)
+                    )
+                    statuses[requirement_id] = replace(
+                        record, claim_ids=support or linked, expired=False, needs_assessment=False
+                    )
                     accepted[requirement_id] = record.status
             if not accepted:
                 return {}
@@ -1749,6 +1949,20 @@ def _git_replacement(item: EvidenceRecord, previous: tuple[EvidenceRecord, ...],
     )
 
 
+def _failed_check(item: EvidenceRecord) -> bool:
+    # Failed shell tests are recorded as error, even when the action is a test.
+    return (
+        item.kind == "test"
+        or (
+            item.kind == "error"
+            and (
+                item.action_class in {"test", "new_test", "self_script"}
+                or is_test_command(item.action_input or item.target)
+            )
+        )
+    ) and (item.outcome == "error" or item.exit_code not in (0, None))
+
+
 def status_holds(
     status: str, refs: tuple[str, ...], allowed: set[str], evidence_lookup, about: str = "behaviour"
 ) -> bool:
@@ -1761,8 +1975,14 @@ def status_holds(
     """
     cited = [item for ref in refs if ref in allowed and (item := evidence_lookup(ref)) is not None]
     if status == "met":
+        # Never re-close on a prior pass while a more recent linked failure is unaddressed.
+        failed_at = max(
+            (row.sequence for ref in allowed if (row := evidence_lookup(ref)) and _failed_check(row)), default=0
+        )
         return any(
-            item.exit_code == 0
+            item.sequence > failed_at
+            and item.outcome == "ok"
+            and item.exit_code == 0
             and (item.kind == "test" or (about == "repository_state" and _repository_observation(item)))
             for item in cited
         )
@@ -1784,7 +2004,7 @@ def _project_coverage(
 
     A lost stale Claim stays in ``expired_ids`` until the requirement's current links
     support it at least as strongly as that Claim did before it went stale. A recorded
-    status is shown (``assessed``) only while the links are exactly those it was assessed on.
+    status is shown (``assessed``) while its original support remains available.
     """
     conflicts = {
         (a, b) if _is_requirement_id(a) else (b, a)
@@ -1793,27 +2013,41 @@ def _project_coverage(
         and ((_is_requirement_id(a) and b in active) or (_is_requirement_id(b) and a in active))
     }
     coverage = {}
+    seen, shared = set(), set()
+    for row in coverage_ids.values():
+        shared.update(seen.intersection(row))
+        seen.update(row)
     for requirement_id, claim_ids in coverage_ids.items():
         eligible = tuple(
             record_id
             for record_id in claim_ids
             if record_id in active
+            and (not records[record_id].current_for or requirement_id in records[record_id].current_for)
             and not records[record_id].assumes_external_provision
             and (requirement_id, record_id) not in conflicts
         )
         level = _coverage_level(eligible, records)
+        # Shared repository test backing alone is not an independent verdict.
+        if (
+            level == "repo_test"
+            and shared.intersection(eligible)
+            and not any(cid not in shared and records[cid].grounding == "repo_test" for cid in eligible)
+        ):
+            level = "new_test"
         lost = tuple(
             record_id
             for record_id in _unique((*(expired or {}).get(requirement_id, ()), *claim_ids))
-            if record_id not in active
-            and (record := records.get(record_id)) is not None
-            and record.needs_refresh
+            if (record := records.get(record_id)) is not None
+            and (
+                (record_id not in active and record.needs_refresh)
+                or (record.current_for and requirement_id not in record.current_for)
+            )
             and not record.superseded_by
             and _LEVEL_PRIORITY[_coverage_level((record_id,), {record_id: replace(record, needs_refresh=False)})]
             > _LEVEL_PRIORITY[level]
         )
         status = (statuses or {}).get(requirement_id)
-        stands = status is not None and not status.expired and set(status.claim_ids) == set(eligible)
+        stands = status is not None and not status.expired and set(status.claim_ids).issubset(eligible)
         coverage[requirement_id] = RequirementCoverage(eligible, level, lost, status.status if stands else "")
     return coverage
 
@@ -1838,6 +2072,118 @@ def _coverage_level(claim_ids: tuple[str, ...], records: dict[str, ClaimRecord])
         elif record.kind == "stated" and record.grounding == "agent_only":
             levels.append("stated")
     return max(levels, key=_LEVEL_PRIORITY.__getitem__)
+
+
+_TEST_FILE = re.compile(r"(?:\.test\.|\.spec\.|^test_|\btest\.|_test\.)", re.IGNORECASE)
+_SOURCE_FILE = re.compile(r"^[\w-]+\.(?:py|[cm]?[jt]sx?|go|rs|java|rb|cpp|c|cs)$", re.IGNORECASE)
+
+
+def _passed_files(run: EvidenceRecord) -> set[str]:
+    return set(re.findall(r"(?m)^PASS[ \t]+(\S+\.[jt]sx?)[ \t]*(?:\(.*\))?[ \t]*$", run.excerpt))
+
+
+def complete_file_pass(run: EvidenceRecord) -> bool:
+    """Require an explicit unfiltered file PASS and complete runner totals, even after shell pipelines."""
+    if (
+        run.kind != "test"
+        or run.outcome != "ok"
+        or run.exit_code != 0
+        or run.action_class not in {"test", "new_test"}
+        or not _passed_files(run)
+    ):
+        return False
+    if re.search(r"(?m)^FAIL\s|\b\d+ (?:skipped|pending|todo|failed|deselected)\b", run.excerpt):
+        return False
+    if re.search(
+        r"(?:^|\s)(?:-[tk]|--(?:testNamePattern|test-name-pattern|grep|filter|onlyChanged|bail))(?:[=\s]|$)|::",
+        run.action_input or run.target,
+    ):
+        return False
+    totals = re.findall(r"(?m)^Tests:\s+(\d+) passed, (\d+) total\s*$", run.excerpt)
+    return len(totals) == 1 and totals[0][0] == totals[0][1] and int(totals[0][0]) > 0
+
+
+def _verified_dependencies(item: NewClaim, lookup, repo_path: str) -> tuple[str, ...]:
+    """A declared scope may narrow invalidation only with matching local file evidence."""
+    if not repo_path or not item.dependency_files:
+        return ()
+    cited = [entry for ref in item.evidence_refs if (entry := lookup(ref)) is not None]
+    # Shell runners can have unknown write side effects while still naming a
+    # concrete test file. Opaque subsequent mutations always invalidate below.
+    if not any(entry.kind == "test" for entry in cited) or any(
+        entry.kind == "change" and entry.opaque_write for entry in cited
+    ):
+        return ()
+    observed = {
+        _normalized_path(path, entry.working_dir or repo_path)
+        for entry in cited
+        if entry.kind == "test" or entry.outcome == "ok"
+        for path in entry.files
+    }
+    if not all(
+        chr(0) not in path and _is_repo_path(path, repo_path) and _normalized_path(path, repo_path) in observed
+        for path in item.dependency_files
+    ):
+        return ()
+    if not any(_TEST_FILE.search(Path(path).name) for path in item.dependency_files):
+        return ()
+    return _unique(item.dependency_files)
+
+
+def _outside_verdict(
+    change: EvidenceRecord, verdict: RequirementStatus, scope: frozenset[Path], repo_path: str
+) -> bool:
+    paths = _evidence_paths(change, repo_path)
+    if _outside_check(change, paths, scope, repo_path, directly_observed=False):
+        return True
+    return bool(
+        change.tool_name == "edit_file"
+        and not change.opaque_write
+        and not change.deleted_files
+        and not change.creation_candidates
+        and len(paths) == 1
+        and paths <= scope
+        and _TEST_FILE.search(next(iter(paths)).name)
+        and change.edited_test
+        and verdict.test_names
+        and change.edited_test not in verdict.test_names
+    )
+
+
+def _outside_check(
+    change: EvidenceRecord, paths: frozenset[Path], scope: frozenset[Path], repo_path: str, *, directly_observed: bool
+) -> bool:
+    """Global inputs, opaque writes and unknown dependencies still require verification."""
+    if (
+        not scope
+        or not repo_path
+        or change.opaque_write
+        or not paths
+        or change.deleted_files
+        or change.creation_candidates
+    ):
+        return False
+    if any(not _is_repo_path(str(path), repo_path) for path in paths):
+        return False
+    if (
+        change.added_test_case
+        and change.tool_name == "edit_file"
+        and len(paths) == 1
+        and _TEST_FILE.search(next(iter(paths)).name)
+    ):
+        return True
+    if directly_observed or paths.intersection(scope):
+        return False
+    has_source = any(_SOURCE_FILE.fullmatch(p.name) and not _TEST_FILE.search(p.name) for p in scope)
+    return all(
+        _TEST_FILE.search(p.name)
+        or (
+            has_source
+            and _SOURCE_FILE.fullmatch(p.name)
+            and p.stem not in {"conftest", "setup", "__init__", "index", "mod", "build", "settings", "config"}
+        )
+        for p in paths
+    )
 
 
 def _claims_staled_by_changes(
@@ -1880,7 +2226,8 @@ def _claims_staled_by_changes(
         if not evidence:
             continue
         observations = tuple(item for item in evidence if item.kind != "change")
-        observed_seq = max(item.sequence for item in (observations or evidence))
+        runs = tuple(item for item in observations if item.kind == "test")
+        observed_seq = max(item.sequence for item in (runs or observations or evidence))
         evidence_paths = frozenset(path for item in evidence for path in _evidence_paths(item, repo_path))
         related_changes = tuple(
             evidence_ref for evidence_ref, paths in change_paths.items() if paths.intersection(evidence_paths)
@@ -1889,10 +2236,37 @@ def _claims_staled_by_changes(
             source.grounding in {"self_check", "new_test", "repo_test"} for source in sources
         )
         if test_conclusion:
+            scope = frozenset(_normalized_path(path, repo_path) for path in claim.dependency_files)
             related_changes = tuple(
                 evidence_ref
                 for evidence_ref, change in changes
-                if evidence_ref in related_changes or _could_change_test_candidate(change, repo_path)
+                if (evidence_ref in related_changes or _could_change_test_candidate(change, repo_path))
+                and not _outside_check(
+                    change,
+                    change_paths[evidence_ref],
+                    scope,
+                    repo_path,
+                    directly_observed=evidence_ref in related_changes,
+                )
+            )
+        elif any(
+            _repository_observation(item)
+            and re.search(r"\bgit\s+status\b", item.action_input or item.target)
+            and re.search(r"working tree clean|^## ", item.excerpt, re.MULTILINE)
+            for item in observations
+        ):
+            # A clean-tree read-back no longer covers a later edit, including a different file.
+            related_changes = _unique(
+                (
+                    *related_changes,
+                    *(
+                        ref
+                        for ref, change in changes
+                        if change.opaque_write
+                        or not change_paths[ref]
+                        or any(_is_repo_path(str(p), repo_path) for p in change_paths[ref])
+                    ),
+                )
             )
         elif opaque_change_refs:
             related_changes = _unique((*related_changes, *opaque_change_refs))
@@ -1902,15 +2276,51 @@ def _claims_staled_by_changes(
     return stale
 
 
-def _could_change_test_candidate(change: EvidenceRecord, repo_path: str) -> bool:
-    """Known writes outside the candidate do not invalidate every test run.
+_INDEX_FILE = r"\.git/index(?:\.[\w-]+|\d+)?"
+_INDEX_WRITE = re.compile(
+    rf"(?:cp {_INDEX_FILE} {_INDEX_FILE}|rm -f {_INDEX_FILE}|ln -s index(?:\.[\w-]+|\d+) \.git/index"
+    r"|git reset --mixed HEAD(?:\s*>/dev/null)?)"
+)
+_INDEX_READ = re.compile(
+    rf"(?:ls -[la]+ (?:{_INDEX_FILE}\*?)(?: {_INDEX_FILE})*(?: 2>&1)?|sha1sum {_INDEX_FILE}"
+    r"|git ls-files|git status --porcelain(?:=v1)?|wc -l|head -\d+|sleep \d+|echo '[\w :.-]+')"
+)
 
-    Keep opaque writes, unknown paths and any repository change conservative;
-    explicit external test inputs are handled by path intersection above.
+
+def _only_index_changes(change: EvidenceRecord, repo_path: str) -> bool:
+    """Exempt only fully accounted-for index maintenance from broad test invalidation.
+
+    Keep the original change for direct path dependencies and repository checks.
+    A path alone cannot rule out a checkout, a hard reset or a second write.
+    """
+    if change.tool_kind != KIND_SHELL or not repo_path or not change.working_dir or change.opaque_write:
+        return False
+    if _normalized_path(change.working_dir, repo_path) != _normalized_path(repo_path, ""):
+        return False
+    paths = (*change.files, *change.creation_candidates, *change.deleted_files)
+    if not paths or not all(re.fullmatch(_INDEX_FILE, path) for path in paths):
+        return False
+    # Match complete segments, not arbitrary prefixes. No expansion, alternate
+    # redirections, chains with unknown commands, or workspace destinations.
+    command = change.action_input.strip()
+    if "\n" in command or "\r" in command:
+        return False
+    parts = re.split(r"\s*(?:&&|;|\|)\s*", command)
+    return any(_INDEX_WRITE.fullmatch(p) for p in parts) and all(
+        _INDEX_WRITE.fullmatch(p) or _INDEX_READ.fullmatch(p) for p in parts
+    )
+
+
+def _could_change_test_candidate(change: EvidenceRecord, repo_path: str) -> bool:
+    """Only proven index operations and known writes outside the tree escape broad invalidation.
+
+    Path intersections still invalidate tests that directly depend on those files.
     """
     paths = _unique((*change.files, *change.creation_candidates, *change.deleted_files))
     if not repo_path or change.opaque_write or not paths:
         return True
+    if _only_index_changes(change, repo_path):
+        return False
     command = change.action_input or change.target
     for path in paths:
         if "$" in path:

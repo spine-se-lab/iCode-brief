@@ -1,6 +1,16 @@
-# Brief 0082 · iCode 目录扩展
+# Brief 0087 · iCode 目录扩展
 
 适配 iCode 0.39.0 的 main 快照 `f2edd1df`。直接使用 Python 扩展加载器，无需修改宿主、安装额外的 Brief 包或注册 TUI 命令。部分实现仍引用 iCode 内部 Python 类型，升级 iCode 后请重新验证。
+
+## 需求状态更新
+
+同一批改动后，若新 Claim 记录了同一测试文件的完整通过结果，Brief 会在发布前将它关联回受影响的需求，并用当前断言逐项复核。没有可信的新验证或复核失败时，旧结论仍会过期。
+
+When a new Claim records a complete rerun of the same test file after edits, Brief links the run back to affected requirements and checks each verdict against the current assertions before publishing. Without valid new support, earlier conclusions can still expire.
+
+一条 Claim 可以关联多项相关需求。模型要逐项说明依据，单靠整套测试通过的数量不能关闭需求。能确认只改了一条命名测试的断言时，仅重新检查引用该测试的需求。提交后又修改文件时，工作区干净的结论也会过期。改动范围不明确时，可能需要重新验证多项需求。
+
+A Claim can support several related requirements. Each verdict has its own cited evidence and checked cases. An isolated assertion edit reopens its dependent requirements. A later workspace change also invalidates a clean-tree observation. Changes with unknown scope can require broader verification.
 
 ## 安装与使用
 
@@ -19,9 +29,12 @@
 - 0079：上一版 Brief 显示已满足、这一版不再满足的需求，会在 Brief 开头列出，并按原因合并，例如“R1–R17 之前由 E-028 支持，E-034 改动了某个测试文件后需要重新验证”，同时给出可一次恢复它们的测试文件。原因相同或依赖同一条 Claim 的需求共用一次 `inspect_brief`，不再逐条提示。整套测试命令后面接了 `git add` 等命令时，仍按套件运行处理，测试名可从同一文件此前的单独运行中取回。
 - 插件目录：`icode.plugin.yaml` 和 `tools/`、`hooks/`、`contexts/`、`runtime/`、`model/`、`ui/` 六个扩展点配置在顶层；`hooks/` 里同时有工具钩子（after_tool、on_tool_result）和模型钩子（before_model、after_model），`runtime/` 对应 iCode 的 `@extension.runtime`。代码在 `scripts/brief/` 下，其中 `adapters/` 对接 iCode，`implementation/` 是不依赖 iCode 的核心。
 - 0081：名称统一为 brief，逻辑不变。扩展目录由 `extensions/compass/` 改为 `extensions/brief/`，Agent 的 `extensions` 列表里写 `brief`；四个工具改名为 `inspect_brief`、`update_brief_requirements`、`update_brief`、`review_brief`；配置文件由 `compass.json` 改为 `brief.json`，数据目录由 `extension-data/compass/` 改为 `extension-data/brief/`。从旧版升级时删除旧的 `extensions/compass/`，并按新名字改 Agent 配置、配置文件名和 `maintenance-profile.txt` 的位置。旧会话在 `extension-data/compass/` 下的记录不会被读取，Brief 从空开始。
+- 0084 只使用当前有效的验证建议。查阅时区分独立启动与重复执行。若自建测试的断言与需求冲突，先检查实现和无依赖场景，修复后复验。同一缺口反复出现时，说明具体阻塞原因，避免换名重测。
+- 0083：仅操作 Git 索引且能完整识别写入范围时，保留与索引无关的测试证据。对独立性要求，模型会看到两次启动之间的断言，以区分首次按需启动和重复启动。若复核返回 needs_inspect，按提示单独查阅后应再次调用 review_brief。只有实际完成复核才会清除续查提醒。未解决的维护操作仍会阻止 review_ready。
 - 0082：最终复核会核对因缺少更新观察而被拒的仓库状态停用请求。如果旧结论已经过期、无活动依赖，原替代提案又被后续结论替代，所有受影响的仓库要求都已用更新的同目录、同分支提交和干净工作区证据确认，复核会将旧请求标为已失效并保留原拒绝记录。其余未解决操作仍会阻止复核完成。
 - `review_ready` 表示复核已生成。请同时看 `assessment` 和 `open_items`，有 `partial` 或 `unverified` 时仍要处理。提交后可用 `git status --short --branch && git log --oneline -1` 确认同仓库、同分支、干净工作区和提交号。行为需求仍需测试。
-- 独立版没有旧版的 `/brief` 面板和命令。可对包含 `extension-data/` 的会话目录执行以下只读查询。输出包含 Brief、需求状态、待处理观察数和延期标记，请按会话内容保护。
+- 要使用界面快捷指令，将扩展里的 `shortcuts/brief.md` 放到配置目录的 `shortcuts/brief.md`，保留同名文件中的自定义内容备份。选择已启用 Brief 的 Agent。输入 `/brief status` 并回车，在快捷指令展开后再回车发送。当前 iCode 的 Textual 界面会打开原来的只读弹窗。可切换需求、约束、Claim 和证据页，选中条目按 Enter 查看详情，按 Esc 返回。点击 Brief & History 可以查看历史。状态统计只反映账本，未评估项显示为 unassessed。
+- 快捷指令经过主模型，可能产生费用。状态弹窗读取当前快照，不触发维护模型，不处理排队的证据。弹窗中的更新按钮停用，关闭后可用 `/brief update brief` 请求维护。无弹窗环境返回文本状态。`/brief check` 和 `/brief check R10` 保持可用。
 
 ```sh
 uv run python -I ~/.chrys/extensions/brief/status.py /absolute/path/to/session
@@ -31,6 +44,10 @@ uv run python -I ~/.chrys/extensions/brief/status.py /absolute/path/to/session
 
 ## English
 
+In 0084, current assessments guide inspection, updates and review. Distinguish a missing independent check from a contradictory test expectation. Reuse matching evidence, trace the implementation and verify a fix against the same failing case. Report unresolved gaps instead of repeating equivalent checks.
+
+In 0083, verified Git index maintenance preserves unrelated test evidence. Isolation assessments compare ordered assertions and distinguish first use of a dependency from reactivation. After a review requests an inspection, look up the requested records alone and call review_brief again. The reminder clears when a review runs. Independent unresolved maintenance still blocks review_ready.
+
 In 0082, final review can retire an obsolete repository-state deactivation rejected for lack of a newer observation. The old claim must have expired without active dependents. A later successor must independently support every affected repository requirement with current evidence of a clean checkout and commit in the same directory and on the same branch. The original rejection remains in the audit history. Other unresolved operations still block review.
 
 Tested against iCode 0.39.0 at `f2edd1df`. Extract the ZIP into `~/.chrys/extensions/` (Windows `%APPDATA%/chrys/extensions/`) so that `brief/__init__.py` sits directly below that directory. Install trusted code only. Avoid duplicate Python entry points or files named brief. Restart iCode and enable brief under the agent's Tools → Extensions. Recheck compatibility after host upgrades because some internal Python types are still used.
@@ -39,4 +56,4 @@ All maintenance requests, including short checks, use the 0076 client path when 
 
 Since 0081 every name is brief: install to `extensions/brief/`, list `brief` in the agent's `extensions`, and use `brief.json` and `extension-data/brief/`. The tools are `inspect_brief`, `update_brief_requirements`, `update_brief` and `review_brief`. Records an older version wrote under `extension-data/compass/` are not read.
 
-Briefs arrive in model context. Ordinary tool callbacks process previously confirmed results. Interrupted work retains a retry cursor. A text-only finish can leave the last batch for the next turn. Since 0079 a Brief lists, grouped by cause, the requirements that the previous Brief showed as met and that lost their support, with the test files whose rerun can restore them; requirements that share a cause or a Claim share one inspection. A suite run followed by `git add` in the same command still counts as a suite run. Follow a suggested inspection before choosing another tool. Skipping it can return `needs_inspect` once for that gap. Call `review_brief` after the last check. A `review_ready` report may still list open requirements. Git status and HEAD can support a commit on the same branch. Behaviour still needs a passing test. The read-only command above accepts the session directory containing `extension-data/`. No custom slash commands or TUI panel are installed.
+Briefs arrive in model context. Ordinary tool callbacks process previously confirmed results. Interrupted work retains a retry cursor. A text-only finish can leave the last batch for the next turn. Since 0079 a Brief lists, grouped by cause, the requirements that the previous Brief showed as met and that lost their support, with the test files whose rerun can restore them; requirements that share a cause or a Claim share one inspection. A suite run followed by `git add` in the same command still counts as a suite run. Follow a suggested inspection before choosing another tool. Skipping it can return `needs_inspect` once for that gap. Call `review_brief` after the last check. A `review_ready` report may still list open requirements. Git status and HEAD can support a commit on the same branch. Behaviour still needs a passing test. The read-only command above accepts the session directory containing `extension-data/`. Copy the bundled shortcuts/brief.md into the iCode configuration shortcuts directory. Submit /brief status after shortcut expansion to open the read-only dialog in the iCode Textual interface. This uses a chat turn and can incur main model charges. Other frontends receive a text summary. Use /brief update brief separately for maintenance.
