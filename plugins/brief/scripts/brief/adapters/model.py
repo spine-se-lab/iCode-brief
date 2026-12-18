@@ -219,6 +219,8 @@ class SelectedModel:
             )
         if self.report_usage and response.usage_details:
             self.report_usage(response.usage_details)
+        if response.finish_reason == "length":
+            raise ModelCallError("truncated")
         if response.finish_reason != "stop" or not response.text:
             raise RuntimeError("Brief maintenance response incomplete")
         return ModelReply(response.text, response.usage_details)
