@@ -1,6 +1,7 @@
 """First layer: the plugin's extension-point files name the function behind every point.
 
-Nothing else in Brief registers with iCode. ``load`` reads the plugin manifest
+The plugin root ``__init__.py``, the entry the released iCode loads, takes the tools
+registered here and registers the other points in its own code. ``load`` reads the plugin manifest
 (``icode.plugin.yaml``), follows ``x-brief-integration.extension_points`` to one
 folder and one YAML file per point (``tools/brief.yaml``, ``hooks/brief.yaml``, …), imports each named function and registers it in file order.
 A manifest or point file that is incomplete, names an unknown key or a function

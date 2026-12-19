@@ -49,7 +49,8 @@ jobs:
             artifact: linux
             os: linux
             workers: 4
-            pytest_args: tests --ignore=tests/architecture --ignore=tests/app/tui
+            # The Brief plugin keeps its tests beside its code; they run in this shard only.
+            pytest_args: tests --ignore=tests/architecture --ignore=tests/app/tui plugins/brief/tests
           # The TUI suite fills three runners, cut the same on every platform
           # by directory at measured, roughly even points: the main screen's
           # and terminal tests; widgets', behaviors', themes' and settings';

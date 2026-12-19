@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
 from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
@@ -36,6 +37,10 @@ INSPECT_IDS = (
     "linked Claims; a C ID shows the Claim and its Evidence; an E ID shows the recorded command and output."
 )
 _CONTRACT_POLICY_VERSION = 5
+# A failed automatic attempt holds off the next one: one minute, doubling to a quarter of an hour.
+_RETRY_BASE_SECONDS = 60
+_RETRY_MAX_SECONDS = 900
+_RETRY = "maintenance_retry"
 _BRIEF_INVOCATION_RE = re.compile(
     r"(?:please\s+)?(?:call|use|invoke)\s+"
     r"(?:inspect_brief|update_brief_requirements|update_brief|review_brief)\s*(?:\(\))?"
@@ -61,6 +66,11 @@ def task_messages(inputs: list[dict[str, Any]]) -> tuple[str, ...]:
         text = "".join(kept).strip().rstrip("，,；;").strip()  # noqa: RUF001 -- literal Chinese punctuation
         texts.append(text or item["text"])
     return tuple(texts)
+
+
+def _retry_hold(failures: int) -> int:
+    """Seconds the next automatic attempt waits after *failures* failed ones in a row."""
+    return min(_RETRY_BASE_SECONDS * 2 ** min(failures - 1, 8), _RETRY_MAX_SECONDS)
 
 
 class GateError(ValueError):
@@ -166,6 +176,7 @@ class BriefGate:
         self.lock = asyncio.Lock()
         self.closed = False
         self.standalone = False
+        self.clock = time.time  # wall time: the retry hold is saved with the session
         self.session: BriefSession | None = None
         self._checkpoint: object = None
         self._state: dict[str, Any] | None = None
@@ -184,6 +195,8 @@ class BriefGate:
         saved.pop("resume_review", None)
         saved.pop("action_history", None)
         saved.pop("last_open", None)
+        # New task text is a reason to try again: an attempt that failed for want of it must not delay this one.
+        saved.pop(_RETRY, None)
         saved.get("delivery", {}).get("inspection_request", {}).pop("resume_review", None)
         inputs.append({"id": message_id, "text": text})
         self.store.save(saved)
@@ -270,7 +283,7 @@ class BriefGate:
 
     def acknowledge_request(self, sequence: int) -> None:
         """Record entry into a model request, not provider success or task completion."""
-        delivery = self.state()[STATE].get("delivery", {})
+        delivery = (self.state().get(STATE) or {}).get("delivery", {})
         if sequence <= delivery.get("requested_sequence", 0):
             return
         if sequence > delivery.get("latest", {}).get("sequence", 0):
@@ -286,7 +299,8 @@ class BriefGate:
         self.store.save(self.state()[STATE])
 
     def _inspection_action(self) -> dict:
-        delivery = self.state()[STATE].get("delivery", {})
+        # A session whose first input was a command has no saved state yet.
+        delivery = (self.state().get(STATE) or {}).get("delivery", {})
         request = delivery.get("inspection_request")
         if not request or request.get("confirmed"):
             return {}
@@ -714,10 +728,14 @@ class BriefGate:
 
         The same lock serializes explicit and automatic checks. Failed windows
         retain their cursor in standalone mode, even when the cooldown has already advanced.
+        A failed attempt holds off the next automatic one (``_retry_held``): observations are
+        still recorded, and update_brief or review_brief retries at once.
         """
         async with self.lock:
             session = await self.ready()
             await self.flush_observations(session)
+            if self._retry_held():
+                return None
             state = session.claims.snapshot().state
             changed = not self.requirements_missing(session) and self.requirements_outdated(session)
             saved = self.state()[STATE]
@@ -726,7 +744,7 @@ class BriefGate:
                 # A pre-upgrade timeout could have persisted an attempt but no retry cursor.
                 target = state.last_maintenance_attempt_step
             if target and target > state.processed_evidence_seq:
-                return await self._update_brief(session, flush_pending=True)
+                return await self._automatic_update(session, flush_pending=True)
             if saved.get("retry_through_seq"):
                 saved.pop("retry_through_seq")
                 self.save()
@@ -740,7 +758,36 @@ class BriefGate:
                     return None
             if self.standalone and (changed or self.requirements_missing(session)):
                 self._remember_window(session)
-            return await self._update_brief(session)
+            return await self._automatic_update(session)
+
+    def _retry_held(self) -> bool:
+        """Whether a failed automatic attempt still holds off the next one.
+
+        A hold further ahead than the longest one is a clock that moved back: it has lapsed.
+        """
+        retry = (self.state().get(STATE) or {}).get(_RETRY)
+        return bool(retry) and 0 < retry["not_before"] - self.clock() <= _RETRY_MAX_SECONDS
+
+    async def _automatic_update(self, session: BriefSession, **options: bool) -> dict[str, Any]:
+        """One automatic attempt, counted as failed until ``_update_brief`` clears the count on success.
+
+        The count is saved before the model call: recording a failure afterwards
+        would miss the call that never returns, which the host cancels from outside,
+        past any except clause. The hold is timed again when the attempt ends, since
+        a hung call outlasts a hold stamped at its start.
+        """
+        saved = self.state()[STATE]
+        failures = (saved.get(_RETRY) or {}).get("failures", 0) + 1
+        saved[_RETRY] = {"failures": failures, "not_before": self.clock() + _retry_hold(failures)}
+        self.store.save(saved)
+        try:
+            return await self._update_brief(session, **options)
+        finally:
+            # No await here: this also runs while the attempt is being cancelled.
+            saved = None if self.closed or self._state is None else self._state.get(STATE)
+            if saved is not None and (retry := saved.get(_RETRY)):
+                retry["not_before"] = self.clock() + _retry_hold(retry["failures"])
+                self.store.save(saved)
 
     def _remember_window(self, session: BriefSession) -> None:
         evidence = session.evidence.snapshot()
@@ -1183,7 +1230,12 @@ class BriefGate:
                 # Do not retry an already failed window merely because the turn ended.
                 if not state.last_maintenance_ok and latest <= state.last_maintenance_attempt_step:
                     return None
-                outcome = await self._update_brief(session, flush_pending=True, stage_end=True)
+                if self._retry_held():
+                    # The end of a turn is no reason to cut the hold short; keep the window for the retry.
+                    if self.standalone:
+                        self._remember_window(session)
+                    return None
+                outcome = await self._automatic_update(session, flush_pending=True, stage_end=True)
                 if outcome["maintenance_error"] not in {"", "partial_delta"}:
                     return outcome
             saved = self.state()[STATE]
@@ -1337,6 +1389,7 @@ class BriefGate:
             if result["maintenance_error"] in {"", "partial_delta"} or accepted_partial:
                 self.queue_brief(session)
                 saved = self.state()[STATE]
+                saved.pop(_RETRY, None)
                 if state.processed_evidence_seq >= saved.get("retry_through_seq", 0):
                     saved.pop("retry_through_seq", None)
                     if not saved.get("pending") and saved.get("standalone_pending_maintenance") == "automatic":

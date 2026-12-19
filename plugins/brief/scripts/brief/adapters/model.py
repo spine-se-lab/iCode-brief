@@ -10,6 +10,7 @@ from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
 from chrys.extensions import Model, ModelMessage
+from chrys.foundation.errors import ErrorKind, classify_error
 from chrys.foundation.text.tokenizer import MixedLanguageTokenizer
 from chrys.foundation.trajectory.context import side_call_scope
 from chrys.kernel import Message
@@ -31,6 +32,43 @@ if TYPE_CHECKING:
 # extension budget. The host still owns admission across all extensions.
 _REQUEST_SHARE = 65536 // 8
 _TOKENIZER = MixedLanguageTokenizer()
+_DROPPED_OPTIONS = ("tools", "tool_choice", "max_completion_tokens", "max_output_tokens", "reasoning_effort")
+
+
+def maintenance_options(profile: ModelProfile, max_output_tokens: int, *, json_mode: bool = True) -> dict[str, Any]:
+    """The request options of one maintenance call on *profile*.
+
+    The profile keeps its routing, headers and credentials; its tools and
+    reasoning controls are left out. *json_mode* adds zero temperature and
+    ``response_format: json_object``, which only OpenAI-compatible endpoints
+    take. The Anthropic client reads ``response_format`` as a JSON schema, and
+    Anthropic refuses a set temperature beside thinking and a thinking budget
+    at or above ``max_tokens``: there none of the three is sent, and the
+    instructions alone ask for the JSON object, as on the callback transport.
+    """
+    options = deepcopy(effective_chat_options(profile) or {})
+    for key in _DROPPED_OPTIONS:
+        options.pop(key, None)
+    options["max_tokens"] = max_output_tokens
+    if profile.provider == "anthropic":
+        options.pop("thinking", None)
+        return options
+    if json_mode:
+        options.update(temperature=0, response_format={"type": "json_object"})
+    extra = options["extra_body"] = dict(options.get("extra_body") or {})
+    if "openrouter.ai" in profile.base_url:
+        extra["reasoning"] = {"enabled": False}
+    elif profile.provider == "deepseek-openai":
+        extra["thinking"] = {"type": "disabled"}
+    return options
+
+
+def _unfenced(text: str) -> str:
+    """A reply that is one Markdown code block, without the fence: no JSON mode held the model to a bare object."""
+    stripped = text.strip()
+    if not stripped.startswith("```") or not stripped.endswith("```") or stripped.count("```") != 2:
+        return text
+    return stripped[3:-3].partition("\n")[2].strip() or text
 
 
 def _host_limit(title: str, instructions: str, prompt: str) -> int | None:
@@ -67,6 +105,8 @@ class SelectedModel:
         self.client = None
         self.closed = False
         self.lock = asyncio.Lock()
+        # Cleared once the endpoint refuses the JSON-mode options; later calls then skip them.
+        self._json_mode = True
         self._host: ContextVar[Model | None] = ContextVar("brief_callback_model", default=None)
 
     def bind(self, model: Model | None) -> Token[Model | None]:
@@ -163,46 +203,65 @@ class SelectedModel:
         max_output_tokens: int,
         timeout_seconds: float,
     ) -> ModelReply:
-        options = deepcopy(effective_chat_options(self.profile) or {})
-        # Keep the selected provider's routing, headers and credentials. Only
-        # maintenance-specific output controls differ from the main request.
-        for key in ("tools", "tool_choice", "max_completion_tokens", "max_output_tokens", "reasoning_effort"):
-            options.pop(key, None)
-        options.update(max_tokens=max_output_tokens, temperature=0, response_format={"type": "json_object"})
-        extra = options["extra_body"] = dict(options.get("extra_body") or {})
-        if "openrouter.ai" in self.profile.base_url:
-            extra["reasoning"] = {"enabled": False}
-        elif self.profile.provider == "deepseek-openai":
-            extra["thinking"] = {"type": "disabled"}
         messages = [
             Message("system", [instructions]),
             Message("user", [user_prompt]),
         ]
+        async with self.lock:
+            if self.closed:
+                raise RuntimeError("Brief model is closed")
+            if self.client is None:
+                self.client = await create_client(self.profile)
+        plain = maintenance_options(self.profile, max_output_tokens, json_mode=False)
+        options = maintenance_options(self.profile, max_output_tokens, json_mode=self._json_mode)
+        # One budget for both requests: a refusal of the options comes back at once.
+        async with asyncio.timeout(timeout_seconds):
+            try:
+                response = await self._request(messages, options, response_schema, timeout_seconds)
+            except Exception as exc:
+                if options == plain or classify_error(exc).kind is not ErrorKind.REQUEST_REJECTED:
+                    raise
+                # The endpoint may refuse the forced temperature or JSON mode (reasoning models
+                # take only their default temperature): ask once more with the profile's own options.
+                options = plain
+                response = await self._request(messages, options, response_schema, timeout_seconds)
+                self._json_mode = False
+        if self.report_usage and response.usage_details:
+            self.report_usage(response.usage_details)
+        if response.finish_reason == "length":
+            raise ModelCallError("truncated")
+        if response.finish_reason != "stop" or not response.text:
+            raise RuntimeError("Brief maintenance response incomplete")
+        text = response.text if "response_format" in options else _unfenced(response.text)
+        return ModelReply(text, response.usage_details)
+
+    async def _request(
+        self,
+        messages: list[Message],
+        options: Mapping[str, Any],
+        response_schema: Mapping[str, Any],
+        timeout_seconds: float,
+    ) -> Any:
+        """Send one request with *options* and record it; the caller owns the time budget."""
         call_id = (
             self.diagnostics.begin(
                 transport="selected_profile",
                 model=self.profile.model_id,
                 provider=self.profile.provider,
                 system_prompt=messages[0].text,
-                user_prompt=user_prompt,
+                user_prompt=messages[1].text,
                 response_schema=dict(response_schema),
-                max_output_tokens=max_output_tokens,
+                max_output_tokens=options["max_tokens"],
                 timeout_seconds=timeout_seconds,
-                temperature=0,
-                response_format=options["response_format"],
+                temperature=options.get("temperature"),
+                response_format=options.get("response_format"),
             )
             if self.diagnostics is not None
             else None
         )
         try:
-            async with self.lock:
-                if self.closed:
-                    raise RuntimeError("Brief model is closed")
-                if self.client is None:
-                    self.client = await create_client(self.profile)
             with side_call_scope("brief_maintenance"):
-                async with asyncio.timeout(timeout_seconds):
-                    response = await get_final_response(self.client, messages, stream=False, options=options)
+                response = await get_final_response(self.client, messages, stream=False, options=options)
         except BaseException as exc:
             if call_id is not None:
                 self.diagnostics.response(
@@ -217,13 +276,7 @@ class SelectedModel:
                 finish_reason=response.finish_reason,
                 usage=dict(response.usage_details or {}),
             )
-        if self.report_usage and response.usage_details:
-            self.report_usage(response.usage_details)
-        if response.finish_reason == "length":
-            raise ModelCallError("truncated")
-        if response.finish_reason != "stop" or not response.text:
-            raise RuntimeError("Brief maintenance response incomplete")
-        return ModelReply(response.text, response.usage_details)
+        return response
 
     async def aclose(self) -> None:
         async with self.lock:

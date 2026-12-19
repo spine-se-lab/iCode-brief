@@ -152,7 +152,7 @@ artifacts = ["src/chrys/foundation/vendor/ripgrep/*"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
-testpaths = ["tests"]
+testpaths = ["tests", "plugins/brief/tests"]
 # ``worksteal``, as CI runs: xdist's default ``load`` scheduler hands each worker
 # its share of the queue up front once tests take ~0.1 s, so the slow TUI files
 # left on one worker finish minutes after the others went idle.

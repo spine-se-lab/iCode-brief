@@ -1,3 +1,5 @@
+# Read by the manifest-driven entry (scripts/brief). The released iCode loads the plugin root
+# __init__.py, which registers its own hooks (stage, offer, reply, capture) around these functions.
 # Tool hooks. Stage identity and digests only. Optional delivery uses an already queued Brief.
 after_tool:
   - call: adapters.hooks.tool_calls:observe_execution

@@ -2122,8 +2122,13 @@ def _retrieval_excerpt(text: str, terms: frozenset[str]) -> str:
         middle = 125 <= offset < len(text) - 125
         previous_at_edge = best_start < 125 or best_start >= len(text) - 125
         if score > best_score or (score > 0 and score == best_score and middle and previous_at_edge):
-            match = next(match for match in _CONTRADICTION_TOKEN_RE.finditer(line) if match.group().casefold() in terms)
-            best_start, best_score = offset + match.start(), score
+            # The score is counted on the case-folded line, where ß or a ligature becomes ASCII and
+            # joins a word that the original line splits: such a line is kept from its start.
+            match = next(
+                (match for match in _CONTRADICTION_TOKEN_RE.finditer(line) if match.group().casefold() in terms),
+                None,
+            )
+            best_start, best_score = offset + (match.start() if match else 0), score
         offset += len(line)
     if not best_score:
         return evidence_excerpt(text)

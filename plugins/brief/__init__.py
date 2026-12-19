@@ -1,4 +1,12 @@
-"""Brief requirements, evidence and Brief for the stock iCode extension loader."""
+"""Brief requirements, evidence and Brief for the stock iCode extension loader.
+
+This module is the entry iCode runs: the loader imports it from
+``<config_dir>/extensions/brief/`` and takes ``extension``. The tools come from
+the manifest-driven declaration (``scripts/brief``, read from ``tools/brief.yaml``).
+The user-input capture, the ``brief_tools`` context, the tool and model hooks and
+the runtime are registered here, around the adapter functions the point files
+name, with the maintenance trigger a host without a prepare seam needs.
+"""
 
 from __future__ import annotations
 
