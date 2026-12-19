@@ -44,7 +44,9 @@ def assessment_label(snapshot: ClaimSnapshot, identity: str) -> str:
     """A lapsed verdict never counts as met. Keep missing assessments visible."""
     row = snapshot.state.requirement_status.get(identity)
     coverage = snapshot.state.requirement_coverage.get(identity)
-    if (row and row.expired) or (coverage and coverage.expired_ids and not coverage.assessed):
+    if (row and row.expired) or (
+        coverage and not coverage.review_only and coverage.expired_ids and not coverage.assessed
+    ):
         return "expired"
     return row.status if row else "unassessed"
 

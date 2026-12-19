@@ -75,7 +75,12 @@ ASSESSED_NOTE = (
 )
 
 
-def requirement_legend(levels=(), *, compact=False) -> str:
+def requirement_legend(levels=(), *, compact=False, review_only=False) -> str:
+    if review_only:
+        return (
+            "Legend (also used below): ! = not reviewed or unverified; ? = partial; unmarked = met at last review. "
+            "Claim links and evidence can change between reviews. Call review_brief() to update statuses."
+        )
     return (
         "Legend (also used below): ! = no strong evidence recorded; "
         "? = limited support. "
@@ -494,6 +499,8 @@ def _coverage_marker(coverage: RequirementCoverage) -> str:
     """
     if coverage.assessed:
         return {"met": "", "partial": "? ", "unverified": "! "}[coverage.assessed]
+    if coverage.review_only:
+        return "! "
     if coverage.level == "repo_test":
         return ""
     if coverage.level in {"repo", "new_test"}:
@@ -514,7 +521,8 @@ def _append_requirement_section(
         return
     lines.extend(("", title))
     if show_legend:
-        lines.append(requirement_legend())
+        review_only = any(row.review_only for row in snapshot.state.requirement_coverage.values())
+        lines.append(requirement_legend(review_only=review_only))
         if any(
             snapshot.state.requirement_coverage.get(requirement_id, RequirementCoverage()).assessed
             for requirement_id, _ in items
@@ -978,7 +986,8 @@ def _render_minimal_brief(
             rows.append(row)
         lines.append(f"{title}:")
         if prefix == "R" or not any(identity.startswith("R") for identity, _ in requirements):
-            lines.append(requirement_legend(compact=True))
+            review_only = any(row.review_only for row in snapshot.state.requirement_coverage.values())
+            lines.append(requirement_legend(compact=True, review_only=review_only))
             if any(
                 snapshot.state.requirement_coverage.get(identity, RequirementCoverage()).assessed
                 for identity, _ in requirements

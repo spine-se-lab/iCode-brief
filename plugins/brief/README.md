@@ -12,6 +12,18 @@ When a new Claim records a complete rerun of the same test file after edits, Bri
 
 A Claim can support several related requirements. Each verdict has its own cited evidence and checked cases. An isolated assertion edit reopens its dependent requirements. A later workspace change also invalidates a clean-tree observation. Changes with unknown scope can require broader verification.
 
+### 何时更新需求状态
+
+默认只有 `review_brief()` 会评估需求和约束。过程中仍然提取需求、收集证据、维护 Claim 和关联关系、更新 Brief。首次评审前没有达标结论。之后显示上次评审的结果。改动代码或补验后，请再次调用 `review_brief()`。变更任务要求时会清除旧要求的结论。
+
+如需恢复过程中的自动评估，在 iCode 配置目录的 `brief.json` 中加入以下字段，保留原有配置，然后重启 iCode。删除该字段或设为 `false` 可恢复默认行为。
+
+```json
+{"auto_update_requirement_status": true}
+```
+
+Only `review_brief()` updates requirement and constraint verdicts by default. Evidence collection, Claim maintenance and Brief refreshes continue between reviews. Run another review after edits or checks. Set `auto_update_requirement_status` to `true` in `brief.json` and restart iCode to enable automatic verdicts.
+
 ## 安装与使用
 
 1. 退出 iCode。配置目录通常是 macOS/Linux 的 `~/.chrys` 或 Windows 的 `%APPDATA%/chrys`。扩展使用你的进程权限，只安装可信代码。

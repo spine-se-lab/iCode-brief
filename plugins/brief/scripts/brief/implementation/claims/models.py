@@ -137,6 +137,9 @@ class RequirementCoverage:
 
     Derived from the requirement's ``RequirementStatus`` record while that record stands."""
 
+    review_only: bool = False
+    """In review-only mode coverage levels describe evidence, never a verdict."""
+
 
 REQUIREMENT_STATUSES: Final[tuple[str, ...]] = ("met", "partial", "unverified")
 REQUIREMENT_SUBJECTS: Final[tuple[str, ...]] = ("behaviour", "repository_state")
@@ -325,6 +328,8 @@ class ClaimState:
     maintenance_rejections: tuple[dict, ...] = ()
     requirement_checks: tuple[RequirementCheck, ...] = ()
     requirement_status: dict[str, RequirementStatus] = field(default_factory=dict)
+    pending_status_checks: dict[str, bool] = field(default_factory=dict)
+    """Pending evidence changes by requirement. True means lost support, False means additional evidence."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -382,6 +387,13 @@ def parse_claims(raw: object) -> ClaimSnapshot:
         if isinstance(state_map.get("maintenance_rejections", []), (list, tuple))
         else (),
         requirement_status=_parse_requirement_status(state_map.get("requirement_status")),
+        pending_status_checks={
+            key: lost
+            for key, lost in state_map["pending_status_checks"].items()
+            if isinstance(key, str) and _is_requirement_id(key) and isinstance(lost, bool)
+        }
+        if isinstance(state_map.get("pending_status_checks"), dict)
+        else {},
         requirement_checks=tuple(
             (
                 check
@@ -454,6 +466,7 @@ def serialize_claims(snapshot: ClaimSnapshot) -> dict[str, object]:
             "maintenance_cursor_version": snapshot.state.maintenance_cursor_version,
             "last_maintenance_error": snapshot.state.last_maintenance_error,
             "maintenance_rejections": list(snapshot.state.maintenance_rejections),
+            "pending_status_checks": dict(snapshot.state.pending_status_checks),
             "requirement_checks": [asdict(check) for check in snapshot.state.requirement_checks],
             "maintenance_degraded_after_step": snapshot.state.maintenance_degraded_after_step,
             "requirement_coverage": {
@@ -462,6 +475,7 @@ def serialize_claims(snapshot: ClaimSnapshot) -> dict[str, object]:
                     "level": coverage.level,
                     "expired_ids": list(coverage.expired_ids),
                     "assessed": coverage.assessed,
+                    "review_only": coverage.review_only,
                 }
                 for requirement_id, coverage in snapshot.state.requirement_coverage.items()
             },
@@ -614,6 +628,7 @@ def _parse_requirement_coverage(
             level=level,
             expired_ids=tuple(value for value in _strings(expired_ids) if value in recorded_ids),
             assessed=assessed if assessed in REQUIREMENT_STATUSES else "",
+            review_only=isinstance(raw_coverage, dict) and raw_coverage.get("review_only") is True,
         )
     return result
 

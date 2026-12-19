@@ -149,6 +149,7 @@ class BriefGate:
         brief_budget_chars: int | None = None,
         requirement_excerpt_chars: int = 80,
         claim_excerpt_chars: int = 160,
+        auto_update_requirement_status: bool = False,
     ) -> None:
         self.model = model
         self.artifacts = artifacts
@@ -160,6 +161,7 @@ class BriefGate:
         self.brief_budget_chars = brief_budget_chars
         self.requirement_excerpt_chars = requirement_excerpt_chars
         self.claim_excerpt_chars = claim_excerpt_chars
+        self.auto_update_requirement_status = auto_update_requirement_status
         self.store = SessionStore(directory, artifacts)
         self.lock = asyncio.Lock()
         self.closed = False
@@ -210,6 +212,7 @@ class BriefGate:
             repo_path=lambda: str(self.cwd),
             detail_entry="inspect_brief",
         )
+        session.claims.review_only = not self.auto_update_requirement_status
         if saved is not None and saved.get("version") != 1:
             raise GateError("Unsupported Brief tool state version.")
         if saved is not None and saved.get("core") is not None:
@@ -246,6 +249,7 @@ class BriefGate:
         latest = self.latest_brief()
         if latest and (
             latest.get("claim_projection_version") != 19
+            or latest.get("auto_update_requirement_status", True) != self.auto_update_requirement_status
             or latest.get("brief_budget_chars") != self.brief_budget_chars
             or latest.get("requirement_excerpt_chars", 80) != self.requirement_excerpt_chars
             or latest.get("claim_excerpt_chars", 160) != self.claim_excerpt_chars
@@ -494,6 +498,7 @@ class BriefGate:
         if (
             not notice
             and snapshot.state.requirement_status
+            and not snapshot.state.pending_status_checks
             and all(
                 (coverage := snapshot.state.requirement_coverage.get(identity)) and coverage.assessed == "met"
                 for identity, _ in requirement_entries(session.goals.snapshot())
@@ -516,6 +521,7 @@ class BriefGate:
             previous.get("body") == body
             and previous.get("inspect_gap") == gap
             and previous.get("claim_projection_version") == 19
+            and previous.get("auto_update_requirement_status", True) == self.auto_update_requirement_status
             and previous.get("brief_budget_chars") == self.brief_budget_chars
             and previous.get("requirement_excerpt_chars", 80) == self.requirement_excerpt_chars
             and previous.get("claim_excerpt_chars", 160) == self.claim_excerpt_chars
@@ -531,6 +537,7 @@ class BriefGate:
             "revision": session.claims.snapshot().state.revision,
             "body": body,
             "claim_projection_version": 19,
+            "auto_update_requirement_status": self.auto_update_requirement_status,
             "brief_budget_chars": self.brief_budget_chars,
             "requirement_excerpt_chars": self.requirement_excerpt_chars,
             "claim_excerpt_chars": self.claim_excerpt_chars,
@@ -747,7 +754,11 @@ class BriefGate:
             if redirect := self._redirect_once():
                 return redirect
             result = await self._update_brief(session, flush_pending=True)
-            if result["outcome"] == "unchanged" and not result["maintenance_error"]:
+            if (
+                self.auto_update_requirement_status
+                and result["outcome"] == "unchanged"
+                and not result["maintenance_error"]
+            ):
                 await self._recheck_inspected(session, result)
             result.update(await self._verification_plan(session))
             return result
@@ -760,7 +771,9 @@ class BriefGate:
         for identity, _ in requirement_entries(session.goals.snapshot()):
             row = state.requirement_status.get(identity)
             coverage = state.requirement_coverage.get(identity)
-            if (row and row.expired) or (coverage and coverage.expired_ids and not coverage.assessed):
+            if (row and row.expired) or (
+                self.auto_update_requirement_status and coverage and coverage.expired_ids and not coverage.assessed
+            ):
                 expired.append(identity)
             elif not coverage or coverage.assessed != "met":
                 pending.setdefault(coverage.assessed if coverage and coverage.assessed else "unverified", []).append(
@@ -819,6 +832,8 @@ class BriefGate:
         if actions and not expired:
             focus = next(iter(actions))
             plan["next_check"] = f"{focus}: " + repeats.get(focus, "") + " " + actions[focus]["next"]
+        if state.pending_status_checks:
+            plan["next_check"] = "Evidence changed since the last review. Call review_brief() to reassess it."
         if self.standalone:
             plan.update(self._inspection_action())
         return plan
@@ -897,6 +912,9 @@ class BriefGate:
             closing, ran = await self._closing_review(session)
             if ran and "error" not in closing:
                 error = session.maintenance_status().error
+            if session.claims.apply_pending_status_checks():
+                self.queue_brief(session)
+                self.state()[STATE].pop("last_open", None)
             # Each requirement still marked and without a standing status is assessed from its cited
             # evidence and the status recorded in the ledger; where it does not hold, the earlier
             # marker stays. The others keep the status, reason and check the ledger already holds.
@@ -1147,10 +1165,9 @@ class BriefGate:
     async def finish_turn(self) -> dict[str, Any] | None:
         """Persist a tail snapshot and finish our own bookkeeping; this is not delivery or a further agent run.
 
-        The agent may edit and re-check after its last review, or never review. The closing pass
-        then runs here, so the saved Brief does not keep markers a recorded later check answers,
-        and what it leaves marked without a standing status is assessed as a review would: the
-        record is saved with the ledger and shown when the session is resumed.
+        Always process outstanding evidence and Claim links. Only automatic mode
+        reassesses requirements here. Otherwise keep the last reviewed statuses
+        across turns until the agent explicitly calls review_brief.
         """
         async with self.lock:
             session = await self.ready()
@@ -1184,7 +1201,8 @@ class BriefGate:
                     },
                 ]
                 self.save()
-            await self._assess_lapsed(session, latest, "turn_end")
+            if self.auto_update_requirement_status:
+                await self._assess_lapsed(session, latest, "turn_end")
             return outcome
 
     async def _assess_lapsed(self, session: BriefSession, latest: int, when: str) -> None:
@@ -1287,7 +1305,7 @@ class BriefGate:
             await self._recover_rejections(session)
             state = session.claims.snapshot().state
             after = state.revision
-            if after > before:
+            if self.auto_update_requirement_status and after > before:
                 # The window changed the ledger: statuses assessed on the old links lapsed.
                 latest = max((item.sequence for item in session.evidence.snapshot()), default=0)
                 await self._assess_lapsed(session, latest, "window")

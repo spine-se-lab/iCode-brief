@@ -77,7 +77,7 @@
   "adapters/icode/session/config.py": {
     "bundle_path": "adapters/session/config.py",
     "source_sha256": "195b2467f797e981880814b78201b88b9d9a815d2d4880abcf9de208d378f122",
-    "bundle_sha256": "195b2467f797e981880814b78201b88b9d9a815d2d4880abcf9de208d378f122"
+    "bundle_sha256": "c492efe1ae645157698864f42ddf65f798e985b33a411b1f2c697e9f0c7213fa"
   },
   "adapters/icode/session/diagnostics.py": {
     "bundle_path": "adapters/session/diagnostics.py",
@@ -132,7 +132,7 @@
   "adapters/icode/ui/commands.py": {
     "bundle_path": "adapters/ui/commands.py",
     "source_sha256": "ef4188a2067c0b3aed1bf8ec7eb2aee5bfad76f908c91605ebce7be35172a16f",
-    "bundle_sha256": "f2f75b18753f3118600bb13d2bc9259c2869ebc0f07db58574659e7a2a99d28d"
+    "bundle_sha256": "6d9d5bbe3f64f3dfdda2e9b9774772ed9bdbc303052e4669f99ea44ebd1aa284"
   },
   "adapters/icode/ui/details.py": {
     "bundle_path": "adapters/ui/details.py",
@@ -142,7 +142,7 @@
   "adapters/icode/ui/presentation.py": {
     "bundle_path": "adapters/ui/presentation.py",
     "source_sha256": "9ea28be4226a2328e340c417c2e98a7ad1058f90c261bfeb30ba12dc97f72ca5",
-    "bundle_sha256": "4b0bdaa0c5935bb96046f613e6105c423e84e3ea13bd145c124ef6bd014fde1a"
+    "bundle_sha256": "43f4cadfc288e83881f462dc89994299e2dfe818d41de6f575007c1778848c4c"
   },
   "adapters/icode/ui/status.py": {
     "bundle_path": "adapters/ui/status.py",
@@ -197,7 +197,7 @@
   "briefing/render.py": {
     "bundle_path": "implementation/briefing/render.py",
     "source_sha256": "2996ae0685dd48e8a7aa5508f769494682a654bcdbf6a3e04f16f301b8a30943",
-    "bundle_sha256": "24e7fc55557523433898810c3eacac693816fb30b73537ff13797a24ec22d83d"
+    "bundle_sha256": "eabe99dbf91c983d944d00544f6a39550c27c9d342707a2f0a5a3b449eec20bb"
   },
   "claims/__init__.py": {
     "bundle_path": "implementation/claims/__init__.py",
@@ -212,7 +212,7 @@
   "claims/inspection.py": {
     "bundle_path": "implementation/claims/inspection.py",
     "source_sha256": "1095a98468210f09a614b0b567f2c605352b49b0981f8f47a09428088210cd1e",
-    "bundle_sha256": "768fce0fbdfb63084763143f6620b469001edc046d38056ec074adee4b0835ee"
+    "bundle_sha256": "a8f2432de635a9e4556a63fe27a6be998460c6b491e23bf63e943fc8702504c2"
   },
   "claims/maintenance.py": {
     "bundle_path": "implementation/claims/maintenance.py",
@@ -222,12 +222,12 @@
   "claims/models.py": {
     "bundle_path": "implementation/claims/models.py",
     "source_sha256": "059fe6d5c050f2c2b80f9819f84e143bfcccd8531b74a9b164d9c1dc79e65670",
-    "bundle_sha256": "059fe6d5c050f2c2b80f9819f84e143bfcccd8531b74a9b164d9c1dc79e65670"
+    "bundle_sha256": "c71e98102a7e526c356c9d0195db268c20daaf573f9571d24d651383962557e1"
   },
   "claims/store.py": {
     "bundle_path": "implementation/claims/store.py",
     "source_sha256": "e3510e78e6e5c49a7b28c5945de6605c5a07a6e3d05e70b6bdaf1dba1a77aea8",
-    "bundle_sha256": "37b175799fca6a689c451b498f3a2f1f14a8861295145b523ecb57137af9fc77"
+    "bundle_sha256": "cce41efda003593476d72f4ed7a5f176f40a06a5313722099435e9a6cdfdf51f"
   },
   "cli.py": {
     "bundle_path": "implementation/cli.py",
@@ -317,7 +317,7 @@
   "gate/controller.py": {
     "bundle_path": "implementation/gate/controller.py",
     "source_sha256": "aaea8e8084c233c5e872b46a196babcbd2e796692ecac82473be66853c0b1168",
-    "bundle_sha256": "2975877e26de9d5e16a91b728811be8715f4ce078140674a882d05c9ba381ff3"
+    "bundle_sha256": "2bb1f70efdc8cbc2896974b87b1c9a2974a357aeab692808123314e060e6ea74"
   },
   "gate/maintenance.py": {
     "bundle_path": "implementation/gate/maintenance.py",
@@ -367,7 +367,7 @@
   "session.py": {
     "bundle_path": "implementation/session.py",
     "source_sha256": "80a101a36cf3387cad082bbf8fed33abb3a8129516d3fb9505ddbeb1563b463e",
-    "bundle_sha256": "a252cd4751afa7fb1c8bed452261c4097e79eca9cca3b3dc2b20a4c843f01d48"
+    "bundle_sha256": "f6c1ffbcb8740e70dc3a2aa1f10b50562e64a081ebab0d97fe92c3cfaa759d30"
   },
   "state.py": {
     "bundle_path": "implementation/state.py",

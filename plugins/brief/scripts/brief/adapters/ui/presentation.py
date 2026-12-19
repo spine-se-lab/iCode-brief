@@ -6,7 +6,13 @@ from rich.text import Text
 
 from ...implementation.briefing.freshness import evidence_status
 from ...implementation.briefing.policy import weak_requirements
-from ...implementation.briefing.render import attention_lines, claim_legend, claim_source_label, requirement_legend, tension_lines
+from ...implementation.briefing.render import (
+    attention_lines,
+    claim_legend,
+    claim_source_label,
+    requirement_legend,
+    tension_lines,
+)
 from ...implementation.claims.models import ClaimSnapshot
 from ...implementation.task_contract.extraction import requirement_entries
 
@@ -16,7 +22,9 @@ from .details import DetailEntry
 
 def section_legend(key, claims):
     if key in {"requirements", "constraints"}:
-        return requirement_legend()
+        return requirement_legend(
+            review_only=any(row.review_only for row in claims.state.requirement_coverage.values())
+        )
     if key == "claims":
         return claim_legend(claim_source_label(item) for item in claims.claims if item.id in claims.state.active_ids)
     if key == "tensions":

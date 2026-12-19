@@ -169,6 +169,7 @@ class ClaimStore:
         evidence_lookup: Callable[[str], EvidenceRecord | None] | None = None,
         session_created_paths: Callable[[], frozenset[str]] | None = None,
     ) -> None:
+        self.review_only = False
         self.reassess_reruns: Callable[[ClaimStore, frozenset[str]], Awaitable[None]] | None = None
         self._artifacts = artifacts or MissingArtifactStore()
         self.task_documents = task_documents
@@ -343,8 +344,44 @@ class ClaimStore:
             coverage[key] = replace(row, claim_ids=_unique((*row.claim_ids, *cids)))
         staged = ClaimStore(evidence_lookup=self._evidence_lookup)
         staged._install(replace(snapshot, state=replace(snapshot.state, requirement_coverage=coverage)))
-        await self.reassess_reruns(staged, frozenset(links))
+        if not self.review_only:
+            await self.reassess_reruns(staged, frozenset(links))
         return staged.snapshot()
+
+    def _status_view(self, state: ClaimState, previous: ClaimState) -> ClaimState:
+        """Keep the reviewed verdict independent of live evidence links until explicit review."""
+        if not self.review_only:
+            return state
+        held = {key: previous.requirement_status[key] for key in state.requirement_status}
+        pending = {key: lost for key, lost in previous.pending_status_checks.items() if key in held}
+        for key, row in held.items():
+            current = state.requirement_status[key]
+            if current != row:
+                pending[key] = current.expired or pending.get(key, False)
+        coverage = {}
+        for key, item in state.requirement_coverage.items():
+            row = held.get(key)
+            assessed = row.status if row and not row.expired else ""
+            coverage[key] = replace(item, assessed=assessed, review_only=True)
+        return replace(
+            state,
+            requirement_status=held,
+            pending_status_checks=pending,
+            requirement_coverage=coverage,
+        )
+
+    def apply_pending_status_checks(self) -> bool:
+        """Called under the gate lock, after review drains evidence, or when resuming automatic mode."""
+        state = self._snapshot.state
+        if not state.pending_status_checks:
+            return False
+        statuses = dict(state.requirement_status)
+        for key, lost in state.pending_status_checks.items():
+            if key in statuses:
+                statuses[key] = replace(statuses[key], expired=lost, needs_assessment=True)
+        state = replace(state, requirement_status=statuses, pending_status_checks={})
+        self._install(replace(self._snapshot, state=state))
+        return True
 
     def snapshot_for_review(self, pending_evidence_ids: frozenset[str], *, repo_path: str = "") -> ClaimSnapshot:
         """Apply recorded pending mutations read-only, without advancing maintenance.
@@ -374,16 +411,13 @@ class ClaimStore:
             expired=_expired_links(state.requirement_coverage),
             statuses=state.requirement_status,
         )
-        return replace(
-            self._snapshot,
-            claims=claims,
-            state=replace(
-                state,
-                active_ids=active,
-                requirement_coverage=coverage,
-                requirement_status=_expire_statuses(state.requirement_status, coverage),
-            ),
+        projected = replace(
+            state,
+            active_ids=active,
+            requirement_coverage=coverage,
+            requirement_status=_expire_statuses(state.requirement_status, coverage),
         )
+        return replace(self._snapshot, claims=claims, state=self._status_view(projected, state))
 
     def active_claims(self) -> tuple[ClaimRecord, ...]:
         """Return active records in their stable projection order."""
@@ -464,6 +498,8 @@ class ClaimStore:
                 ),
             )
             self._install(snapshot)
+            if not self.review_only:
+                self.apply_pending_status_checks()
             restored_audit = await asyncio.to_thread(self._read_audit_lines)
             self._audit_lines = restored_audit or [
                 json.dumps(serialize_claim(item), ensure_ascii=True) for item in snapshot.claims
@@ -1154,6 +1190,10 @@ class ClaimStore:
                     if not requirement_ids or requirement_id in requirement_ids
                 }
             )
+            # An earlier window may have invalidated support before a later rerun restored links.
+            for key, lost in previous_snapshot.state.pending_status_checks.items():
+                if lost and key in statuses:
+                    statuses[key] = replace(statuses[key], expired=True)
             # A new check can fill an open gap without invalidating the prior partial result.
             # A new contradiction or failing test must never leave a green verdict in place.
             previous_notes = set(self._snapshot.conflict_notes)
@@ -1294,6 +1334,8 @@ class ClaimStore:
                 and any(row.expired and row.about == "behaviour" for row in statuses.values())
             ):
                 snapshot = await self._renew_before_publish(snapshot, retracted)
+            if self.review_only:
+                snapshot = replace(snapshot, state=self._status_view(snapshot.state, previous_snapshot.state))
             persist_brief = brief_renderer is not None and append_brief
             if brief_renderer is not None:
                 rendered_brief = brief_renderer(snapshot)
@@ -1626,15 +1668,13 @@ class ClaimStore:
             for requirement_id in coverage.keys() | snapshot.state.weak_requirement_since.keys()
             if is_weak_coverage(coverage.get(requirement_id), self._claims_by_id)
         }
-        self._snapshot = replace(
-            snapshot,
-            state=replace(
-                snapshot.state,
-                requirement_coverage=coverage,
-                weak_requirement_since=weak_requirement_since,
-                requirement_status=_expire_statuses(snapshot.state.requirement_status, coverage),
-            ),
+        state = replace(
+            snapshot.state,
+            requirement_coverage=coverage,
+            weak_requirement_since=weak_requirement_since,
+            requirement_status=_expire_statuses(snapshot.state.requirement_status, coverage),
         )
+        self._snapshot = replace(snapshot, state=self._status_view(state, snapshot.state))
         self._next_sequence = max((parse_claim_id(item.id) or 0 for item in snapshot.claims), default=0) + 1
         self._rebuild_reverse_index()
 

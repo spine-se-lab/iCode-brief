@@ -905,7 +905,7 @@ class BriefSession:
 
     def closing_focus(self) -> tuple[str, ...]:
         """Requirements and constraints the Brief still marks ! or ?."""
-        return tuple(self.open_markers())
+        return tuple(dict.fromkeys((*self.open_markers(), *self.claims.snapshot().state.pending_status_checks)))
 
     def closing_due(self, *, seen: int = 0) -> bool:
         """Whether a closing pass has a stale Claim to re-read against a check it has not been shown."""
