@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import plugins.brief as loaded_entry
@@ -66,3 +67,12 @@ def test_manifest_driven_entry_lacks_the_points_only_the_loaded_entry_registers(
 
     assert UserInput not in events
     assert events == {ObservedResult, ModelRequest, ModelReply}
+
+
+def test_manifest_and_readme_carry_the_same_build_number():
+    version = _manifest()["version"]
+    title = (_ROOT / "README.md").read_text(encoding="utf-8").splitlines()[0]
+
+    build = re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\+(\d{4})", version)
+    assert build is not None, version
+    assert title.startswith(f"# Brief {build.group(1)} ")

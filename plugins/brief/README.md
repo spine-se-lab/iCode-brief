@@ -1,4 +1,4 @@
-# Brief 0087 · iCode 目录扩展
+# Brief 0088 · iCode 目录扩展
 
 适配 iCode 0.39.0 的 main 快照 `f2edd1df`。直接使用 Python 扩展加载器，无需修改宿主、安装额外的 Brief 包或注册 TUI 命令。部分实现仍引用 iCode 内部 Python 类型，升级 iCode 后请重新验证。
 
@@ -38,6 +38,7 @@ Only `review_brief()` updates requirement and constraint verdicts by default. Ev
 - 如需指定，请在配置目录的 `extension-data/brief/maintenance-profile.txt` 中只写已有 `models/<id>.yaml` 的文件名（去掉扩展名，仅字母、数字、下划线或连字符）。此选择覆盖自动选择，适用于全部长短请求。不要填密钥。重启生效，移走该文件后重启恢复默认。维护可能将需求、代码和工具输出发送给配置所指的服务，直接调用单独计费，不计入宿主回调统计。
 - 模型观察回调只排队和投递。普通工具回调处理前一次已经确认的结果，可能多等一次工具调用。维护超时后保留目标证据序号，后续长回调可以续做。自动维护失败或超时后暂停重试，间隔从 1 分钟起逐次加倍，最长 15 分钟；暂停期间仍记录工具结果，调用 `update_brief` 或 `review_brief` 可立即重试，成功后恢复自动维护。最后一次工具输出仍要等宿主确认，请在最后一项验证后调用 `review_brief`。直接回复且没有后续回调时，最后一批证据留待下回合处理。
 - 出现 `next_action` 时先单独调用 `inspect_brief`，比较记录的范围和缺失条件。如果直接请求更新或复核，同一缺口会提示一次 `needs_inspect`。工具返回通过完整性检查后，下次模型请求才能确认这次查证。
+- 0088：维护请求的选项按模型提供方确定；自动维护失败后按递增间隔暂停重试；尚无任务输入的会话中，`update_brief` 返回缺少用户输入的说明，`review_brief` 返回 `skipped`；含 ß 等字符的输出不再使记录检索失败；评测启动器拒绝 iCode 不会读取的 `--config-dir`。
 - 0079：上一版 Brief 显示已满足、这一版不再满足的需求，会在 Brief 开头列出，并按原因合并，例如“R1–R17 之前由 E-028 支持，E-034 改动了某个测试文件后需要重新验证”，同时给出可一次恢复它们的测试文件。原因相同或依赖同一条 Claim 的需求共用一次 `inspect_brief`，不再逐条提示。整套测试命令后面接了 `git add` 等命令时，仍按套件运行处理，测试名可从同一文件此前的单独运行中取回。
 - 插件目录：`icode.plugin.yaml` 和 `tools/`、`hooks/`、`contexts/`、`runtime/`、`model/`、`ui/` 六个扩展点配置在顶层；`hooks/` 里同时有工具钩子（after_tool、on_tool_result）和模型钩子（before_model、after_model），`runtime/` 对应 iCode 的 `@extension.runtime`。代码在 `scripts/brief/` 下，其中 `adapters/` 对接 iCode，`implementation/` 是不依赖 iCode 的核心。当前 iCode 不读取 `icode.plugin.yaml`，加载的是插件根目录的 `__init__.py`：四个工具按 `tools/brief.yaml` 注册，用户输入捕获、`brief_tools` 上下文、工具钩子、模型钩子和运行时由该文件自行注册，并在其中触发维护；其余扩展点文件供实现了清单加载的宿主使用，加载时仍会校验。
 - 0081：名称统一为 brief，逻辑不变。扩展目录由 `extensions/compass/` 改为 `extensions/brief/`，Agent 的 `extensions` 列表里写 `brief`；四个工具改名为 `inspect_brief`、`update_brief_requirements`、`update_brief`、`review_brief`；配置文件由 `compass.json` 改为 `brief.json`，数据目录由 `extension-data/compass/` 改为 `extension-data/brief/`。从旧版升级时删除旧的 `extensions/compass/`，并按新名字改 Agent 配置、配置文件名和 `maintenance-profile.txt` 的位置。旧会话在 `extension-data/compass/` 下的记录不会被读取，Brief 从空开始。
@@ -55,6 +56,8 @@ uv run python -I ~/.chrys/extensions/brief/status.py /absolute/path/to/session
 停用时取消勾选并重启。会话下的 `extension-data/brief/` 和用户模型配置均可保留。
 
 ## English
+
+In 0088, maintenance request options follow the model provider, a failed automatic maintenance attempt holds off the next one for a growing interval, `update_brief` and `review_brief` answer in a session that has captured no task text yet, record retrieval keeps output lines that contain ß or a ligature, and the evaluation launcher rejects a `--config-dir` that iCode would not read.
 
 In 0084, current assessments guide inspection, updates and review. Distinguish a missing independent check from a contradictory test expectation. Reuse matching evidence, trace the implementation and verify a fix against the same failing case. Report unresolved gaps instead of repeating equivalent checks.
 
