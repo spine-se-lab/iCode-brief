@@ -367,7 +367,7 @@
   "session.py": {
     "bundle_path": "implementation/session.py",
     "source_sha256": "80a101a36cf3387cad082bbf8fed33abb3a8129516d3fb9505ddbeb1563b463e",
-    "bundle_sha256": "f6c1ffbcb8740e70dc3a2aa1f10b50562e64a081ebab0d97fe92c3cfaa759d30"
+    "bundle_sha256": "e7a7f83ae179e26971fd67d0634d95f52af0f5eb4bdb8d33f39a4bb7942c868d"
   },
   "state.py": {
     "bundle_path": "implementation/state.py",
