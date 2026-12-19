@@ -105,6 +105,7 @@ class ClaimInspector:
                 evidence,
                 detail_entry=self._detail_entry,
                 detail_renderer=self._detail_renderer,
+                review_only=self._claims.review_only,
             )
             latest_step = evidence[-1].sequence if evidence else 0
             pending = max(0, latest_step - snapshot.state.processed_step)

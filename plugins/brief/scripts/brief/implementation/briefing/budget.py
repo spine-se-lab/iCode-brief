@@ -29,5 +29,6 @@ def delivery_body(
         brief_budget_chars=budget - len(suffix),
         requirement_excerpt_chars=requirement_excerpt_chars,
         claim_excerpt_chars=claim_excerpt_chars,
+        review_only=session.claims.review_only,
     )
     return append_before_open_loops(compact, suffix), original_chars, ("brief_budget_exceeded", *actions)

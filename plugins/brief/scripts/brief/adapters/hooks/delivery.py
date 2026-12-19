@@ -49,11 +49,15 @@ def context_text(brief: dict) -> str:
     remaining = _LIMIT * TOKEN_UNITS_PER_TOKEN - _TOKENIZER.count_token_units(suffix)
     selected = {}
     lines = body.splitlines()
+    # A Brief that shows no status marks no line: the gate names the requirements to keep instead.
+    attention = frozenset(brief.get("attention_ids", ()))
 
     def priority(line: str) -> int:
         if line.startswith(("Previous support expired", "Evidence is incomplete", "Condition to verify:", "Goal:")):
             return 0
         if re.match(r"^\s*[!?]\s*[RK]\d+:", line) or "inspect_brief(" in line:
+            return 1
+        if (unmarked := re.match(r"^\s*([RK]\d+):", line)) and unmarked[1] in attention:
             return 1
         if re.search(r"\bE-\d+\b", line):
             return 2

@@ -511,6 +511,7 @@ class BriefGate:
                 delivery.pop("inspection_request", None)
         if (
             not notice
+            and self.auto_update_requirement_status
             and snapshot.state.requirement_status
             and not snapshot.state.pending_status_checks
             and all(
@@ -531,8 +532,14 @@ class BriefGate:
         body = notice + body
         original_chars += len(notice)
         previous = delivery.get("latest", {})
+        # With statuses updated on review only, no line carries a marker, so the requirements to keep when the
+        # delivered text is shortened are named here. A review's verdict decides, whatever the rule-based level
+        # says; a requirement whose basis changed after that review is back until the next one. They are part of
+        # the version: a version already requested never changes what its shortened text keeps.
+        attention = None if self.auto_update_requirement_status else list(session.closing_focus())
         if (
             previous.get("body") == body
+            and previous.get("attention_ids") == attention
             and previous.get("inspect_gap") == gap
             and previous.get("claim_projection_version") == 19
             and previous.get("auto_update_requirement_status", True) == self.auto_update_requirement_status
@@ -558,7 +565,7 @@ class BriefGate:
             "uncompressed_chars": original_chars,
             "compression_actions": list(actions),
             "text": body,
-        }
+        } | ({} if attention is None else {"attention_ids": attention})
 
     def record_tool_delivery(self, sequence: int, result_id: str) -> None:
         """Bind an offered version to its host result identity, without acknowledging receipt."""
@@ -1023,6 +1030,12 @@ class BriefGate:
             assessment = {status: standing.count(status) for status in ("met", "partial", "unverified")} | {
                 "by_rule": requirement_count - sum(bool(status) for status in standing)
             }
+            # The same standing statuses by ID: the Brief need not show them for the agent to know each one.
+            coverage = session.current_claims().state.requirement_coverage
+            requirement_statuses: dict[str, list[str]] = {key: [] for key in assessment}
+            for identity, _ in requirement_entries(session.goals.snapshot()):
+                row = coverage.get(identity)
+                requirement_statuses[(row.assessed if row else "") or "by_rule"].append(identity)
             state = session.claims.snapshot().state
             pending_steps = sum(item.sequence > state.processed_evidence_seq for item in session.evidence.snapshot())
             if (
@@ -1105,6 +1118,7 @@ class BriefGate:
                 "open_items": open_items,
                 **plan,
                 "assessment": assessment,
+                "requirement_statuses": requirement_statuses,
                 "review_guidance": REVIEW_GUIDANCE if first else REVIEW_GUIDANCE_AGAIN,
                 "failure_evidence_ids": [item["evidence_id"] for item in failures],
                 "pending_maintenance_items": sum(
@@ -1133,7 +1147,7 @@ class BriefGate:
                             "Start with priority_checks: these are recorded comparison limits, not established defects. "
                             "Inspect other linked Claims and original Evidence; check each condition if still unverified, "
                             "or cite the supporting result. "
-                            "open_items lists what the Brief still marks ! or ? after a closing maintenance pass, each with why and the check to run; "
+                            "open_items lists what is still open (! or ?) after a closing maintenance pass, each with why and the check to run; "
                             "run each check on the final code and call review once more, or name the ID and why its check cannot be run in the final answer; "
                             "when open_items says the same items were open at your previous review, do not call review again. "
                             'Use inspect_brief(["contract_review"]) only if you need the full requirement/claim comparison records. '

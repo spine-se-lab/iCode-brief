@@ -1127,6 +1127,7 @@ class ClaimMaintenance:
             repo_path=repo_path,
             max_already_read=4,
             brief_budget_chars=self._brief_budget_chars,
+            review_only=self._store.review_only,
         )
 
     async def _publish_overflow(

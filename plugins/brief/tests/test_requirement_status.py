@@ -12,6 +12,7 @@ import pytest
 from brief_testing import RecordedModel, open_gate
 from plugins.brief.scripts.brief.adapters.session.config import load_brief_options
 from plugins.brief.scripts.brief.adapters.ui.commands import assessment_label
+from plugins.brief.scripts.brief.implementation.briefing.render import STATUS_ON_REVIEW_NOTE
 from plugins.brief.scripts.brief.implementation.task_contract.models import GoalConclusion, GoalState
 
 
@@ -42,7 +43,10 @@ async def test_review_timing(tmp_path, action, automatic):
     state = session.claims.snapshot().state
     assert state.processed_evidence_seq == 1
     assert state.requirement_coverage["R1"].claim_ids == ("C-001",)
-    assert ("! R1:" in gate.latest_brief()["body"]) == (not automatic)
+    # With statuses updated on review only, the Brief shows none; the review result carries them.
+    body = gate.latest_brief()["body"]
+    assert "! R1:" not in body
+    assert (STATUS_ON_REVIEW_NOTE in body) == (not automatic)
     await gate.inspect(["R1"])
     gate.confirm_inspection(["R1"])
     await gate.update_brief()
