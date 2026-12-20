@@ -24,6 +24,17 @@ A Claim can support several related requirements. Each verdict has its own cited
 
 Only `review_brief()` updates requirement and constraint verdicts by default. Evidence collection, Claim maintenance and Brief refreshes continue between reviews. In this mode the Brief shows no status marker on a requirement line, while Claim links still follow the evidence at once; the status of each requirement is in the `review_brief()` result, where `requirement_statuses` lists the IDs by status and `open_items` lists what is still open, why, and the check to run. Run another review after edits or checks. Set `auto_update_requirement_status` to `true` in `brief.json` and restart iCode to enable automatic verdicts.
 
+## 已知限制
+
+以下情形当前版本暂不支持：相应的改动或行为不会反映到 Claim 和需求状态中，评审可能给出过时的结论。
+
+- **未识别的命令行写入。** 能识别为改动的有：编辑类工具、`sed -i`、`cp`、`mv`、`rm`、重定向到带扩展名的文件、带具体文件名的 `git checkout` 或 `git restore`、`git apply`。整树的 Git 操作（`git reset --hard`、`git stash`、`git checkout -- .`、`git merge`、`git rebase` 等）、格式化与代码生成工具（`ruff format`、`black`、`prettier --write` 等）以及 `perl -pi`、`tee`、`dd` 不会记为改动。
+- **子代理、MCP 工具与技能。** 它们的读取、测试和文件修改不进入记录。Brief 的工具只在主会话中可用，无需为子代理启用 `brief`。
+- **间接依赖的改动。** Claim 的依赖范围列有源文件时，对范围之外的源文件的修改不会使该 Claim 失效，被这些源文件导入的模块也在此列。
+- **会话回滚。** 回滚会话后，回滚点之后的记录和已撤销的用户请求仍然保留。回滚后请新开会话。
+
+出现前三种情形时，请在最后一次改动之后重新运行相关测试，再调用 `review_brief()`。
+
 ## 安装与使用
 
 1. 退出 iCode。配置目录通常是 macOS/Linux 的 `~/.chrys` 或 Windows 的 `%APPDATA%/chrys`。扩展使用你的进程权限，只安装可信代码。
@@ -78,3 +89,14 @@ All maintenance requests, including short checks, use the 0076 client path when 
 Since 0081 every name is brief: install to `extensions/brief/`, list `brief` in the agent's `extensions`, and use `brief.json` and `extension-data/brief/`. The tools are `inspect_brief`, `update_brief_requirements`, `update_brief` and `review_brief`. Records an older version wrote under `extension-data/compass/` are not read.
 
 Briefs arrive in model context. Ordinary tool callbacks process previously confirmed results. Interrupted work retains a retry cursor. After a failed or timed-out automatic maintenance attempt the next automatic one waits one minute, doubling up to fifteen; tool results are still recorded, and `update_brief` or `review_brief` retries at once. Maintenance requests send `temperature=0` and JSON mode to OpenAI-compatible endpoints and fall back to the profile's own options when the endpoint refuses them; Anthropic profiles are sent without `temperature`, `response_format` and `thinking`. A text-only finish can leave the last batch for the next turn. Since 0079 a Brief lists, grouped by cause, the requirements that the previous Brief showed as met and that lost their support, with the test files whose rerun can restore them; requirements that share a cause or a Claim share one inspection. A suite run followed by `git add` in the same command still counts as a suite run. Follow a suggested inspection before choosing another tool. Skipping it can return `needs_inspect` once for that gap. Call `review_brief` after the last check. A `review_ready` report may still list open requirements. Git status and HEAD can support a commit on the same branch. Behaviour still needs a passing test. The read-only command above accepts the session directory containing `extension-data/`. Copy the bundled shortcuts/brief.md into the iCode configuration shortcuts directory. Submit /brief status after shortcut expansion to open the read-only dialog in the iCode Textual interface. This uses a chat turn and can incur main model charges. Other frontends receive a text summary. Use /brief update brief separately for maintenance.
+
+### Known limitations
+
+Not supported in this version: the changes below do not reach Claims or requirement statuses, so a review can return an outdated status.
+
+- **Shell writes that are not recognized.** Recognized as changes: the edit tools, `sed -i`, `cp`, `mv`, `rm`, a redirection to a file with an extension, `git checkout` or `git restore` of named files, and `git apply`. Not recorded as changes: whole-tree Git operations (`git reset --hard`, `git stash`, `git checkout -- .`, `git merge`, `git rebase` and the like), formatters and code generators (`ruff format`, `black`, `prettier --write` and the like), and `perl -pi`, `tee`, `dd`.
+- **Sub-agents, MCP tools and skills.** What they read, test or write is not recorded. The Brief tools work in the main session only; do not enable `brief` for a sub-agent.
+- **Indirect dependencies.** When a Claim's dependency files include source files, a change to a source file outside them does not expire the Claim, a module those files import included.
+- **Session rollback.** After a rollback the records made after the rollback point and the withdrawn user requests remain. Start a new session after rolling back.
+
+In the first three cases, rerun the relevant tests after the last change, then call `review_brief()`.
