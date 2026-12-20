@@ -603,6 +603,7 @@ class BriefSession:
         self._maintenance_running = False
         self._maintenance_reason = ""
         self._maintenance_error = ""
+        self.assessment_error = ""  # why the latest requirement assessment call failed, if it did
         self._maintenance_config = maintenance_config or MaintenanceTriggerConfig()
         self._maintenance_interval = maintenance_interval
         self._call_settings = call_settings or CallSettings()
@@ -1118,8 +1119,10 @@ class BriefSession:
         now, reasons, checks); the reasons and checks are those of every standing status and of this
         call, and no status is accepted without a model or when the call fails. ``linked_only``
         leaves out requirements with no linked Claim: no status can hold on them, and only a review
-        has a reader for the reason the model would give.
+        has a reader for the reason the model would give. A failed call leaves its code in
+        ``assessment_error``: the requirements it asked about were not assessed.
         """
+        self.assessment_error = ""
         store = staged or self.claims
         snapshot = store.snapshot_for_review(frozenset(), repo_path=self._repo_path())
         coverage = snapshot.state.requirement_coverage
@@ -1422,7 +1425,8 @@ class BriefSession:
                     total_timeout_seconds=_ASSESS_TIMEOUT_SECONDS,
                 ),
             )
-        except ModelCallError:
+        except ModelCallError as exc:
+            self.assessment_error = exc.code
             return result({})  # the earlier markers and the ledger's own reasons stand in
         if staged and any(row.sequence > snapshot.state.processed_evidence_seq for row in self.evidence.snapshot()):
             return result({})

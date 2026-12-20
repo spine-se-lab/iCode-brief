@@ -973,6 +973,9 @@ class BriefGate:
             # evidence and the status recorded in the ledger; where it does not hold, the earlier
             # marker stays. The others keep the status, reason and check the ledger already holds.
             # A confirmed inspection may reopen its one target once, even on the same snapshot.
+            # A failed assessment call assessed nothing: this ledger state is not recorded as
+            # assessed, so the next review of it asks again.
+            assessment_error = ""
             seen = outcome["latest_evidence_seq"]
             assessed_at = [session.claims.snapshot().state.revision, seen]
             previous = self.state()[STATE].get("last_open")
@@ -986,12 +989,14 @@ class BriefGate:
                 and resume in session.assessment_focus()
             ):
                 accepted, explanations, checks = await session.assess_requirements(recheck=frozenset({resume}))
+                assessment_error = session.assessment_error
                 if accepted:
                     self.queue_brief(session)
             elif previous is not None and previous.get("assessed_at") == assessed_at:
                 explanations, checks = previous["explanations"], previous["checks"]
             elif session.assessment_focus():
                 accepted, explanations, checks = await session.assess_requirements()
+                assessment_error = session.assessment_error
                 if accepted:
                     self.queue_brief(session)  # the final Brief shows the assessed statuses
             # New evidence since the previous review that left the same requirements open ends the
@@ -1011,7 +1016,7 @@ class BriefGate:
                 "conditions": conditions,
                 "explanations": explanations,
                 "checks": checks,
-                "assessed_at": assessed_at,
+                "assessed_at": None if assessment_error else assessed_at,
                 "evidence_seq": seen,
                 "unchanged": unchanged,
             }
@@ -1067,6 +1072,7 @@ class BriefGate:
                     "open_after": closing["open_after"],
                     "explained": len(explanations),
                     "assessed": sum(bool(status) for status in standing),
+                    "assessment_error": assessment_error,
                     "unchanged": unchanged,
                     "groups_returned": len(open_items.get("groups", ())),
                     "items_omitted": open_items.get("omitted_items", 0),
@@ -1118,6 +1124,7 @@ class BriefGate:
                 "open_items": open_items,
                 **plan,
                 "assessment": assessment,
+                "assessment_error": assessment_error,
                 "requirement_statuses": requirement_statuses,
                 "review_guidance": REVIEW_GUIDANCE if first else REVIEW_GUIDANCE_AGAIN,
                 "failure_evidence_ids": [item["evidence_id"] for item in failures],
@@ -1140,6 +1147,13 @@ class BriefGate:
                     + (
                         f"{pending_steps} evidence observations remain unprocessed; this review is incomplete. "
                         if pending_steps
+                        else ""
+                    )
+                    + (
+                        f"The requirement assessment call failed ({assessment_error}); this review assessed no "
+                        "requirement status. Call review once more to retry it; if it fails again, report the "
+                        "by_rule requirements as not assessed. "
+                        if assessment_error
                         else ""
                     )
                     + (

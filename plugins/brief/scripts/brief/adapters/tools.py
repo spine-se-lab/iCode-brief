@@ -94,7 +94,8 @@ async def review_brief(ctx: ToolContext) -> str:
     open_items (what stays weak, why, and the check to run) and queues the updated Brief for the next model request.
     requirement_statuses lists every requirement and constraint ID under its status: met, partial or unverified from
     an assessment, and by_rule where no assessment stands: not assessed, lapsed after a later change, or settled by
-    the evidence rule alone.
+    the evidence rule alone. A non-empty assessment_error means the assessment call failed and this review assessed
+    no status: call review once more to retry it.
     No separate update call is needed immediately before review. Run each open item's check on the final code, then
     call review once more; state an item's ID and reason in the final answer only if its check cannot be run; this tool does not certify completion or block submission.
     Reuse an unchanged review; call again only after relevant changes or new evidence.
