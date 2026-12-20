@@ -2012,6 +2012,10 @@ def status_holds(
     test exercises, is also met on a successful shell command that only inspects (the read,
     search and safe classes: git status, git log, ls). Such a command runs no project code and
     cannot show how code behaves, so it never settles a behaviour requirement.
+
+    A run recorded with class ``other`` is a test attempt whose command status says nothing about
+    the tests (``pytest …; echo done``, ``pytest … || true``): exit code 0 is the shell's, so it is
+    no passing test run, whatever its output shows.
     """
     cited = [item for ref in refs if ref in allowed and (item := evidence_lookup(ref)) is not None]
     if status == "met":
@@ -2023,7 +2027,10 @@ def status_holds(
             item.sequence > failed_at
             and item.outcome == "ok"
             and item.exit_code == 0
-            and (item.kind == "test" or (about == "repository_state" and _repository_observation(item)))
+            and (
+                (item.kind == "test" and item.action_class != "other")
+                or (about == "repository_state" and _repository_observation(item))
+            )
             for item in cited
         )
     if status == "partial":

@@ -227,7 +227,7 @@
   "claims/store.py": {
     "bundle_path": "implementation/claims/store.py",
     "source_sha256": "e3510e78e6e5c49a7b28c5945de6605c5a07a6e3d05e70b6bdaf1dba1a77aea8",
-    "bundle_sha256": "cce41efda003593476d72f4ed7a5f176f40a06a5313722099435e9a6cdfdf51f"
+    "bundle_sha256": "3bf40d8528bc94d5e602ef2725e32be8624d8f31eb9a622d66ec188874f2bc11"
   },
   "cli.py": {
     "bundle_path": "implementation/cli.py",
