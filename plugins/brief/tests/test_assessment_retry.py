@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 from brief_testing import RecordedModel, open_gate, record_test_run
 from plugins.brief.scripts.brief.implementation.evidence.observation import ToolObservation, record_observation
@@ -107,12 +109,19 @@ async def test_each_review_retries_while_the_assessment_keeps_failing(tmp_path):
     assert model.calls.count(_ASSESSMENT) == 3
 
 
-async def test_failed_reassessment_after_inspection_is_asked_again(tmp_path):
-    """The one-requirement assessment that follows a confirmed inspection can fail too."""
-    model = FailingModel("timeout", failing_calls=frozenset({2}))
-    gate, session = await open_gate(tmp_path.resolve(), model)
-    await session.goals.replace(GoalState("Fix total", (GoalConclusion("Return the total.", tag="criteria"),)))
-    # A run whose command status says nothing about the tests leaves R1 open after its assessment.
+class PartialModel(FailingModel):
+    """Leaves R1 open with a check to run, on every assessment call that does not fail."""
+
+    async def complete(self, *, response_schema, **kwargs):
+        reply = await super().complete(response_schema=response_schema, **kwargs)
+        if response_schema["title"] != _ASSESSMENT or self.calls.count(_ASSESSMENT) in self.failing_calls:
+            return reply
+        row = json.loads(reply.text)["assessments"][0] | {"status": "partial", "check": "Run the empty-list case."}
+        return ModelReply(json.dumps({"assessments": [row]}))
+
+
+async def _masked_run(session, step):
+    """A run whose command status says nothing about the tests: no status holds on it, so R1 stays unassessed."""
     await record_observation(
         session.evidence,
         ToolObservation(
@@ -121,23 +130,28 @@ async def test_failed_reassessment_after_inspection_is_asked_again(tmp_path):
             arguments={"command": "pytest test_total.py; echo done"},
             result="1 passed",
             exit_code=0,
-            step=1,
+            step=step,
         ),
     )
-    await gate.automatic_brief()
-    redirect = await gate.review_brief()
-    assert redirect["outcome"] == "needs_inspect"
-    refs = redirect["next_action"]["refs"]
+
+
+async def _inspect(gate, review):
+    """Answer a review that asks for an inspection as the agent and the host do."""
+    assert review["outcome"] == "needs_inspect"
+    refs = review["next_action"]["refs"]
     await gate.inspect(refs)
     gate.confirm_inspection(refs)
     gate.begin_request()
-    assessed = await gate.review_brief()
-    assert (assessed["outcome"], assessed["assessment_error"]) == ("review_ready", "")
-    assert model.calls.count(_ASSESSMENT) == 1
-    assert "R1" in session.assessment_focus()
 
-    # What begin_request() records when a later inspection of R1 is confirmed on this same snapshot.
-    gate.state()[STATE]["resume_review"] = "R1"
+
+async def test_failed_reassessment_after_inspection_is_asked_again(tmp_path):
+    """The one-requirement assessment that follows a confirmed inspection can fail too."""
+    model = PartialModel("timeout", failing_calls=frozenset({2}))
+    gate, session, first = await _reviewed(tmp_path.resolve(), model)
+    assert first["requirement_statuses"]["partial"] == ["R1"]
+    assert not session.needs_assessment("R1")  # a standing status: an ordinary review does not ask again
+    await _inspect(gate, await gate.review_brief())
+
     resumed = await gate.review_brief()
     assert resumed["assessment_error"] == "timeout"
     assert model.calls.count(_ASSESSMENT) == 2
@@ -145,3 +159,33 @@ async def test_failed_reassessment_after_inspection_is_asked_again(tmp_path):
     again = await gate.review_brief()
     assert again["assessment_error"] == ""
     assert model.calls.count(_ASSESSMENT) == 3
+
+    # Positive control: the continuation is used once it has run.
+    await gate.review_brief()
+    assert model.calls.count(_ASSESSMENT) == 3
+
+
+async def test_failed_assessment_does_not_count_as_a_review_without_progress(tmp_path):
+    model = FailingModel("timeout", failing_calls=frozenset({2}))
+    gate, session = await open_gate(tmp_path.resolve(), model)
+    await session.goals.replace(GoalState("Fix total", (GoalConclusion("Return the total.", tag="criteria"),)))
+    await _masked_run(session, 1)
+    await gate.automatic_brief()
+    await _inspect(gate, await gate.review_brief())
+    first = await gate.review_brief()
+    assert (first["outcome"], first["assessment_error"]) == ("review_ready", "")
+    assert first["requirement_statuses"]["by_rule"] == ["R1"]
+    assert model.calls.count(_ASSESSMENT) == 1
+
+    # The agent runs a check and reviews again; this time the assessment call fails.
+    await _masked_run(session, 2)
+    failed = await gate.review_brief()
+    assert failed["assessment_error"] == "timeout"
+    assert "Call review once more" in failed["reminder"]
+    assert gate.state()[STATE]["reviews"][-1]["unchanged"] is False
+
+    # The retry is the review that follows the new evidence: only now are the same open items no progress.
+    retried = await gate.review_brief()
+    assert retried["assessment_error"] == ""
+    assert model.calls.count(_ASSESSMENT) == 3
+    assert gate.state()[STATE]["reviews"][-1]["unchanged"] is True

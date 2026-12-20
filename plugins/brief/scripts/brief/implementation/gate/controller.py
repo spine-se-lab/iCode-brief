@@ -973,8 +973,10 @@ class BriefGate:
             # evidence and the status recorded in the ledger; where it does not hold, the earlier
             # marker stays. The others keep the status, reason and check the ledger already holds.
             # A confirmed inspection may reopen its one target once, even on the same snapshot.
-            # A failed assessment call assessed nothing: this ledger state is not recorded as
-            # assessed, so the next review of it asks again.
+            # A failed assessment call assessed nothing, so this review is no round of the review
+            # loop: it records neither this ledger state as assessed nor what it left open, and it
+            # keeps a confirmed continuation. The next review asks again and is the one compared
+            # with the review before.
             assessment_error = ""
             seen = outcome["latest_evidence_seq"]
             assessed_at = [session.claims.snapshot().state.revision, seen]
@@ -1005,21 +1007,23 @@ class BriefGate:
             still_open = list(session.open_markers())
             conditions = self._conditions(session)
             unchanged = (
-                bool(still_open)
+                not assessment_error
+                and bool(still_open)
                 and previous is not None
                 and previous.get("open") == still_open
                 and previous.get("conditions", conditions) == conditions
                 and (previous["evidence_seq"] < seen or previous["unchanged"])
             )
-            self.state()[STATE]["last_open"] = {
-                "open": still_open,
-                "conditions": conditions,
-                "explanations": explanations,
-                "checks": checks,
-                "assessed_at": None if assessment_error else assessed_at,
-                "evidence_seq": seen,
-                "unchanged": unchanged,
-            }
+            if not assessment_error:
+                self.state()[STATE]["last_open"] = {
+                    "open": still_open,
+                    "conditions": conditions,
+                    "explanations": explanations,
+                    "checks": checks,
+                    "assessed_at": assessed_at,
+                    "evidence_seq": seen,
+                    "unchanged": unchanged,
+                }
             state = session.current_claims().state
             for key in conditions:
                 row = state.requirement_status[key]
@@ -1060,7 +1064,8 @@ class BriefGate:
             self.state()[STATE]["guidance_shown"] = True
             open_items = session.open_items(explanations, checks, unchanged=unchanged, repeat=not first)
             # Consume a confirmed continuation only when this review has actually run.
-            self.state()[STATE].pop("resume_review", None)
+            if not assessment_error:
+                self.state()[STATE].pop("resume_review", None)
             # One row per review call: when it came, and what the closing pass left for the agent.
             self.state()[STATE]["reviews"] = [
                 *self.state()[STATE].get("reviews", [])[-19:],
