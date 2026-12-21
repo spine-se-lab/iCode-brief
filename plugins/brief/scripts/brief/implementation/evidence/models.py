@@ -175,6 +175,11 @@ class EvidenceRecord:
     """A standalone test insertion, identified before truncating tool arguments."""
 
 
+def is_passing_test(record: EvidenceRecord) -> bool:
+    """A masked command reports the shell's success, even if its output names passing tests."""
+    return record.kind == "test" and record.action_class != "other" and record.outcome == "ok" and record.exit_code == 0
+
+
 def parse_evidence(raw: object) -> tuple[EvidenceRecord, ...]:
     """Tolerantly decode a persisted ``chrys_evidence`` payload."""
     if not isinstance(raw, list):

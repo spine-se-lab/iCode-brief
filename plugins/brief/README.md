@@ -1,4 +1,4 @@
-# Brief 0089 · iCode 目录扩展
+# Brief 0090 · iCode 目录扩展
 
 适配 iCode 0.39.0 的 main 快照 `f2edd1df`。直接使用 Python 扩展加载器，无需修改宿主、安装额外的 Brief 包或注册 TUI 命令。部分实现仍引用 iCode 内部 Python 类型，升级 iCode 后请重新验证。
 
@@ -42,6 +42,7 @@ Use `inspect_brief(["R1"])` or `/brief status` to see the last assessment and wh
 - 如需指定，请在配置目录的 `extension-data/brief/maintenance-profile.txt` 中只写已有 `models/<id>.yaml` 的文件名（去掉扩展名，仅字母、数字、下划线或连字符）。此选择覆盖自动选择，适用于全部长短请求。不要填密钥。重启生效，移走该文件后重启恢复默认。维护可能将需求、代码和工具输出发送给配置所指的服务，直接调用单独计费，不计入宿主回调统计。
 - 模型观察回调只排队和投递。普通工具回调处理前一次已经确认的结果，可能多等一次工具调用。维护超时后保留目标证据序号，后续长回调可以续做。自动维护失败或超时后暂停重试，间隔从 1 分钟起逐次加倍，最长 15 分钟；暂停期间仍记录工具结果，调用 `update_brief` 或 `review_brief` 可立即重试，成功后恢复自动维护。最后一次工具输出仍要等宿主确认，请在最后一项验证后调用 `review_brief`。直接回复且没有后续回调时，最后一批证据留待下回合处理。
 - 出现 `next_action` 时先单独调用 `inspect_brief`，比较记录的范围和缺失条件。如果直接请求更新或复核，同一缺口会提示一次 `needs_inspect`。工具返回通过完整性检查后，下次模型请求才能确认这次查证。
+- 0090：如果命令掩盖了测试的退出码（如 `pytest || true`），仍可用 `inspect_brief` 查看原始输出，但该结果不能用于确认需求达标，也不会被推荐复用。需求评估调用失败时，`review_brief()` 返回 `review_incomplete`，优先提示重试一次评审。相同证据和需求连续评估失败时，提示报告未能重新评估的需求编号，避免反复重试。保留 0089 的两种显示模式。
 - 0089：默认模式（仅在评审时更新需求状态）下，Brief 的需求行不再显示状态标记，图例改为状态说明；`review_brief()` 的返回新增 `requirement_statuses`，按状态列出需求编号；Brief 超长缩短时，按最近一次评审的结论和其后的依据变化保留需求行。自动更新模式不变。
 - 0088：维护请求的选项按模型提供方确定；自动维护失败后按递增间隔暂停重试；尚无任务输入的会话中，`update_brief` 返回缺少用户输入的说明，`review_brief` 返回 `skipped`；含 ß 等字符的输出不再使记录检索失败；评测启动器拒绝 iCode 不会读取的 `--config-dir`。
 - 0079：上一版 Brief 显示已满足、这一版不再满足的需求，会在 Brief 开头列出，并按原因合并，例如“R1–R17 之前由 E-028 支持，E-034 改动了某个测试文件后需要重新验证”，同时给出可一次恢复它们的测试文件。原因相同或依赖同一条 Claim 的需求共用一次 `inspect_brief`，不再逐条提示。整套测试命令后面接了 `git add` 等命令时，仍按套件运行处理，测试名可从同一文件此前的单独运行中取回。
@@ -61,6 +62,8 @@ uv run python -I ~/.chrys/extensions/brief/status.py /absolute/path/to/session
 停用时取消勾选并重启。会话下的 `extension-data/brief/` 和用户模型配置均可保留。
 
 ## English
+
+In 0090, a command that masks the test runner's exit status (such as `pytest || true`) remains available for inspection but cannot establish that a requirement is met or be recommended for reuse. If the assessment call fails, `review_brief()` returns `review_incomplete` and recommends retrying review once before running checks. A repeat failure with the same evidence and requirements prompts the agent to report the affected IDs and stop retrying. Both display modes from 0089 are preserved.
 
 In 0089, with statuses updated on review only (the default), the Brief shows no status marker on requirement lines and replaces the marker legend with a note on where statuses come from; the `review_brief()` result adds `requirement_statuses`, the requirement IDs by status; and a shortened Brief keeps the requirement lines the last review left open or whose basis changed since. Automatic mode is unchanged.
 

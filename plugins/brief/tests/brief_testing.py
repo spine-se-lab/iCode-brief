@@ -60,6 +60,88 @@ class RecordedModel:
         return ModelReply(json.dumps({"assessments": [row]}))
 
 
+def claim(statement, evidence, files):
+    """A Claim as the maintenance model proposes it."""
+    return {
+        "statement": statement,
+        "kind": "observation",
+        "dependency_files": list(files),
+        "evidence_refs": list(evidence),
+        "evidence_digest": statement,
+        "assumes_external_provision": False,
+    }
+
+
+def delta(*, claims=(), augment=(), coverage=None):
+    """One maintenance reply; ``coverage`` maps a requirement to the Claims it links (``<new:N>`` or C-IDs)."""
+    return {
+        "new_claims": list(claims),
+        "augment": list(augment),
+        "merge": [],
+        "deactivate": [],
+        "conflicts": [],
+        "contradiction_scan": [],
+        "coverage_retractions": [],
+        "requirement_coverage": [
+            {"requirement_id": key, "covered_by": list(ids)} for key, ids in (coverage or {}).items()
+        ],
+    }
+
+
+def with_every_requirement(reply, seen):
+    """A maintenance reply must carry a row for each requirement: add an empty one for those it left out.
+
+    ``seen`` collects the requirement IDs of earlier replies. A reply without a requirement's row is
+    saved only in part, and the review then reports unresolved maintenance.
+    """
+    rows = reply["requirement_coverage"]
+    seen.update(row["requirement_id"] for row in rows)
+    named = {row["requirement_id"] for row in rows}
+    extra = [{"requirement_id": key, "covered_by": []} for key in sorted(seen - named)]
+    return reply | {"requirement_coverage": [*rows, *extra]}
+
+
+def verdict(requirement, status, evidence, *, check="", about="behaviour"):
+    """One row of the assessment model's answer."""
+    return {
+        "id": requirement,
+        "about": about,
+        "scope_gap": "",
+        "gap_blocks": False,
+        "status": status,
+        "why": f"{requirement} is {status}",
+        "check": check,
+        "evidence_refs": list(evidence),
+    }
+
+
+class ScriptedModel:
+    """Answers from a script: one maintenance reply per call, then empty ones; the assessment rows as given.
+
+    ``verdicts`` is the answer to every assessment call. Each call's requested IDs are kept in
+    ``asked``, read from the schema the session sends, so a test can tell which requirements it sent.
+    """
+
+    def __init__(self, deltas=(), verdicts=()):
+        self.calls = []
+        self.deltas = list(deltas)
+        self.verdicts = list(verdicts)
+        self.asked = []
+        self.requirements = set()
+
+    async def complete(self, *, response_schema, user_prompt="", **_):
+        title = response_schema["title"]
+        self.calls.append(title)
+        if title == "ClaimMaintenanceDelta":
+            reply = self.deltas.pop(0) if self.deltas else delta()
+            return ModelReply(json.dumps(with_every_requirement(reply, self.requirements)))
+        if title == "RequirementCheck":
+            return ModelReply('{"checks":[]}')
+        assert title == "BriefRequirementAssessment"
+        self.asked.append(user_prompt)
+        return ModelReply(json.dumps({"assessments": self.verdicts}))
+
+
 async def open_gate(root, model):
     options = load_brief_options(root)
     options.pop("delivery_mode")
@@ -89,3 +171,46 @@ async def record_test_run(session, *, step=1):
         raw_result="1 passed",
         files=("test_total.py",),
     )
+
+
+async def set_requirements(session, *texts):
+    """One goal whose requirements are R1, R2, … in the order given."""
+    await session.goals.replace(GoalState("Fix total", tuple(GoalConclusion(text, tag="criteria") for text in texts)))
+
+
+async def record_run(session, *, step, target="pytest test_total.py", files=("test_total.py",), passed=True):
+    """One test run as the recorder stores it: a failed run is an error record of class test."""
+    summary = "1 passed" if passed else "1 failed"
+    await session.evidence.record(
+        kind="test" if passed else "error",
+        outcome="ok" if passed else "error",
+        tool_name="bash",
+        tool_kind="shell",
+        action_class="test",
+        exit_code=0 if passed else 1,
+        step=step,
+        target=target,
+        summary=summary,
+        excerpt=summary,
+        raw_result=summary,
+        files=files,
+    )
+
+
+async def record_edit(session, path, *, step):
+    await session.evidence.record(
+        kind="change", outcome="ok", tool_name="edit", step=step, target=path, summary="changed", files=(path,)
+    )
+
+
+async def review(gate):
+    """Review, following each inspection the review asks for first, as the agent does."""
+    for _ in range(4):
+        result = await gate.review_brief()
+        if result["outcome"] != "needs_inspect":
+            return result
+        refs = result["next_action"]["refs"]
+        await gate.inspect(refs)
+        gate.confirm_inspection(refs)
+        gate.begin_request()
+    raise AssertionError("the review kept asking for an inspection")

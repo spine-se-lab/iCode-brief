@@ -1,0 +1,355 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""The plugin driven through iCode's extension interface: input, tool results, the Brief and the review."""
+
+# ruff: noqa: S101 - pytest assertions in the standalone plugin test directory.
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import plugins.brief as loaded_entry
+import pytest
+from brief_testing import claim, delta, verdict, with_every_requirement
+from plugins.brief import ProfileModel
+from plugins.brief.scripts.brief.adapters import model as model_module
+from plugins.brief.scripts.brief.adapters.session import config as config_module
+from plugins.brief.scripts.brief.adapters.session.tool_session import ToolBrief
+from plugins.brief.scripts.brief.implementation.briefing.render import STATUS_ON_REVIEW_NOTE
+from plugins.brief.scripts.brief.implementation.gate.controller import STATE
+
+from chrys.extensions import ToolResult
+from chrys.foundation import platform as platform_module
+from chrys.foundation.config.settings import Settings
+from chrys.foundation.models.invocations import InvocationOrigin, current_invocation_origin
+from chrys.foundation.models.session_env import SessionEnvironment
+from chrys.foundation.models.workspace import WorkingDir, Workspace
+from chrys.foundation.tool_result_metadata import (
+    SHELL_EXIT_CODE_METADATA_KEY,
+    TOOL_RESULT_METADATA_KEY,
+    merge_tool_result_facts,
+    tool_output_flags,
+)
+from chrys.kernel import ChatResponse, Content, Message
+from chrys.service.agent_middleware.events.extension_hooks import ExtensionToolHooks
+from chrys.service.extension_events import new_analytics_id
+from chrys.service.extension_runtime import ExtensionScope, current_extension_scope
+from chrys.service.extensions import bind_extension
+from chrys.service.profiles.agents.schema import ToolsConfig
+from chrys.service.tools.packs import ToolBuild
+from chrys.service.tools.spill import bound_process_output
+
+_PLUGIN = Path(__file__).resolve().parents[1]
+_SESSION = "s-1"
+_REQUEST = "Fix total() in total.py so that it returns the sum of its arguments."
+_REQUIREMENT = "total() returns the sum of its arguments."
+_PROFILE = "id: brief-test\nname: brief-test\nprovider: openai\nmodel_id: m1\nbase_url: https://api.openai.com/v1\n"
+_EXTRACTION = {
+    "goal": "Make total() return the sum of its arguments.",
+    "requirements": [{"id": "R1", "text": _REQUIREMENT, "reference_derived": False}],
+    "constraints": [],
+    "signature_changes": [],
+}
+
+
+class Endpoint:
+    """Stands in for the maintenance profile's endpoint: answers each request by the schema it names."""
+
+    def __init__(self, deltas=()):
+        self.calls = []
+        self.deltas = list(deltas)
+        self.requirements = {"R1"}
+
+    async def create_client(self, profile):
+        return SimpleNamespace(aclose=self._closed)
+
+    async def _closed(self):
+        return None
+
+    async def get_final_response(self, client, messages, *, stream, options):
+        prompt = "\n".join(message.text or "" for message in messages)
+        title = re.search(r'"title":\s*"([A-Za-z]+)"', prompt).group(1)
+        self.calls.append(title)
+        if title == "IssueRequirementExtraction":
+            answer = _EXTRACTION
+        elif title == "ClaimMaintenanceDelta":
+            answer = with_every_requirement(self.deltas.pop(0) if self.deltas else delta(), self.requirements)
+        elif title == "RequirementCheck":
+            answer = {"checks": []}
+        else:
+            assert title == "BriefRequirementAssessment"
+            answer = {"assessments": [verdict("R1", "met", ["E-001"])]}
+        return SimpleNamespace(text=json.dumps(answer), finish_reason="stop", usage_details=None)
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    """An iCode home of this test's own: the config directory no longer is the developer's."""
+    root = tmp_path.resolve()
+    # brief.json is read from the conventional directory, which follows the environment, not the platform.
+    monkeypatch.setattr(config_module, "conventional_config_dir", lambda: root / "config")
+    detect = platform_module.detect_platform
+    pinned = dataclasses.replace(platform_module.get_platform(), config_dir=root / "config", data_dir=root / "config")
+    platform_module.detect_platform = lambda: pinned
+    platform_module.get_platform.cache_clear()
+    try:
+        yield root
+    finally:
+        platform_module.detect_platform = detect
+        platform_module.get_platform.cache_clear()
+
+
+class Host:
+    """One main session of iCode with the plugin bound, as the agent build and the turn loop drive it."""
+
+    def __init__(self, home, extension, *, kind="turn"):
+        self.home = home
+        work = home / "work"
+        work.mkdir()
+        folders = Workspace(primary_cwd=str(work), working_dirs=[WorkingDir(path=str(work), is_primary=True)])
+        build = ToolBuild(
+            tools=ToolsConfig(builtins=[]),
+            agent_name="Code",
+            runtime=SessionEnvironment.capture(session_id=_SESSION, workspace=folders),
+            settings=Settings(),
+            session_id=_SESSION,
+            session_dir=home / "session",
+        )
+        self.bound = bind_extension("brief", extension, build)
+        self.scope = ExtensionScope([self.bound.runtime], lambda failed: ())
+        self.origin = InvocationOrigin(kind, _SESSION, "invocation-1", None)
+        self.tools = {tool.name: tool for tool in self.bound.tools}
+        self._calls = 0
+
+    def select_maintenance_profile(self):
+        """What a user does to give Brief its own model: a profile file and its ID in the plugin's data folder."""
+        models = platform_module.get_platform().config_dir / "models"
+        models.mkdir(parents=True)
+        (models / "brief-test.yaml").write_text(_PROFILE + "api_key: unused\n", encoding="utf-8")
+        data = self.bound.runtime.context.data_dir
+        # Nothing below may touch a folder outside this test's home.
+        assert data.is_relative_to(self.home)
+        (data / "maintenance-profile.txt").write_text("brief-test", encoding="utf-8")
+
+    async def __aenter__(self):
+        self._origin = current_invocation_origin.set(self.origin)
+        self._scope = current_extension_scope.set(self.scope)
+        self._origin.__enter__()
+        self._scope.__enter__()
+        await self.scope.activate(self.origin)
+        self.runtime = self.scope.instances[self.bound.runtime]
+        return self
+
+    async def __aexit__(self, *error):
+        try:
+            await self.scope.aclose()
+        finally:
+            self._scope.__exit__(*error)
+            self._origin.__exit__(*error)
+
+    async def user_input(self, text):
+        await self.scope.events.input(new_analytics_id(), text, source="user", injected=False)
+
+    async def model_request(self):
+        """The context updates the plugin hands to the next model request."""
+        states = {self.bound.runtime.extension_id: ()}
+        return [update for _, update in await self.scope.events.request((), False, states) if update is not None]
+
+    async def model_reply(self, text):
+        await self.scope.events.reply(ChatResponse(messages=[Message("assistant", [Content.from_text(text)])]))
+
+    async def tool_result(self, name, kind, arguments, text, *, exit_code=None, budget=None):
+        """One executed tool call, in the order the kernel's tool loop sends it.
+
+        Dispatch, the tool's own shortening of its output, the after-tool hooks, then the confirmed
+        result, the last three under one set of output flags. ``exit_code`` is what the shell tool
+        puts in the result metadata; a non-zero one makes the call a failed one for the hooks.
+        """
+        self._calls += 1
+        call_id = f"call-{self._calls}"
+        call = Content.from_function_call(call_id, name, arguments=arguments)
+        self.scope.events.dispatched(call, arguments)
+        hooks = ExtensionToolHooks(after=tuple(self.bound.after_tool_hooks))
+        flags = set()
+        with tool_output_flags.set(flags):
+            if budget is not None:
+                text = await bound_process_output(self.home / "spill", "shell", text, budget)
+            seen = ToolResult(text=text, failed=exit_code not in (None, 0), rejected=False, duration_ms=12)
+            await hooks.review_result(name=name, kind=kind, call_id=call_id, arguments=arguments, result=seen)
+            metadata = (
+                {} if exit_code is None else {TOOL_RESULT_METADATA_KEY: {SHELL_EXIT_CODE_METADATA_KEY: exit_code}}
+            )
+            result = Content.from_function_result(call_id, result=text, additional_properties=metadata)
+            # The host persists these facts before observers see the completed result.
+            merge_tool_result_facts(
+                result.additional_properties, kind=kind, truncated="truncated" in flags, withheld="withheld" in flags
+            )
+            await self.scope.events.completed(call, result)
+
+    async def shell(self, command, output, *, exit_code=0, budget=None, in_metadata=True):
+        text = f"{output}\n[exit_code: {exit_code}]"
+        code = exit_code if in_metadata else None
+        await self.tool_result("bash", "shell", {"command": command}, text, exit_code=code, budget=budget)
+
+    def queued(self):
+        return len(self.runtime.gate.state()[STATE]["pending"])
+
+    async def evidence(self):
+        session = await self.runtime.gate.ready()
+        return [(record.kind, record.action_class, record.target) for record in session.evidence.snapshot()]
+
+
+@pytest.fixture
+def endpoint(monkeypatch):
+    stub = Endpoint()
+    monkeypatch.setattr(model_module, "create_client", stub.create_client)
+    monkeypatch.setattr(model_module, "get_final_response", stub.get_final_response)
+    return stub
+
+
+async def test_turn_reaches_the_brief_and_the_review_through_the_host(home, endpoint):
+    endpoint.deltas.append(
+        delta(
+            claims=[claim("pytest test_total.py passed.", ["E-001"], ["test_total.py"])], coverage={"R1": ["<new:0>"]}
+        )
+    )
+    host = Host(home, loaded_entry.extension)
+    host.select_maintenance_profile()
+    async with host:
+        assert type(host.runtime) is ToolBrief
+        assert type(host.runtime.model) is ProfileModel
+        assert host.runtime.directory.is_relative_to(home)
+
+        await host.user_input(_REQUEST)
+        assert [row["text"] for row in host.runtime.gate.state()[STATE]["user_inputs"]] == [_REQUEST]
+        # Nothing is recorded yet: the first request carries no Brief.
+        assert await host.model_request() == []
+
+        await host.shell("pytest test_total.py", "1 passed")
+        # A result is queued once confirmed; maintenance waits for the next tool call.
+        assert host.queued() == 1
+        assert endpoint.calls == []
+
+        await host.shell("git status", "nothing to commit, working tree clean")
+        assert endpoint.calls == ["IssueRequirementExtraction", "ClaimMaintenanceDelta"]
+        assert (await host.evidence())[0] == ("test", "test", "pytest test_total.py")
+
+        (update,) = await host.model_request()
+        assert update.key == "brief"
+        assert f"  R1: {_REQUIREMENT} (C-001)" in update.text
+        assert STATUS_ON_REVIEW_NOTE in update.text
+
+        await host.model_reply("total() now returns the sum.")
+        session = await host.runtime.gate.ready()
+        assert [row["text"] for row in session.statements.batch()] == ["total() now returns the sum."]
+
+        result = json.loads(str(await host.tools["review_brief"].invoke(arguments={}, skip_parsing=True)))
+        assert result["outcome"] == "review_ready"
+        assert result["requirement_statuses"] == {"met": ["R1"], "partial": [], "unverified": [], "by_rule": []}
+        assert (result["assessment_error"], result["maintenance_error"]) == ("", "")
+        assert result["latest_evidence_seq"] == result["processed_evidence_seq"] == 2
+        assert endpoint.calls[-1] == "BriefRequirementAssessment"
+
+
+_EDIT_THEN_TEST = "cp fixed.py total.py\npytest test_total.py"
+_LONG_OUTPUT = "logged output\n" * 700
+
+
+@pytest.mark.parametrize(
+    ("command", "output", "exit_code", "budget", "recorded"),
+    [
+        ("pytest test_total.py", "1 passed", 0, None, [("test", "test", "pytest test_total.py")]),
+        ("pytest test_total.py", "1 failed", 1, None, [("error", "test", "pytest test_total.py")]),
+        # No status in the result metadata: a complete result's own last line is read instead.
+        ("pytest test_total.py", "1 failed", -1, None, [("error", "test", "pytest test_total.py")]),
+        (
+            _EDIT_THEN_TEST,
+            "1 passed",
+            0,
+            None,
+            [("change", "change", "cp fixed.py total.py"), ("test", "test", "pytest test_total.py")],
+        ),
+        # A shortened result shows no test outcome; the edit the script made is still recorded.
+        (_EDIT_THEN_TEST, _LONG_OUTPUT + "1 passed", 0, 256, [("change", "change", "cp fixed.py total.py")]),
+        ("pytest test_total.py", _LONG_OUTPUT + "1 passed", 0, 256, []),
+    ],
+    ids=["passed", "failed", "failed-status-in-text", "edit-then-test", "shortened-edit-then-test", "shortened-test"],
+)
+async def test_what_a_shell_result_the_host_reports_leaves_in_the_record(
+    home, endpoint, command, output, exit_code, budget, recorded
+):
+    host = Host(home, loaded_entry.extension)
+    host.select_maintenance_profile()
+    async with host:
+        await host.user_input(_REQUEST)
+
+        await host.shell(command, output, exit_code=abs(exit_code), budget=budget, in_metadata=exit_code >= 0)
+        assert host.queued() == bool(recorded)
+        # The next tool call is when the queued result is recorded.
+        await host.tool_result("web_fetch", "web", {"url": "https://example.com"}, "page")
+
+        assert await host.evidence() == recorded
+        # A tool of a kind Brief does not map is never queued.
+        assert host.queued() == 0
+
+
+async def test_sub_agent_invocation_opens_no_brief(home, endpoint):
+    host = Host(home, loaded_entry.extension, kind="sub_agent")
+    async with host:
+        await host.user_input(_REQUEST)
+        await host.shell("pytest test_total.py", "1 passed")
+        await host.shell("git status", "nothing to commit, working tree clean")
+
+        assert not isinstance(host.runtime, ToolBrief)
+        assert await host.model_request() == []
+    assert endpoint.calls == []
+    assert not (home / "session" / "extension-data" / "brief").exists()
+
+
+_INSTALL_AND_LOAD = """
+import asyncio, json, shutil, sys
+from pathlib import Path
+from chrys.service.extensions import load_extensions, user_extensions_dir
+
+home, plugin = Path(sys.argv[1]), Path(sys.argv[2])
+installed = user_extensions_dir()
+if not installed.resolve().is_relative_to(home):
+    raise SystemExit(f"not this test's home: {installed}")
+shutil.copytree(plugin, installed / "brief", ignore=shutil.ignore_patterns("__pycache__", "tests", "docs"))
+(entry,) = asyncio.run(load_extensions(["brief"]))
+tools = [tool.name for tool in entry.extension.tools] if entry.extension else []
+print(json.dumps({"problem": entry.problem, "tools": tools, "repository_copy": "plugins.brief" in sys.modules}))
+"""
+
+
+def test_installed_plugin_loads_without_this_repository(tmp_path):
+    """As a user installs it: copied into the extensions folder of a home where this repository is not importable."""
+    home = tmp_path.resolve()
+    env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+    env |= dict.fromkeys(("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME"), str(home))
+
+    done = subprocess.run(  # noqa: S603 - this interpreter, a literal script
+        [sys.executable, "-c", _INSTALL_AND_LOAD, str(home), str(_PLUGIN)],
+        cwd=home,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=45,
+        check=False,
+    )
+
+    assert done.returncode == 0, done.stderr
+    loaded = json.loads(done.stdout.splitlines()[-1])
+    assert not loaded["problem"]
+    assert loaded["tools"] == [tool.name for tool in loaded_entry.extension.tools]
+    # The entry and everything it imports came from the installed folder.
+    assert loaded["repository_copy"] is False

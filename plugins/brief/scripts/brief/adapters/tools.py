@@ -95,7 +95,8 @@ async def review_brief(ctx: ToolContext) -> str:
     unverified, or by_rule if no assessment stands. Check open_items before treating an item as settled.
     No separate update call is needed immediately before review. Run each open item's check on the final code, then
     call review once more; state an item's ID and reason in the final answer only if its check cannot be run; this tool does not certify completion or block submission.
-    Reuse an unchanged review; call again only after relevant changes or new evidence.
+    On review_incomplete with assessment_error, follow next_check first. Retry review_brief() once without new tests.
+    If assessment fails again, report failed_assessment_ids as not reassessed. Reuse a successful unchanged review.
     """
     runtime = tool_session(ctx)
     with runtime.model.bind(ctx.model):
