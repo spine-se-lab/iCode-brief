@@ -16,6 +16,7 @@ from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from math import isfinite
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from acp import PROTOCOL_VERSION, RequestError
@@ -55,6 +56,7 @@ from chrys.foundation.events.types import (
     AgentLoadFinished,
     AgentLoadProgress,
     AgentLoadStarted,
+    AgentRuntimeDetails,
     AgentRuntimeUpdated,
     ApprovalCancelled,
     ApprovalModeUpdated,
@@ -111,6 +113,7 @@ from chrys.orchestration.session_host import Cancelled, EndTurn, Errored, Refuse
 from chrys.service.mutations.types import FileMutationTextSnapshot
 
 if TYPE_CHECKING:
+    from chrys.app.plugin_management import Preview
     from chrys.service.mutations.types import FileHashDiff
     from chrys.service.trajectory.state import TurnRecord
 
@@ -136,6 +139,7 @@ _APPROVAL_MODE_IDS = frozenset(mode_id for mode_id, _, _ in _APPROVAL_MODES)
 ACP_EXTENSION_METHODS: tuple[str, ...] = (
     "session/delete",
     "chrys/session_runtime",
+    "chrys/plugins",
     "session/inject",
     "session/mutations",
     "session/diff",
@@ -370,6 +374,7 @@ class ChrysAcpServer:
         self._initial_vision = initial_vision
         self._permission_timeout_seconds = permission_timeout_seconds
         self._client: Client | None = None
+        self._plugin_previews: dict[str, dict[str, Preview]] = {}
         self._pending_input_cancels: dict[tuple[str, str], asyncio.Future[None]] = {}
         self._pending_permission_cancels: dict[tuple[str, str], asyncio.Future[None]] = {}
         self._pending_permission_tasks: dict[tuple[str, str], asyncio.Task[acp_schema.RequestPermissionResponse]] = {}
@@ -396,6 +401,7 @@ class ChrysAcpServer:
 
     def on_connect(self, conn: Client) -> None:
         """Capture the ACP client connection used for server-to-client requests."""
+        self._plugin_previews.clear()
         self._client = conn
 
     async def initialize(
@@ -451,6 +457,7 @@ class ChrysAcpServer:
                         # the client as the refused calls' results and as
                         # ``chrys/sandbox_denied``.
                         "sandbox": sandbox_status_report(),
+                        "plugins": {"version": 1, "method": "chrys/plugins", "test": True},
                     },
                 ),
             ),
@@ -1067,6 +1074,49 @@ class ChrysAcpServer:
         except Exception as exc:
             raise _request_error(exc) from exc
 
+    async def _manage_plugins(self, params: dict[str, Any]) -> dict[str, Any]:
+        from chrys.app.plugin_management import Preview, preview_command
+        from chrys.foundation.platform import get_platform
+
+        session_id = _string_param(params, "sessionId")
+        session = self._manager.get(session_id)
+        cwd = Path(session.cwd)
+        config_dir = get_platform().config_dir
+        action = _string_param(params, "action")
+        pending = self._plugin_previews.setdefault(session_id, {})
+        if action == "preview":
+            argv = _string_list_param(params, "argv") or []
+            result = await asyncio.to_thread(preview_command, config_dir, cwd, argv)
+            if (
+                self._plugin_previews.get(session_id) is not pending
+                or self._manager.get(session_id) is not session
+                or Path(session.cwd) != cwd
+            ):
+                raise invalid_params({"details": "Plugin session changed or cancelled."})
+            if not isinstance(result, Preview):
+                return {"result": result}
+            # One outstanding confirmation per session. Read-only requests leave it intact.
+            pending.clear()
+            pending[result.handle] = result
+            return {
+                "handle": result.handle,
+                "purpose": result.purpose,
+                "digest": result.digest,
+                "preview": result.payload,
+            }
+        handle = _string_param(params, "handle")
+        entry = pending.get(handle)
+        if entry is None or cwd != entry.cwd:
+            raise invalid_params({"details": "Preview is no longer valid for this session. Preview again."})
+        if action == "cancel":
+            del pending[handle]
+            return {}
+        if action != entry.purpose or _string_param(params, "digest") != entry.digest:
+            raise invalid_params({"details": "Plugin confirmation purpose or digest mismatch."})
+        # Claim before yielding so two clients cannot start the same test.
+        del pending[handle]
+        return await entry.confirm(config_dir)
+
     async def _dispatch_ext_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if method == "session/delete":
             session_id = _string_param(params, "sessionId") or _string_param(params, "session_id")
@@ -1078,6 +1128,15 @@ class ChrysAcpServer:
                 additional_directories=additional_directories,
             )
             return {}
+        if method == "chrys/plugins":
+            from chrys.service.plugins.errors import PluginError
+
+            try:
+                return await self._manage_plugins(params)
+            except PluginError as exc:
+                raise invalid_params(
+                    {"details": str(exc), "code": exc.code, "diagnostics": [d.to_dict() for d in exc.diagnostics]}
+                ) from exc
         if method == "chrys/session_runtime":
             session_id = _string_param(params, "sessionId") or _string_param(params, "session_id")
             return self._runtime_payload(session_id)
@@ -1535,7 +1594,7 @@ class ChrysAcpServer:
                         "skillNames": event.skill_names,
                         "subAgentToolNames": event.sub_agent_tool_names,
                         "memoryFiles": event.memory_files,
-                        "runtimeDetails": jsonable_dataclass(event.runtime_details),
+                        "runtimeDetails": _runtime_details_payload(event.runtime_details),
                     },
                 },
             )
@@ -2034,7 +2093,7 @@ class ChrysAcpServer:
             "localTokens": usage.local_tokens,
             "calibrationRatio": usage.calibration_ratio,
             "systemOverheadTokens": usage.system_overhead_tokens,
-            "runtimeDetails": jsonable_dataclass(details),
+            "runtimeDetails": _runtime_details_payload(details),
         }
 
     async def _refresh_mutation_attribution(self, session_id: str) -> None:
@@ -2403,6 +2462,7 @@ class ChrysAcpServer:
         return self._client
 
     def _cancel_pending_waits(self, session_id: str) -> None:
+        self._plugin_previews.pop(session_id, None)
         self._resolve_pending_cancels(self._pending_input_cancels, session_id)
         self._resolve_pending_cancels(self._pending_permission_cancels, session_id)
 
@@ -2578,6 +2638,15 @@ def _observe_task_exception(task: asyncio.Task[Any]) -> None:
         task.exception()
 
 
+def _runtime_details_payload(details: AgentRuntimeDetails) -> dict[str, Any]:
+    """Preserve the native skill wire shape across snapshots and notifications."""
+    payload = jsonable_dataclass(details)
+    for skill in payload.get("skill_details", []):
+        if not skill.get("qualified_route"):
+            skill.pop("qualified_route", None)
+    return payload
+
+
 def _runtime_update_payload(event: AgentRuntimeUpdated) -> dict[str, Any]:
     return {
         "modelProfileId": event.model_profile_id,
@@ -2585,7 +2654,7 @@ def _runtime_update_payload(event: AgentRuntimeUpdated) -> dict[str, Any]:
         "toolNames": event.tool_names,
         "skillNames": event.skill_names,
         "memoryFiles": event.memory_files,
-        "runtimeDetails": jsonable_dataclass(event.runtime_details),
+        "runtimeDetails": _runtime_details_payload(event.runtime_details),
     }
 
 
@@ -2612,7 +2681,7 @@ def _rollback_result_payload(event: RollbackResult) -> dict[str, Any]:
         # Files the rollback plan dropped, with a RollbackExclusionReason
         # value ("unrestorable" / "move_poisoned" / ...) — never silent.
         "exclusions": [{"path": path, "reason": reason} for path, reason in event.exclusions],
-        # Advisory repo-level notices (plan warnings), plain strings.
+        # Include recovery notices as well as plan advisories.
         "warnings": list(event.warnings),
     }
 
@@ -2631,7 +2700,7 @@ def _profile_switched_payload(event: ProfileSwitched, *, session_id: str) -> dic
         "skillNames": event.skill_names,
         "subAgentToolNames": event.sub_agent_tool_names,
         "memoryFiles": event.memory_files,
-        "runtimeDetails": jsonable_dataclass(event.runtime_details),
+        "runtimeDetails": _runtime_details_payload(event.runtime_details),
     }
 
 

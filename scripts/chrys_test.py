@@ -179,6 +179,7 @@ ARCHITECTURE_RULES = (
         ("src/**", "docs/**", "locales/**", "tests/*.py"),
     ),
     TestRule("tests/architecture/test_quarantine.py"),
+    TestRule("tests/architecture/test_runtime_pins.py", ("pyproject.toml", "uv.lock")),
     TestRule("tests/architecture/test_test_file_size.py", ("tests/**",)),
     TestRule("tests/architecture/test_test_hygiene.py"),
     TestRule(
@@ -235,8 +236,6 @@ REGULAR_RULES = (
         ("tests/support/fixtures/workspace_legacy/workflow-*.json",),
     ),
     TestRule("tests/app/tui/support/test_clipboard_process.py", ("src/chrys/foundation/platform/clipboard_worker.py",)),
-    # The Brief plugin and its tests live outside src/ and tests/: the import graph does not reach them.
-    TestRule("plugins/brief/tests", ("plugins/brief/**",)),
     TestRule("tests/service/mcp/test_cache_e2e.py", ("tests/service/mcp/mcp_cache_probe_server.py",)),
     TestRule("tests/orchestration/engine/build/test_initialization.py", ("tests/support/mcp_reload_probe_server.py",)),
     TestRule("tests/app/tui/behaviors/test_startup_imports.py", ("src/chrys/**",)),
