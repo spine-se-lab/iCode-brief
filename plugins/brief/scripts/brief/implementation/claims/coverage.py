@@ -4,6 +4,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+from ..evidence.models import is_passing_test
 from .models import WEAK_COVERAGE_LEVELS, ClaimRecord, RequirementCoverage, evidence_id
 
 
@@ -25,7 +26,7 @@ def inspection_candidates(requirement, status, evidence):
                 or item.action_class not in {"read", "search", "safe"}
             ):
                 continue
-        elif item.kind != "test":
+        elif not is_passing_test(item):
             continue
         # A skipped test in a filtered run supplies no positive match.
         output = re.sub(r"(?im)^\s*(?:○\s*)?skipped\b.*$", "", item.excerpt)

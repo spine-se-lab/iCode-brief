@@ -33,6 +33,7 @@ from .claims.store import ClaimDelta, ClaimStore, complete_file_pass, status_hol
 from .conversation.statements import StatementBuffer
 from .events import BriefUpdated, ClaimsUpdated, EvidenceUpdated, GoalUpdated, MaintenanceStatusUpdated
 from .evidence.actions import _test_invocations, is_test_attempt, is_test_command
+from .evidence.models import is_passing_test
 from .evidence.observation import ToolObservation, record_observation
 from .evidence.tracker import EvidenceTracker
 from .gate.maintenance import MaintenanceStatus, MaintenanceTriggerConfig, MaintenanceTriggerState
@@ -540,8 +541,12 @@ def _review_unverified(
     """
     groups = {}
     for row in _open_requirements(snapshot, requirements, evidence):
-        why = (explanations or {}).get(row["id"]) or _OPEN_WHY[row["reason"]]
-        check = (checks or {}).get(row["id"]) or _OPEN_CHECK[row["reason"]]
+        # A rejected "met" verdict can still say the masked run passed.
+        if row["reason"] == "runner_status_unknown" and not (checks or {}).get(row["id"]):
+            why, check = _OPEN_WHY[row["reason"]], _OPEN_CHECK[row["reason"]]
+        else:
+            why = (explanations or {}).get(row["id"]) or _OPEN_WHY[row["reason"]]
+            check = (checks or {}).get(row["id"]) or _OPEN_CHECK[row["reason"]]
         groups.setdefault((row["marker"], why, check), []).append(row["id"])
     if not groups:
         return {}
@@ -616,6 +621,7 @@ class BriefSession:
         self._maintenance_reason = ""
         self._maintenance_error = ""
         self.assessment_error = ""  # why the latest requirement assessment call failed, if it did
+        self.failed_assessment_ids: tuple[str, ...] = ()
         self._maintenance_config = maintenance_config or MaintenanceTriggerConfig()
         self._maintenance_interval = maintenance_interval
         self._call_settings = call_settings or CallSettings()
@@ -895,7 +901,7 @@ class BriefSession:
                 break
             if item.kind != "test":
                 continue
-            if item.exit_code != 0 or item.outcome != "ok":
+            if not is_passing_test(item):
                 break
             output = await self.evidence.recorded_output(item)
             names = _test_names(_PASSED_TEST_RE, output)
@@ -969,6 +975,9 @@ class BriefSession:
             if record.kind == "observation":
                 entry["output_start"] = " ".join(record.excerpt.split())[:250]
             if record.kind == "test":
+                # Keep the raw excerpt for diagnosis without deriving passing names or files from it.
+                entry["tests"] = []
+            if is_passing_test(record):
                 output = await self.evidence.recorded_output(record)
                 names = _test_names(_PASSED_TEST_RE, output)
                 source = "its output: these passed"
@@ -992,7 +1001,7 @@ class BriefSession:
                 )
                 count = None
                 definitions: list[str] = []
-                if record.exit_code == 0 and not filtered:
+                if not filtered:
                     count = re.search(r"(?m)^Tests:\s+(\d+) passed, (\d+) total\s*$", output)
                     if not names or (count and len(names) < int(count[1])):
                         definitions = await asyncio.to_thread(_defined_tests, self._repo_path(), files)
@@ -1028,7 +1037,7 @@ class BriefSession:
                     for old in reversed(tuple(records.values())[-64:]):
                         if not passed or reads >= 3:
                             break
-                        if old.sequence >= record.sequence or old.kind != "test" or old.exit_code != 0:
+                        if old.sequence >= record.sequence or not is_passing_test(old):
                             continue
                         matched = [path for path in old.files if path in passed and path not in changed_after]
                         if len(matched) != 1:
@@ -1067,11 +1076,11 @@ class BriefSession:
                         entry.setdefault("named_runs", {})[matched[0]] = evidence_id(old.sequence)
                     if names:
                         source = "current suite PASS by file; prior output or complete file count matched to current definitions"
-                if names and record.exit_code == 0:
+                if names:
                     entry["verified_test_files"] = [
                         path for path in dict.fromkeys(files) if re.search(r"test|spec", Path(path).name, re.IGNORECASE)
                     ]
-                if names and scopes and record.exit_code == 0:
+                if names and scopes:
                     excerpts = await asyncio.to_thread(
                         _test_sources, self._repo_path(), files, names, scopes, limit=16 if renewal else 8
                     )
@@ -1136,6 +1145,7 @@ class BriefSession:
         ``assessment_error``: the requirements it asked about were not assessed.
         """
         self.assessment_error = ""
+        self.failed_assessment_ids = ()
         store = staged or self.claims
         snapshot = store.snapshot_for_review(frozenset(), repo_path=self._repo_path())
         coverage = snapshot.state.requirement_coverage
@@ -1440,6 +1450,7 @@ class BriefSession:
             )
         except ModelCallError as exc:
             self.assessment_error = exc.code
+            self.failed_assessment_ids = tuple(item["id"] for item in items)
             return result({})  # the earlier markers and the ledger's own reasons stand in
         if staged and any(row.sequence > snapshot.state.processed_evidence_seq for row in self.evidence.snapshot()):
             return result({})

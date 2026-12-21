@@ -58,7 +58,14 @@ async def test_failed_assessment_is_asked_again_on_the_same_snapshot(tmp_path, f
     gate, session, first = await _reviewed(tmp_path.resolve(), model)
 
     # The review is returned, names the failure, and settles nothing.
-    assert first["outcome"] == "review_ready"
+    assert first["outcome"] == "review_incomplete"
+    assert first["failed_assessment_ids"] == ["R1"]
+    assert first["next_action"] == {"tool": "review_brief"}
+    assert first["next_check"].startswith("Call review_brief()")
+    assert not first["priority_checks"] and not first["open_items"] and not first["review_items"]
+    assert "inspect_brief" not in first["reminder"]
+    assert gate.latest_brief()["body"].startswith(first["reminder"])
+    assert "last_open" not in gate.state()[STATE]
     assert first["assessment_error"] == failure
     assert f"assessment call failed ({failure})" in first["reminder"]
     assert first["requirement_statuses"]["by_rule"] == ["R1"]
@@ -67,6 +74,8 @@ async def test_failed_assessment_is_asked_again_on_the_same_snapshot(tmp_path, f
 
     # No new evidence and no ledger change: the same snapshot is assessed now.
     second = await gate.review_brief()
+    assert second["outcome"] == "review_ready"
+    assert "assessment call failed" not in gate.latest_brief()["body"]
     assert (second["revision"], second["latest_evidence_seq"]) == (first["revision"], first["latest_evidence_seq"])
     assert second["assessment_error"] == ""
     assert "assessment call failed" not in second["reminder"]
@@ -100,6 +109,9 @@ async def test_each_review_retries_while_the_assessment_keeps_failing(tmp_path):
     second = await gate.review_brief()
 
     assert (first["assessment_error"], second["assessment_error"]) == ("timeout", "timeout")
+    assert first["outcome"] == second["outcome"] == "review_incomplete"
+    assert "next_action" not in second
+    assert "stop retrying" in second["next_check"]
     assert _status(session) == ""
     assert model.calls.count(_ASSESSMENT) == 2
 
@@ -153,6 +165,10 @@ async def test_failed_reassessment_after_inspection_is_asked_again(tmp_path):
     await _inspect(gate, await gate.review_brief())
 
     resumed = await gate.review_brief()
+    assert resumed["outcome"] == "review_incomplete"
+    assert resumed["failed_assessment_ids"] == ["R1"]
+    assert resumed["requirement_statuses"]["partial"] == ["R1"]
+    assert resumed["next_action"] == {"tool": "review_brief"}
     assert resumed["assessment_error"] == "timeout"
     assert model.calls.count(_ASSESSMENT) == 2
 
@@ -181,7 +197,7 @@ async def test_failed_assessment_does_not_count_as_a_review_without_progress(tmp
     await _masked_run(session, 2)
     failed = await gate.review_brief()
     assert failed["assessment_error"] == "timeout"
-    assert "Call review once more" in failed["reminder"]
+    assert "Call review_brief() once more" in failed["reminder"]
     assert gate.state()[STATE]["reviews"][-1]["unchanged"] is False
 
     # The retry is the review that follows the new evidence: only now are the same open items no progress.

@@ -383,7 +383,7 @@ class BriefGate:
             if history.get(key) == signature
         }
 
-    def queue_brief(self, session: BriefSession) -> None:
+    def queue_brief(self, session: BriefSession, *, assessment_notice: str = "") -> None:
         """Publish a budgeted view; full records remain in the session and inspection API."""
         from ..briefing.budget import delivery_body
 
@@ -525,6 +525,11 @@ class BriefGate:
                 "All assessed items are met. Reuse current passing evidence. Do not repeat the same checks "
                 "individually or in a loop unless code changed or a specific condition remains untested.\n\n"
             )
+        if assessment_notice:
+            # The injected Brief and the review result must agree on the next tool.
+            notice = assessment_notice + "\n\n"
+            gap, group = None, {}
+            delivery.pop("inspection_request", None)
         body, original_chars, actions = delivery_body(
             session,
             self.brief_budget_chars - len(notice) if self.brief_budget_chars else None,
@@ -1053,19 +1058,38 @@ class BriefGate:
                 state = session.claims.snapshot().state
                 error = session.maintenance_status().error
                 self.queue_brief(session)
+            saved = self.state()[STATE]
+            reviews = saved.get("reviews", [])
+            last = reviews[-1] if reviews else {}
+            first = not saved.get("guidance_shown")
+            if assessment_error:
+                failed_ids = list(session.failed_assessment_ids)
+                repeated_failure = (
+                    bool(last.get("assessment_error"))
+                    and last["revision"] == state.revision
+                    and last["evidence_seq"] == seen
+                    and last.get("failed_assessment_ids") == failed_ids
+                )
+                retry = (
+                    "Report the affected IDs as not reassessed and stop retrying this unchanged review."
+                    if repeated_failure
+                    else "Call review_brief() once more now, before inspecting or running any tests."
+                )
+                notice = f"Requirement assessment call failed ({assessment_error}) for {_listed(failed_ids)}. {retry}"
+                self.queue_brief(session, assessment_notice=notice)
+                open_items = {}
+            else:
+                # A failed call consumes neither the first review guidance nor a confirmed continuation.
+                saved["guidance_shown"] = True
+                saved.pop("resume_review", None)
+                if last.get("assessment_error"):
+                    self.queue_brief(session)
+                open_items = session.open_items(explanations, checks, unchanged=unchanged, repeat=not first)
             latest = self.latest_brief()
             failures = outcome["failure_review"]
-            priority = list(session.review_checks())
-            # The full guidance is given once per turn; a later review of the turn refers back to it.
-            first = not self.state()[STATE].get("guidance_shown")
-            self.state()[STATE]["guidance_shown"] = True
-            open_items = session.open_items(explanations, checks, unchanged=unchanged, repeat=not first)
-            # Consume a confirmed continuation only when this review has actually run.
-            if not assessment_error:
-                self.state()[STATE].pop("resume_review", None)
             # One row per review call: when it came, and what the closing pass left for the agent.
-            self.state()[STATE]["reviews"] = [
-                *self.state()[STATE].get("reviews", [])[-19:],
+            saved["reviews"] = [
+                *reviews[-19:],
                 {
                     "evidence_seq": outcome["latest_evidence_seq"],
                     "revision": state.revision,
@@ -1075,12 +1099,52 @@ class BriefGate:
                     "explained": len(explanations),
                     "assessed": sum(assessment.values()) - assessment["by_rule"],
                     "assessment_error": assessment_error,
+                    **({"failed_assessment_ids": failed_ids} if assessment_error else {}),
                     "unchanged": unchanged,
                     "groups_returned": len(open_items.get("groups", ())),
                     "items_omitted": open_items.get("omitted_items", 0),
                 },
             ]
             self.save()
+            summary = {
+                "advisory_only": True,
+                "maintenance_error": error,
+                "revision": state.revision,
+                "brief_sequence": latest["sequence"],
+                "processed_evidence_seq": state.processed_evidence_seq,
+                "latest_evidence_seq": outcome["latest_evidence_seq"],
+                "pending_evidence_steps": pending_steps,
+                "closing_maintenance": {
+                    key: value
+                    for key, value in closing.items()
+                    if key not in {"key", "explanations", "checks", "statuses"}
+                },
+                "open_items": open_items,
+                "assessment": assessment,
+                **(
+                    {"assessment_error": assessment_error}
+                    if assessment_error or not self.auto_update_requirement_status
+                    else {}
+                ),
+                **({} if self.auto_update_requirement_status else {"requirement_statuses": requirement_statuses}),
+                "failure_evidence_ids": [item["evidence_id"] for item in failures],
+                "pending_maintenance_items": sum(
+                    not item.get("resolved_revision") for item in state.maintenance_rejections
+                ),
+            }
+            if assessment_error:
+                return {
+                    **summary,
+                    "outcome": "review_incomplete",
+                    "failed_assessment_ids": failed_ids,
+                    "priority_checks": [],
+                    "review_items": [],
+                    "review_guidance": retry,
+                    "next_check": retry,
+                    **({} if repeated_failure else {"next_action": {"tool": "review_brief"}}),
+                    "reminder": notice,
+                }
+            priority = list(session.review_checks())
             if failures and len(priority) < 5:
                 refs = ", ".join(item["evidence_id"] for item in failures[:3])
                 priority.append(
@@ -1114,30 +1178,11 @@ class BriefGate:
                 or closing.get("error")
                 or any(not row.get("resolved_revision") for row in state.maintenance_rejections)
                 else "review_ready",
-                "advisory_only": True,
-                "maintenance_error": error,
-                "revision": state.revision,
-                "brief_sequence": latest["sequence"],
-                "processed_evidence_seq": state.processed_evidence_seq,
-                "latest_evidence_seq": outcome["latest_evidence_seq"],
-                "pending_evidence_steps": pending_steps,
+                **summary,
                 "priority_checks": priority,
                 "review_items": review_items,
-                "closing_maintenance": {
-                    key: value
-                    for key, value in closing.items()
-                    if key not in {"key", "explanations", "checks", "statuses"}
-                },
-                "open_items": open_items,
                 **plan,
-                "assessment": assessment,
-                "assessment_error": assessment_error,
-                **({} if self.auto_update_requirement_status else {"requirement_statuses": requirement_statuses}),
                 "review_guidance": REVIEW_GUIDANCE if first else REVIEW_GUIDANCE_AGAIN,
-                "failure_evidence_ids": [item["evidence_id"] for item in failures],
-                "pending_maintenance_items": sum(
-                    not item.get("resolved_revision") for item in state.maintenance_rejections
-                ),
                 "reminder": plan["next_check"]
                 if unchanged and self.standalone and plan.get("no_progress")
                 else (
@@ -1154,13 +1199,6 @@ class BriefGate:
                     + (
                         f"{pending_steps} evidence observations remain unprocessed; this review is incomplete. "
                         if pending_steps
-                        else ""
-                    )
-                    + (
-                        f"The requirement assessment call failed ({assessment_error}); this review assessed no "
-                        "requirement status. Call review once more to retry it; if it fails again, report the "
-                        "by_rule requirements as not assessed. "
-                        if assessment_error
                         else ""
                     )
                     + (

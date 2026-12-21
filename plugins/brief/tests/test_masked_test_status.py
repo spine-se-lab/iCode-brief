@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import pytest
 from brief_testing import RecordedModel, open_gate
+from plugins.brief.scripts.brief.implementation.claims.coverage import inspection_candidates
 from plugins.brief.scripts.brief.implementation.evidence.observation import ToolObservation, record_observation
 from plugins.brief.scripts.brief.implementation.task_contract.models import GoalConclusion, GoalState
 
@@ -52,6 +53,7 @@ async def test_run_with_masked_status_does_not_settle_met(tmp_path, command, out
     assert assessed == ""
     (group,) = result["open_items"]["groups"]
     assert group["items"] == ["R1"]
+    assert "exit status" in group["why"]
     assert "exit status" in group["check"]
 
 
@@ -77,3 +79,50 @@ async def test_failed_run_is_recorded_as_an_error(tmp_path):
 
     assert record.kind == "error"
     assert assessed == ""
+
+
+@pytest.mark.parametrize(
+    ("command", "pipefail", "reusable"),
+    [
+        ("pytest test_total.py; echo done", False, False),
+        ("pytest test_total.py || true", False, False),
+        ("pytest test_total.py | tail -5", False, False),
+        ("pytest test_total.py | tail -5", True, True),
+        ("pytest test_total.py", False, True),
+    ],
+)
+async def test_named_pass_needs_the_test_runners_status(tmp_path, command, pipefail, reusable):
+    name = "test_total.py::test_total"
+    output = f"{name} PASSED\n1 passed"
+    record, assessed, result = await _review_after(tmp_path.resolve(), command, output, pipefail=pipefail)
+    assert (assessed == "met") is reusable
+    assert bool(inspection_candidates("test_total", None, [record])) is reusable
+    if reusable:
+        assert result["passed_checks"] == {"E-001": [name]}
+        assert "reuse" in result
+    else:
+        assert "passed_checks" not in result and "reuse" not in result
+        assert "exit status" in result["open_items"]["groups"][0]["check"]
+
+
+async def test_masked_mixed_result_is_preserved_but_never_supplies_test_names(tmp_path):
+    gate, session = await open_gate(tmp_path.resolve(), RecordedModel())
+    await session.goals.replace(GoalState("Fix total", (GoalConclusion("Return the total.", tag="criteria"),)))
+    await record_observation(
+        session.evidence,
+        ToolObservation(
+            tool_name="bash",
+            tool_kind="shell",
+            arguments={"command": "pytest test_total.py || true"},
+            result="test_total.py::test_total PASSED\ntest_total.py::test_empty FAILED\n1 failed, 1 passed",
+            exit_code=0,
+            step=1,
+        ),
+    )
+    await gate.automatic_brief()
+    assert not await session.reusable_checks()
+    evidence = (await session._assessment_evidence({"E-001"}, []))["E-001"]
+    assert "1 failed" in evidence["output_end"]
+    assert not evidence["tests"] and "verified_test_files" not in evidence
+    assert "Recorded checks to inspect" not in await gate.inspect(["R1"])
+    assert "1 failed" in await gate.inspect(["E-001"])

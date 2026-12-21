@@ -15,6 +15,15 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Final, Literal
 
+from ..evidence.actions import (
+    contains_test_attempt,
+    extract_files,
+    is_read_only_command,
+    is_test_command,
+    pipefail_test_stage,
+)
+from ..evidence.models import EvidenceRecord, is_passing_test
+from ..ports import MissingArtifactStore, SessionArtifactStore
 from .coverage import CoverageRetraction, is_weak_coverage, retract_links
 from .models import (
     CLAIM_KINDS,
@@ -37,15 +46,6 @@ from .models import (
     serialize_claim,
     serialize_claims,
 )
-from ..evidence.actions import (
-    contains_test_attempt,
-    extract_files,
-    is_read_only_command,
-    is_test_command,
-    pipefail_test_stage,
-)
-from ..evidence.models import EvidenceRecord
-from ..ports import MissingArtifactStore, SessionArtifactStore
 
 KIND_SHELL = "shell"
 
@@ -1508,13 +1508,7 @@ class ClaimStore:
                     tested = set()
                     for ref in record.evidence_refs:
                         item = self._evidence_lookup(ref)
-                        if (
-                            ref in allowed
-                            and item
-                            and item.kind == "test"
-                            and item.exit_code == 0
-                            and item.outcome == "ok"
-                        ):
+                        if ref in allowed and item and is_passing_test(item):
                             tested.update((verified_files or {}).get(ref, ()))
                             tested.update(path for path in item.files if _TEST_FILE.search(Path(path).name))
                             tested.update(re.findall(r"(?m)^PASS\s+(\S+\.[jt]sx?)\s*(?:\(.*\))?$", item.excerpt))
@@ -2025,12 +2019,7 @@ def status_holds(
         )
         return any(
             item.sequence > failed_at
-            and item.outcome == "ok"
-            and item.exit_code == 0
-            and (
-                (item.kind == "test" and item.action_class != "other")
-                or (about == "repository_state" and _repository_observation(item))
-            )
+            and (is_passing_test(item) or (about == "repository_state" and _repository_observation(item)))
             for item in cited
         )
     if status == "partial":

@@ -34,6 +34,7 @@ from chrys.foundation.models.workspace import WorkingDir, Workspace
 from chrys.foundation.tool_result_metadata import (
     SHELL_EXIT_CODE_METADATA_KEY,
     TOOL_RESULT_METADATA_KEY,
+    merge_tool_result_facts,
     tool_output_flags,
 )
 from chrys.kernel import ChatResponse, Content, Message
@@ -158,7 +159,8 @@ class Host:
 
     async def model_request(self):
         """The context updates the plugin hands to the next model request."""
-        return [update for _, update in await self.scope.events.request((), False, {}) if update is not None]
+        states = {self.bound.runtime.extension_id: ()}
+        return [update for _, update in await self.scope.events.request((), False, states) if update is not None]
 
     async def model_reply(self, text):
         await self.scope.events.reply(ChatResponse(messages=[Message("assistant", [Content.from_text(text)])]))
@@ -175,7 +177,8 @@ class Host:
         call = Content.from_function_call(call_id, name, arguments=arguments)
         self.scope.events.dispatched(call, arguments)
         hooks = ExtensionToolHooks(after=tuple(self.bound.after_tool_hooks))
-        with tool_output_flags.set(set()):
+        flags = set()
+        with tool_output_flags.set(flags):
             if budget is not None:
                 text = await bound_process_output(self.home / "spill", "shell", text, budget)
             seen = ToolResult(text=text, failed=exit_code not in (None, 0), rejected=False, duration_ms=12)
@@ -184,6 +187,10 @@ class Host:
                 {} if exit_code is None else {TOOL_RESULT_METADATA_KEY: {SHELL_EXIT_CODE_METADATA_KEY: exit_code}}
             )
             result = Content.from_function_result(call_id, result=text, additional_properties=metadata)
+            # The host persists these facts before observers see the completed result.
+            merge_tool_result_facts(
+                result.additional_properties, kind=kind, truncated="truncated" in flags, withheld="withheld" in flags
+            )
             await self.scope.events.completed(call, result)
 
     async def shell(self, command, output, *, exit_code=0, budget=None, in_metadata=True):
