@@ -519,7 +519,16 @@ def _open_requirements(snapshot, requirements, evidence):
 
 
 def _review_unverified(
-    snapshot, requirements, evidence, limit=8, explanations=None, checks=None, unchanged=False, repeat=False
+    snapshot,
+    requirements,
+    evidence,
+    limit=8,
+    explanations=None,
+    checks=None,
+    unchanged=False,
+    repeat=False,
+    *,
+    review_only=False,
 ):
     """The final review's open list: each marked requirement, why it is marked and the check that settles it.
 
@@ -546,16 +555,19 @@ def _review_unverified(
             "does not block submission."
         )
     elif repeat:
+        description = "open (! or ?)" if review_only else "marked ! or ?"
         instructions = (
-            "Still marked ! or ? after this review. As before: run each 'check' on the final code and call "
+            f"Still {description} after this review. As before: run each 'check' on the final code and call "
             "review_brief() once more, or state the ID and why it is left in the final answer."
         )
     else:
+        description = "open, as" if review_only else "marked"
+        subject = "its status is" if review_only else "the markers are"
         instructions = (
-            "Before you finish, settle these: after a closing maintenance pass they are still marked "
+            f"Before you finish, settle these: after a closing maintenance pass they are still {description} "
             "! (no usable evidence recorded, or only a check made before a later edit) or ? (limited support). "
             "'why' says what is missing and 'check' what to run. For each item, run that check (or an equivalent "
-            "same-condition check) on the final code, then call review_brief() once more so the markers are "
+            f"same-condition check) on the final code, then call review_brief() once more so {subject} "
             "updated. Leave an item only when its check cannot be run here, or when a ? stays only because no existing "
             "repository test covers new behaviour; then state its ID and that reason in the final answer. "
             "A marker is not proof of a defect, and this review does not block submission."
@@ -906,7 +918,7 @@ class BriefSession:
         )
 
     def closing_focus(self) -> tuple[str, ...]:
-        """Requirements and constraints the Brief still marks ! or ?."""
+        """Requirements and constraints still open (! or ?), and those whose status is due a re-check."""
         return tuple(dict.fromkeys((*self.open_markers(), *self.claims.snapshot().state.pending_status_checks)))
 
     def closing_due(self, *, seen: int = 0) -> bool:
@@ -930,6 +942,7 @@ class BriefSession:
             checks=checks,
             unchanged=unchanged,
             repeat=repeat,
+            review_only=self.claims.review_only,
         )
 
     async def _assessment_evidence(self, refs, items, *, renewal=False) -> dict[str, dict]:
@@ -1732,6 +1745,7 @@ class BriefSession:
             brief_budget_chars=self._brief_budget_chars,
             detail_entry=self._detail_entry,
             detail_renderer=self._detail_renderer,
+            review_only=self.claims.review_only,
         )
 
     @_session_activity

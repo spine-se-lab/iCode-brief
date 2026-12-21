@@ -6,10 +6,9 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
 from typing import Final
 
-from .failures import failed_check_reviews
-from .policy import weak_requirements
 from ..claims.models import (
     ClaimGrounding,
     ClaimRecord,
@@ -23,6 +22,8 @@ from ..evidence.actions import is_test_attempt
 from ..evidence.models import EvidenceRecord, evidence_id
 from ..task_contract.extraction import requirement_entries
 from ..task_contract.models import GoalState
+from .failures import failed_check_reviews
+from .policy import weak_requirements
 
 _GROUNDING_ORDER: Final[dict[ClaimGrounding, int]] = {
     "repo_test": 0,
@@ -75,11 +76,36 @@ ASSESSED_NOTE = (
 )
 
 
+# With statuses updated on review only, the Brief shows no status: a marker here would be the last review's verdict
+# beside Claims that are maintained live, and the two disagree as soon as a linked Claim changes.
+STATUS_ON_REVIEW_NOTE = (
+    "Statuses are not shown here. Call review_brief() for assessments. "
+    'C-IDs link claims, not proof of completion. Use inspect_brief(["R1"]) for details. '
+    "Reuse current passing evidence. Repeat checks only for changes or gaps."
+)
+
+
+def review_label(snapshot: ClaimSnapshot, identity: str) -> str:
+    """Describe a saved verdict without applying any pending change to it."""
+    state = snapshot.state
+    status = state.requirement_status.get(identity)
+    if status is None:
+        return "Not yet reviewed"
+    if status.expired:
+        return f"Previous assessment: {status.status} (expired)"
+    # False is a recorded addition, distinct from no pending change.
+    lost = state.pending_status_checks.get(identity)
+    change = "no evidence change recorded"
+    if lost is not None:
+        change = "evidence changed, support lost" if lost else "evidence added"
+    return f"Last review: {status.status} ({change})"
+
+
 def requirement_legend(levels=(), *, compact=False, review_only=False) -> str:
     if review_only:
         return (
-            "Legend (also used below): ! = not reviewed or unverified; ? = partial; unmarked = met at last review. "
-            "Claim links and evidence can change between reviews. Call review_brief() to update statuses."
+            "Claim links can change between reviews. Only review_brief() updates the assessment. "
+            "Review again after evidence changes."
         )
     return (
         "Legend (also used below): ! = no strong evidence recorded; "
@@ -121,6 +147,7 @@ def render_active_brief(
     claim_excerpt_chars: int = _CLAIM_TEXT_CHARS,
     detail_entry: str = CANONICAL_DETAIL_ENTRY,
     detail_renderer=None,
+    review_only: bool | None = None,
 ) -> str:
     """Render active context; max_already_read is accepted for legacy callers but no longer displayed."""
     brief, _actions = render_active_brief_with_actions(
@@ -135,6 +162,7 @@ def render_active_brief(
         claim_excerpt_chars=claim_excerpt_chars,
         detail_entry=detail_entry,
         detail_renderer=detail_renderer,
+        review_only=review_only,
     )
     return brief
 
@@ -153,8 +181,19 @@ def render_active_brief_with_actions(
     claim_excerpt_chars: int = _CLAIM_TEXT_CHARS,
     detail_entry: str = CANONICAL_DETAIL_ENTRY,
     detail_renderer=None,
+    review_only: bool | None = None,
 ) -> tuple[str, tuple[str, ...]]:
-    """Render the Brief and report every deterministic budget action applied."""
+    """Render the Brief and report every deterministic budget action applied.
+
+    ``review_only`` is the store's mode. A caller without a store leaves it out, and the mode is
+    then read from the coverage rows, which carry it once maintenance has committed.
+    """
+    if review_only and not _status_on_review(snapshot):
+        snapshot = _with_status_on_review(snapshot, goal)
+    elif review_only is False and _status_on_review(snapshot):
+        # A read-only preview may precede restoration of a session saved in the other mode.
+        coverage = {key: replace(row, review_only=False) for key, row in snapshot.state.requirement_coverage.items()}
+        snapshot = replace(snapshot, state=replace(snapshot.state, requirement_coverage=coverage))
     open_loops = open_loop_reminder(
         snapshot,
         requirement_entries(goal),
@@ -491,6 +530,18 @@ def evidence_freshness(snapshot: ClaimSnapshot, evidence: tuple[EvidenceRecord, 
     return f"Evidence recorded: {recorded}; Steps since last reminder: {since}."
 
 
+def _with_status_on_review(snapshot: ClaimSnapshot, goal: GoalState) -> ClaimSnapshot:
+    """Mark every requirement's row: before the first commit there are no rows to carry the mode."""
+    coverage = dict(snapshot.state.requirement_coverage)
+    for identity, _ in requirement_entries(goal):
+        coverage[identity] = replace(coverage.get(identity, RequirementCoverage()), review_only=True)
+    return replace(snapshot, state=replace(snapshot.state, requirement_coverage=coverage))
+
+
+def _status_on_review(snapshot: ClaimSnapshot) -> bool:
+    return any(row.review_only for row in snapshot.state.requirement_coverage.values())
+
+
 def _coverage_marker(coverage: RequirementCoverage) -> str:
     """No marker, ``?`` or ``!``, from the support of the requirement's active Claims only.
 
@@ -520,10 +571,10 @@ def _append_requirement_section(
     if not items:
         return
     lines.extend(("", title))
+    status_on_review = _status_on_review(snapshot)
     if show_legend:
-        review_only = any(row.review_only for row in snapshot.state.requirement_coverage.values())
-        lines.append(requirement_legend(review_only=review_only))
-        if any(
+        lines.append(STATUS_ON_REVIEW_NOTE if status_on_review else requirement_legend())
+        if not status_on_review and any(
             snapshot.state.requirement_coverage.get(requirement_id, RequirementCoverage()).assessed
             for requirement_id, _ in items
         ):
@@ -531,9 +582,8 @@ def _append_requirement_section(
     for requirement_id, content in items:
         coverage = snapshot.state.requirement_coverage.get(requirement_id, RequirementCoverage())
         identifiers = f" ({', '.join(coverage.claim_ids)})" if coverage.claim_ids else ""
-        lines.append(
-            f"  {_coverage_marker(coverage)}{requirement_id}: {_requirement_digest(content, content_chars)}{identifiers}"
-        )
+        marker = "" if status_on_review else _coverage_marker(coverage)
+        lines.append(f"  {marker}{requirement_id}: {_requirement_digest(content, content_chars)}{identifiers}")
 
 
 def _scope_to_inspect(snapshot, requirements, evidence) -> str:
@@ -967,6 +1017,7 @@ def _render_minimal_brief(
     lines.extend(_contract_warning(goal))
     lines.extend(_symptom_context(goal, compact=True))
     lines.extend(_requirement_conflict_block(conflicts))
+    status_on_review = _status_on_review(snapshot)
     for prefix, title in (("R", "Requirements"), ("K", "Constraints")):
         items = tuple(item for item in requirements if item[0].startswith(prefix))
         if not items:
@@ -974,7 +1025,7 @@ def _render_minimal_brief(
         rows = []
         for requirement_id, content in items:
             coverage = snapshot.state.requirement_coverage.get(requirement_id, RequirementCoverage())
-            row = f"{_coverage_marker(coverage)}{requirement_id}:"
+            row = f"{'' if status_on_review else _coverage_marker(coverage)}{requirement_id}:"
             # Behavioral requirement wording often carries exact output keys
             # that must remain visible.  On the ID-only fallback, retain that
             # bounded R prose while K rows remain traceable by their complete
@@ -986,9 +1037,8 @@ def _render_minimal_brief(
             rows.append(row)
         lines.append(f"{title}:")
         if prefix == "R" or not any(identity.startswith("R") for identity, _ in requirements):
-            review_only = any(row.review_only for row in snapshot.state.requirement_coverage.values())
-            lines.append(requirement_legend(compact=True, review_only=review_only))
-            if any(
+            lines.append(STATUS_ON_REVIEW_NOTE if status_on_review else requirement_legend(compact=True))
+            if not status_on_review and any(
                 snapshot.state.requirement_coverage.get(identity, RequirementCoverage()).assessed
                 for identity, _ in requirements
             ):

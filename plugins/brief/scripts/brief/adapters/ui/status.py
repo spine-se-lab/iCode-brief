@@ -12,13 +12,13 @@ from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import Button, OptionList, Static
 
-from .commands import BriefStatus, status_counts
 from chrys.app.tui.binding_display import CLOSE_BINDING, localized_binding
 from chrys.app.tui.screens.dialogs.base import BaseDialog
 from chrys.app.tui.util.source_text import sanitize_source_text
 from chrys.foundation.i18n import MessageDef, msg
 from chrys.foundation.i18n.formatting import format_message
 
+from .commands import BriefStatus, status_counts
 from .details import DetailEntry, DetailLauncher, DetailScreen, EntryList
 from .presentation import brief_entries, section_legend
 from .zones import BriefZones, ZoneSpec
@@ -96,6 +96,7 @@ class BriefStatusDialog(BaseDialog[None]):
             replace(snapshot.goal_state, description=snapshot.goal),
             snapshot.claim_snapshot,
             snapshot.evidence_records,
+            review_only=snapshot.review_only,
         )
 
     def _group_widgets(self, key: str):
@@ -144,7 +145,7 @@ class BriefStatusDialog(BaseDialog[None]):
                 self.query_one("#brief-goal-body", Static).update(entries[0].body_text() if entries else text(_EMPTY))
                 continue
             legend = self.query_one(f"#brief-{key}-legend", Static)
-            explanation = section_legend(key, self.snapshot.claim_snapshot)
+            explanation = section_legend(key, self.snapshot.claim_snapshot, review_only=self.snapshot.review_only)
             key_text = literal(explanation)
             if explanation.startswith("Key:"):
                 key_text.stylize("bold", 0, 4)

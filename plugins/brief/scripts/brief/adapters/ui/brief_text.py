@@ -6,8 +6,9 @@ import re
 
 from rich.text import Text
 
-from ...implementation.briefing.render import claim_legend, requirement_legend
 from chrys.app.tui.util.source_text import sanitize_source_text
+
+from ...implementation.briefing.render import STATUS_ON_REVIEW_NOTE, claim_legend, requirement_legend
 
 _SECTIONS = (
     "How to read this Brief",
@@ -66,6 +67,8 @@ def brief_text(body: str, *, heading_style="bold") -> Text:
             result.append(label + ":", style=heading_style).append("\n")
             if (
                 "How to read this Brief:" not in body
+                and STATUS_ON_REVIEW_NOTE not in body
+                and "[Goal & Claims — compact index]" not in body
                 and "Legend (also used below):" not in body
                 and "Claims index recorded observations and assessments." not in body
                 and section in {"Requirements", "Constraints", "Claims"}
