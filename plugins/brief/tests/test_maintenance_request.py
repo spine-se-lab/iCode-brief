@@ -34,10 +34,11 @@ def _profile(provider="openai", base_url="https://api.openai.com/v1", **options)
     )
 
 
-def _rejection(status=400):
+def _rejection(status=400, message="Unsupported value: 'temperature'", *, param=None):
     response = httpx.Response(status, request=httpx.Request("POST", "https://api.openai.com/v1/chat/completions"))
     error = openai.BadRequestError if status == 400 else openai.InternalServerError
-    return error("Unsupported value: 'temperature'", response=response, body=None)
+    body = {"param": param, "message": message, "code": "unsupported_parameter"} if param else None
+    return error(message, response=response, body=body)
 
 
 class Endpoint:
@@ -93,6 +94,8 @@ def test_anthropic_profile_sends_no_schema_temperature_or_thinking():
     profile = _profile(
         provider="anthropic",
         base_url="https://api.anthropic.com",
+        temperature=0.8,
+        response_format={"type": "json_object"},
         thinking={"type": "enabled", "budget_tokens": 32000},
     )
 
@@ -110,6 +113,82 @@ def test_anthropic_profile_sends_no_schema_temperature_or_thinking():
     ).request
     assert not {"output_config", "temperature", "thinking"} & built.keys()
     assert built["max_tokens"] == 4096
+
+
+def test_anthropic_extra_body_cannot_reintroduce_maintenance_controls():
+    profile = _profile(
+        provider="anthropic",
+        base_url="https://openrouter.ai/api/v1",
+        extra_body={
+            "temperature": 0.8,
+            "response_format": {"type": "json_object"},
+            "thinking": {"type": "enabled", "budget_tokens": 32000},
+            "provider": {"allow_fallbacks": False},
+        },
+    )
+    options = maintenance_options(profile, 4096)
+    assert options == {"max_tokens": 4096, "extra_body": {"provider": {"allow_fallbacks": False}}}
+
+
+@pytest.mark.parametrize(
+    ("message", "param"),
+    [
+        ("Unsupported parameter: 'response_format'", None),
+        ("This model does not support response_format", None),
+        ("'temperature' does not support 0 with this model", None),
+        ("JSON mode is not supported for this model", None),
+        ("Only the default temperature is supported", None),
+        ("This option is not supported", "response_format"),
+    ],
+)
+async def test_refusal_identifies_an_option_forced_by_brief(monkeypatch, message, param):
+    endpoint = Endpoint(
+        refuses=lambda opts: _rejection(message=message, param=param) if "temperature" in opts else None
+    )
+    await _complete(_model(monkeypatch, _profile(), endpoint))
+    assert len(endpoint.requests) == 2
+    assert "response_format" not in endpoint.requests[1]
+
+
+@pytest.mark.parametrize(
+    ("message", "param"),
+    [
+        ("The request is invalid", None),
+        ("Unsupported parameter: 'max_tokens'", None),
+        ("Unsupported parameter: 'tools'. Supported options include temperature", None),
+        ("Invalid value for max_tokens, temperature=0", None),
+        ("Invalid messages for response_format json_object", "messages"),
+        ("Messages must include the word JSON to use response_format", None),
+    ],
+)
+async def test_unrelated_bad_request_never_retries_or_disables_json_mode(monkeypatch, message, param):
+    endpoint = Endpoint(refuses=lambda _: _rejection(message=message, param=param))
+    model = _model(monkeypatch, _profile(), endpoint)
+    with pytest.raises(openai.BadRequestError):
+        await _complete(model)
+    assert len(endpoint.requests) == 1
+    endpoint.refuses = lambda _: None
+    await _complete(model)
+    assert endpoint.requests[1]["response_format"] == {"type": "json_object"}
+
+
+async def test_failed_fallback_is_not_remembered(monkeypatch):
+    endpoint = Endpoint(refuses=lambda _: _rejection())
+    model = _model(monkeypatch, _profile(), endpoint)
+    with pytest.raises(openai.BadRequestError):
+        await _complete(model)
+    assert len(endpoint.requests) == 2
+    endpoint.refuses = lambda _: None
+    await _complete(model)
+    assert endpoint.requests[2]["response_format"] == {"type": "json_object"}
+
+
+async def test_no_retry_if_the_profile_has_the_same_rejected_temperature(monkeypatch):
+    endpoint = Endpoint(refuses=lambda _: _rejection())
+    model = _model(monkeypatch, _profile(temperature=0), endpoint)
+    with pytest.raises(openai.BadRequestError):
+        await _complete(model)
+    assert len(endpoint.requests) == 1
 
 
 async def test_refused_json_mode_is_asked_again_with_the_profile_options(monkeypatch):
