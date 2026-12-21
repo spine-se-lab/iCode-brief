@@ -9,8 +9,6 @@ import re
 from dataclasses import replace
 from typing import Final
 
-from .failures import failed_check_reviews
-from .policy import weak_requirements
 from ..claims.models import (
     ClaimGrounding,
     ClaimRecord,
@@ -24,6 +22,8 @@ from ..evidence.actions import is_test_attempt
 from ..evidence.models import EvidenceRecord, evidence_id
 from ..task_contract.extraction import requirement_entries
 from ..task_contract.models import GoalState
+from .failures import failed_check_reviews
+from .policy import weak_requirements
 
 _GROUNDING_ORDER: Final[dict[ClaimGrounding, int]] = {
     "repo_test": 0,
@@ -79,17 +79,33 @@ ASSESSED_NOTE = (
 # With statuses updated on review only, the Brief shows no status: a marker here would be the last review's verdict
 # beside Claims that are maintained live, and the two disagree as soon as a linked Claim changes.
 STATUS_ON_REVIEW_NOTE = (
-    "Statuses are not shown here: review_brief() assesses each requirement and constraint and returns its status. "
-    "Parenthesized C-IDs link current claims, not necessarily proof of completion. "
-    'Use inspect_brief(["R1"]) to inspect a requirement and its linked claims.'
+    "Statuses are not shown here. Call review_brief() for assessments. "
+    'C-IDs link claims, not proof of completion. Use inspect_brief(["R1"]) for details. '
+    "Reuse current passing evidence. Repeat checks only for changes or gaps."
 )
+
+
+def review_label(snapshot: ClaimSnapshot, identity: str) -> str:
+    """Describe a saved verdict without applying any pending change to it."""
+    state = snapshot.state
+    status = state.requirement_status.get(identity)
+    if status is None:
+        return "Not yet reviewed"
+    if status.expired:
+        return f"Previous assessment: {status.status} (expired)"
+    # False is a recorded addition, distinct from no pending change.
+    lost = state.pending_status_checks.get(identity)
+    change = "no evidence change recorded"
+    if lost is not None:
+        change = "evidence changed, support lost" if lost else "evidence added"
+    return f"Last review: {status.status} ({change})"
 
 
 def requirement_legend(levels=(), *, compact=False, review_only=False) -> str:
     if review_only:
         return (
-            "Legend (also used below): ! = not reviewed or unverified; ? = partial; unmarked = met at last review. "
-            "Claim links and evidence can change between reviews. Call review_brief() to update statuses."
+            "Claim links can change between reviews. Only review_brief() updates the assessment. "
+            "Review again after evidence changes."
         )
     return (
         "Legend (also used below): ! = no strong evidence recorded; "
@@ -172,8 +188,12 @@ def render_active_brief_with_actions(
     ``review_only`` is the store's mode. A caller without a store leaves it out, and the mode is
     then read from the coverage rows, which carry it once maintenance has committed.
     """
-    if review_only:
+    if review_only and not _status_on_review(snapshot):
         snapshot = _with_status_on_review(snapshot, goal)
+    elif review_only is False and _status_on_review(snapshot):
+        # A read-only preview may precede restoration of a session saved in the other mode.
+        coverage = {key: replace(row, review_only=False) for key, row in snapshot.state.requirement_coverage.items()}
+        snapshot = replace(snapshot, state=replace(snapshot.state, requirement_coverage=coverage))
     open_loops = open_loop_reminder(
         snapshot,
         requirement_entries(goal),

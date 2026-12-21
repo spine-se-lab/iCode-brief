@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import Callable, Mapping
 from contextvars import ContextVar, Token
 from copy import deepcopy
@@ -21,7 +22,6 @@ from chrys.service.profiles.models.options import effective_chat_options
 from ..implementation.model_calls.policy import ModelCallError
 from ..implementation.ports import ModelReply
 from ..implementation.provenance import dump
-
 from .session.diagnostics import MaintenanceDiagnostics
 
 if TYPE_CHECKING:
@@ -51,7 +51,12 @@ def maintenance_options(profile: ModelProfile, max_output_tokens: int, *, json_m
         options.pop(key, None)
     options["max_tokens"] = max_output_tokens
     if profile.provider == "anthropic":
-        options.pop("thinking", None)
+        # The SDK merges extra_body into the final payload after normal options.
+        extra_body = options.get("extra_body")
+        for key in ("temperature", "response_format", "thinking"):
+            options.pop(key, None)
+            if isinstance(extra_body, dict):
+                extra_body.pop(key, None)
         return options
     if json_mode:
         options.update(temperature=0, response_format={"type": "json_object"})
@@ -61,6 +66,33 @@ def maintenance_options(profile: ModelProfile, max_output_tokens: int, *, json_m
     elif profile.provider == "deepseek-openai":
         extra["thinking"] = {"type": "disabled"}
     return options
+
+
+_MODE_OPTION = r"(?:temperature|response[_ ]format|json[_ ](?:object|mode))"
+_OPTION_REFUSAL = re.compile(
+    r"\b(?:unsupported|invalid|unrecognized|unknown|does not support|only (?:the )?default)"
+    r"""(?: (?:parameter|value|option|field)(?: for)?)?[:\s'"]+"""
+    rf"({_MODE_OPTION})\b|"
+    rf"""\b({_MODE_OPTION})\b['"]?(?: is| are)? (?:not supported|unsupported|not allowed|does not support|only supports)\b""",
+    re.IGNORECASE,
+)
+
+
+def _refused_mode_option(exc: Exception, options: Mapping[str, Any], plain: Mapping[str, Any]) -> bool:
+    """Only retry a provider refusal of an option the fallback would actually change."""
+    error = classify_error(exc)
+    signal = error.signal
+    if error.kind is not ErrorKind.REQUEST_REJECTED or signal is None:
+        return False
+    # A provider's explicit parameter is more precise than mentions in an error message.
+    param = getattr(signal.source, "param", None)
+    if param:
+        return param in ("temperature", "response_format") and options.get(param) != plain.get(param)
+    match = _OPTION_REFUSAL.search(signal.message or "")
+    if not match:
+        return False
+    key = "temperature" if (match[1] or match[2]).casefold() == "temperature" else "response_format"
+    return options.get(key) != plain.get(key)
 
 
 def _unfenced(text: str) -> str:
@@ -219,19 +251,20 @@ class SelectedModel:
             try:
                 response = await self._request(messages, options, response_schema, timeout_seconds)
             except Exception as exc:
-                if options == plain or classify_error(exc).kind is not ErrorKind.REQUEST_REJECTED:
+                if options == plain or not _refused_mode_option(exc, options, plain):
                     raise
                 # The endpoint may refuse the forced temperature or JSON mode (reasoning models
                 # take only their default temperature): ask once more with the profile's own options.
                 options = plain
                 response = await self._request(messages, options, response_schema, timeout_seconds)
-                self._json_mode = False
         if self.report_usage and response.usage_details:
             self.report_usage(response.usage_details)
         if response.finish_reason == "length":
             raise ModelCallError("truncated")
         if response.finish_reason != "stop" or not response.text:
             raise RuntimeError("Brief maintenance response incomplete")
+        if options is plain:
+            self._json_mode = False
         text = response.text if "response_format" in options else _unfenced(response.text)
         return ModelReply(text, response.usage_details)
 

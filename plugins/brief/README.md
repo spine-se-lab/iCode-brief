@@ -1,4 +1,4 @@
-# Brief 0090 · iCode 目录扩展
+# Brief 0089 · iCode 目录扩展
 
 适配 iCode 0.39.0 的 main 快照 `f2edd1df`。直接使用 Python 扩展加载器，无需修改宿主、安装额外的 Brief 包或注册 TUI 命令。部分实现仍引用 iCode 内部 Python 类型，升级 iCode 后请重新验证。
 
@@ -16,6 +16,8 @@ A Claim can support several related requirements. Each verdict has its own cited
 
 默认只有 `review_brief()` 会评估需求和约束。过程中仍然提取需求、收集证据、维护 Claim 和关联关系、更新 Brief。此模式下 Brief 的需求行不显示状态标记，Claim 关联仍随证据即时更新；各项需求的状态由 `review_brief()` 的返回给出，其中 `requirement_statuses` 按状态列出需求编号，`open_items` 列出未达标的条目、原因和应执行的检查。改动代码或补验后，请再次调用 `review_brief()`。变更任务要求时会清除旧要求的结论。
 
+用 `inspect_brief(["R1"])` 或 `/brief status` 查看上次评审结论和该条证据的变化。比如 R1 上次评审通过，之后修改了支撑它的测试，详情会显示 `Last review: met (evidence changed, support lost)`。新增证据会显示 `evidence added`。查看详情不会改写结论。评审结果中的 `by_rule` 表示当前没有有效评审结论，仍须结合 `open_items` 判断。
+
 如需恢复过程中的自动评估，在 iCode 配置目录的 `brief.json` 中加入以下字段，保留原有配置，然后重启 iCode。删除该字段或设为 `false` 可恢复默认行为。
 
 ```json
@@ -24,16 +26,7 @@ A Claim can support several related requirements. Each verdict has its own cited
 
 Only `review_brief()` updates requirement and constraint verdicts by default. Evidence collection, Claim maintenance and Brief refreshes continue between reviews. In this mode the Brief shows no status marker on a requirement line, while Claim links still follow the evidence at once; the status of each requirement is in the `review_brief()` result, where `requirement_statuses` lists the IDs by status and `open_items` lists what is still open, why, and the check to run. Run another review after edits or checks. Set `auto_update_requirement_status` to `true` in `brief.json` and restart iCode to enable automatic verdicts.
 
-## 已知限制
-
-以下情形当前版本暂不支持：相应的改动或行为不会反映到 Claim 和需求状态中，评审可能给出过时的结论。
-
-- **未识别的命令行写入。** 能识别为改动的有：编辑类工具、`sed -i`、`cp`、`mv`、`rm`、重定向到带扩展名的文件、带具体文件名的 `git checkout` 或 `git restore`、`git apply`。整树的 Git 操作（`git reset --hard`、`git stash`、`git checkout -- .`、`git merge`、`git rebase` 等）、格式化与代码生成工具（`ruff format`、`black`、`prettier --write` 等）以及 `perl -pi`、`tee`、`dd` 不会记为改动。
-- **子代理、MCP 工具与技能。** 它们的读取、测试和文件修改不进入记录。Brief 的工具只在主会话中可用，无需为子代理启用 `brief`。
-- **间接依赖的改动。** Claim 的依赖范围列有源文件时，对范围之外的源文件的修改不会使该 Claim 失效，被这些源文件导入的模块也在此列。
-- **会话回滚。** 回滚会话后，回滚点之后的记录和已撤销的用户请求仍然保留。回滚后请新开会话。
-
-出现前三种情形时，请在最后一次改动之后重新运行相关测试，再调用 `review_brief()`。
+Use `inspect_brief(["R1"])` or `/brief status` to see the last assessment and whether that item's evidence changed. For example, editing a supporting test can leave `Last review: met (evidence changed, support lost)` until review runs again. New support is labeled `evidence added`. Viewing details leaves the verdict untouched. In the review result, `by_rule` means no current assessment stands. Check `open_items` for remaining work.
 
 ## 安装与使用
 
@@ -44,12 +37,11 @@ Only `review_brief()` updates requirement and constraint verdicts by default. Ev
 
 ## 模型与时机
 
-- 需求提取、Claim 维护、短检查、逐项评估和记录搜索都可使用 0076 的模型调用方式。插件读取 iCode 用户配置中选定的模型，通过 iCode 的客户端单独发送维护请求。默认输出上限为 16,384 token，沿用 0076 对 OpenRouter 和 DeepSeek 关闭推理的设置。OpenAI 兼容端点的请求带 `temperature=0` 和 JSON 模式；端点拒绝该请求时，改用模型配置自身的选项重发一次，此后不再附带这两项。Anthropic 配置不发送 `temperature`、`response_format` 和 `thinking`，仅由提示词要求返回 JSON 对象。
+- 需求提取、Claim 维护、短检查、逐项评估和记录搜索都可使用 0076 的模型调用方式。插件读取 iCode 用户配置中选定的模型，通过 iCode 的客户端单独发送维护请求。默认输出上限为 16,384 token，沿用 0076 对 OpenRouter 和 DeepSeek 关闭推理的设置。OpenAI 兼容端点默认使用 `temperature=0` 和 JSON 模式。仅当端点明确拒绝其中一项，且回退会改变被拒参数时，才按原模型配置重试一次。回退成功后，该模型实例沿用原配置。Anthropic 配置不发送 `temperature`、`response_format` 和 `thinking`，仅由提示词要求返回 JSON 对象。
 - 默认按用户设置 `model.profile.active` 查找模型。能解析时，只有模型提供方与模型 ID 均匹配当前回调才发出维护请求。命令行或会话临时切换导致不匹配时，自动选择的配置会拒绝发送。iCode 回调不提供端点或配置 ID，若多个配置共用模型 ID，请显式指定。没有可解析的活动配置时保留 0077 的回调兼容路径，此时仍受宿主回调限制。
 - 如需指定，请在配置目录的 `extension-data/brief/maintenance-profile.txt` 中只写已有 `models/<id>.yaml` 的文件名（去掉扩展名，仅字母、数字、下划线或连字符）。此选择覆盖自动选择，适用于全部长短请求。不要填密钥。重启生效，移走该文件后重启恢复默认。维护可能将需求、代码和工具输出发送给配置所指的服务，直接调用单独计费，不计入宿主回调统计。
 - 模型观察回调只排队和投递。普通工具回调处理前一次已经确认的结果，可能多等一次工具调用。维护超时后保留目标证据序号，后续长回调可以续做。自动维护失败或超时后暂停重试，间隔从 1 分钟起逐次加倍，最长 15 分钟；暂停期间仍记录工具结果，调用 `update_brief` 或 `review_brief` 可立即重试，成功后恢复自动维护。最后一次工具输出仍要等宿主确认，请在最后一项验证后调用 `review_brief`。直接回复且没有后续回调时，最后一批证据留待下回合处理。
 - 出现 `next_action` 时先单独调用 `inspect_brief`，比较记录的范围和缺失条件。如果直接请求更新或复核，同一缺口会提示一次 `needs_inspect`。工具返回通过完整性检查后，下次模型请求才能确认这次查证。
-- 0090：命令的退出码不能说明测试结果的运行（如 `pytest …; echo done`、`pytest … || true`）不再作为需求已满足的依据，无论输出如何；评审会提示直接运行该测试。直接运行、启用 pipefail 的管道以及用 `echo "EXIT=$?"` 打印状态的写法不受影响。需求评估调用失败（超时、服务出错、返回内容无效）时，`review_brief()` 的返回以 `assessment_error` 给出原因，该次评审不计为一次评估，也不计入“连续评审无进展”的判断；再次评审会重新评估（此前会沿用失败的结果，依据不变时不再重试）。
 - 0089：默认模式（仅在评审时更新需求状态）下，Brief 的需求行不再显示状态标记，图例改为状态说明；`review_brief()` 的返回新增 `requirement_statuses`，按状态列出需求编号；Brief 超长缩短时，按最近一次评审的结论和其后的依据变化保留需求行。自动更新模式不变。
 - 0088：维护请求的选项按模型提供方确定；自动维护失败后按递增间隔暂停重试；尚无任务输入的会话中，`update_brief` 返回缺少用户输入的说明，`review_brief` 返回 `skipped`；含 ß 等字符的输出不再使记录检索失败；评测启动器拒绝 iCode 不会读取的 `--config-dir`。
 - 0079：上一版 Brief 显示已满足、这一版不再满足的需求，会在 Brief 开头列出，并按原因合并，例如“R1–R17 之前由 E-028 支持，E-034 改动了某个测试文件后需要重新验证”，同时给出可一次恢复它们的测试文件。原因相同或依赖同一条 Claim 的需求共用一次 `inspect_brief`，不再逐条提示。整套测试命令后面接了 `git add` 等命令时，仍按套件运行处理，测试名可从同一文件此前的单独运行中取回。
@@ -70,8 +62,6 @@ uv run python -I ~/.chrys/extensions/brief/status.py /absolute/path/to/session
 
 ## English
 
-In 0090, a run whose command status says nothing about its tests (`pytest …; echo done`, `pytest … || true`) no longer supports a met status, whatever it printed; the review asks for the test to be run directly. A direct run, a pipeline under pipefail and a run that prints its status with `echo "EXIT=$?"` count as before. When the requirement assessment call fails (timeout, provider error, invalid reply), the `review_brief()` result names the cause in `assessment_error` and that review counts neither as an assessment nor as a round without progress: the next review assesses again, where it used to reuse the failed result while the ledger and the evidence stayed the same.
-
 In 0089, with statuses updated on review only (the default), the Brief shows no status marker on requirement lines and replaces the marker legend with a note on where statuses come from; the `review_brief()` result adds `requirement_statuses`, the requirement IDs by status; and a shortened Brief keeps the requirement lines the last review left open or whose basis changed since. Automatic mode is unchanged.
 
 In 0088, maintenance request options follow the model provider, a failed automatic maintenance attempt holds off the next one for a growing interval, `update_brief` and `review_brief` answer in a session that has captured no task text yet, record retrieval keeps output lines that contain ß or a ligature, and the evaluation launcher rejects a `--config-dir` that iCode would not read.
@@ -88,15 +78,4 @@ All maintenance requests, including short checks, use the 0076 client path when 
 
 Since 0081 every name is brief: install to `extensions/brief/`, list `brief` in the agent's `extensions`, and use `brief.json` and `extension-data/brief/`. The tools are `inspect_brief`, `update_brief_requirements`, `update_brief` and `review_brief`. Records an older version wrote under `extension-data/compass/` are not read.
 
-Briefs arrive in model context. Ordinary tool callbacks process previously confirmed results. Interrupted work retains a retry cursor. After a failed or timed-out automatic maintenance attempt the next automatic one waits one minute, doubling up to fifteen; tool results are still recorded, and `update_brief` or `review_brief` retries at once. Maintenance requests send `temperature=0` and JSON mode to OpenAI-compatible endpoints and fall back to the profile's own options when the endpoint refuses them; Anthropic profiles are sent without `temperature`, `response_format` and `thinking`. A text-only finish can leave the last batch for the next turn. Since 0079 a Brief lists, grouped by cause, the requirements that the previous Brief showed as met and that lost their support, with the test files whose rerun can restore them; requirements that share a cause or a Claim share one inspection. A suite run followed by `git add` in the same command still counts as a suite run. Follow a suggested inspection before choosing another tool. Skipping it can return `needs_inspect` once for that gap. Call `review_brief` after the last check. A `review_ready` report may still list open requirements. Git status and HEAD can support a commit on the same branch. Behaviour still needs a passing test. The read-only command above accepts the session directory containing `extension-data/`. Copy the bundled shortcuts/brief.md into the iCode configuration shortcuts directory. Submit /brief status after shortcut expansion to open the read-only dialog in the iCode Textual interface. This uses a chat turn and can incur main model charges. Other frontends receive a text summary. Use /brief update brief separately for maintenance.
-
-### Known limitations
-
-Not supported in this version: the changes below do not reach Claims or requirement statuses, so a review can return an outdated status.
-
-- **Shell writes that are not recognized.** Recognized as changes: the edit tools, `sed -i`, `cp`, `mv`, `rm`, a redirection to a file with an extension, `git checkout` or `git restore` of named files, and `git apply`. Not recorded as changes: whole-tree Git operations (`git reset --hard`, `git stash`, `git checkout -- .`, `git merge`, `git rebase` and the like), formatters and code generators (`ruff format`, `black`, `prettier --write` and the like), and `perl -pi`, `tee`, `dd`.
-- **Sub-agents, MCP tools and skills.** What they read, test or write is not recorded. The Brief tools work in the main session only; do not enable `brief` for a sub-agent.
-- **Indirect dependencies.** When a Claim's dependency files include source files, a change to a source file outside them does not expire the Claim, a module those files import included.
-- **Session rollback.** After a rollback the records made after the rollback point and the withdrawn user requests remain. Start a new session after rolling back.
-
-In the first three cases, rerun the relevant tests after the last change, then call `review_brief()`.
+Briefs arrive in model context. Ordinary tool callbacks process previously confirmed results. Interrupted work retains a retry cursor. After a failed or timed-out automatic maintenance attempt the next automatic one waits one minute, doubling up to fifteen; tool results are still recorded, and `update_brief` or `review_brief` retries at once. Maintenance requests send `temperature=0` and JSON mode to OpenAI-compatible endpoints and retry once with the profile settings only if the endpoint rejects one of those options and the retry changes it. After a successful retry the model instance keeps the profile settings. Anthropic profiles are sent without `temperature`, `response_format` and `thinking`. A text-only finish can leave the last batch for the next turn. Since 0079 a Brief lists, grouped by cause, the requirements that the previous Brief showed as met and that lost their support, with the test files whose rerun can restore them; requirements that share a cause or a Claim share one inspection. A suite run followed by `git add` in the same command still counts as a suite run. Follow a suggested inspection before choosing another tool. Skipping it can return `needs_inspect` once for that gap. Call `review_brief` after the last check. A `review_ready` report may still list open requirements. Git status and HEAD can support a commit on the same branch. Behaviour still needs a passing test. The read-only command above accepts the session directory containing `extension-data/`. Copy the bundled shortcuts/brief.md into the iCode configuration shortcuts directory. Submit /brief status after shortcut expansion to open the read-only dialog in the iCode Textual interface. This uses a chat turn and can incur main model charges. Other frontends receive a text summary. Use /brief update brief separately for maintenance.

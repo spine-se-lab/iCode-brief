@@ -17,6 +17,21 @@ from typing import TYPE_CHECKING, Any, Final
 from uuid import uuid4
 
 from ..briefing.render import render_active_brief_with_actions
+from ..conversation.statements import STATEMENT_BUDGET, STATEMENT_ITEM_CHARS
+from ..events import ClaimsBriefOverflow, ClaimsUpdated
+from ..events import MaintenanceFailed as Warning
+from ..evidence.actions import is_test_command
+from ..evidence.models import MAX_EVIDENCE_EXCERPT_LENGTH, evidence_excerpt
+from ..model_calls.diagnostics import maintenance_id
+from ..model_calls.policy import (
+    CallSettings,
+    ModelCallError,
+    ResponseSchemaError,
+    safe_failure,
+    structured_call,
+)
+from ..ports import EventSink, MaintenanceModel
+from ..task_contract.extraction import requirement_entries
 from .coverage import CoverageRetraction, inspection_candidates, is_weak_coverage
 from .models import (
     CLAIM_KINDS,
@@ -40,21 +55,6 @@ from .store import (
     RequirementContradiction,
     brief_filename,
 )
-from ..conversation.statements import STATEMENT_BUDGET, STATEMENT_ITEM_CHARS
-from ..events import ClaimsBriefOverflow, ClaimsUpdated
-from ..events import MaintenanceFailed as Warning
-from ..evidence.actions import is_test_command
-from ..evidence.models import MAX_EVIDENCE_EXCERPT_LENGTH, evidence_excerpt
-from ..model_calls.diagnostics import maintenance_id
-from ..model_calls.policy import (
-    CallSettings,
-    ModelCallError,
-    ResponseSchemaError,
-    safe_failure,
-    structured_call,
-)
-from ..ports import EventSink, MaintenanceModel
-from ..task_contract.extraction import requirement_entries
 
 if TYPE_CHECKING:
     from collections.abc import Callable

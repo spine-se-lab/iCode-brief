@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from ...implementation.briefing.render import render_active_brief
+from ...implementation.briefing.render import render_active_brief, review_label
 from ...implementation.claims.models import ClaimSnapshot, parse_claims
 from ...implementation.evidence.models import EvidenceRecord, parse_evidence
 from ...implementation.gate.controller import STATE
@@ -38,6 +38,7 @@ class BriefStatus:
     goal_state: GoalState = field(default_factory=GoalState)
     claim_snapshot: ClaimSnapshot = field(default_factory=ClaimSnapshot)
     evidence_records: tuple[EvidenceRecord, ...] = ()
+    review_only: bool = False
 
 
 def assessment_label(snapshot: ClaimSnapshot, identity: str) -> str:
@@ -56,12 +57,17 @@ def status_counts(snapshot: BriefStatus) -> str:
     for identity, _ in snapshot.contracts:
         label = assessment_label(snapshot.claim_snapshot, identity)
         counts[label] = counts.get(label, 0) + 1
-    return " · ".join(f"{key} {value}" for key, value in counts.items()) or "No requirements"
+    summary = " · ".join(f"{key} {value}" for key, value in counts.items()) or "No requirements"
+    if snapshot.review_only and counts:
+        changed = sum(key in snapshot.claim_snapshot.state.pending_status_checks for key, _ in snapshot.contracts)
+        return f"Last review · {summary} · Evidence changed: {changed}"
+    return summary
 
 
 def status_report(snapshot: BriefStatus) -> str:
     """Only send IDs, status labels and counts to the chat model, never raw evidence or goal text."""
-    items = [f"{key} {assessment_label(snapshot.claim_snapshot, key)}" for key, _ in snapshot.contracts]
+    label = review_label if snapshot.review_only else assessment_label
+    items = [f"{key} {label(snapshot.claim_snapshot, key)}" for key, _ in snapshot.contracts]
     return "\n".join(
         [
             f"Brief status · revision {snapshot.revision}",
@@ -75,6 +81,7 @@ def status_report(snapshot: BriefStatus) -> str:
 def status_snapshot(runtime: ToolBrief) -> BriefStatus:
     """No ready/flush/restore/save: viewing cannot advance state or write artifacts."""
     gate = runtime.gate
+    review_only = not gate.auto_update_requirement_status
     saved = gate.state().get(STATE) or {}
     if gate.session is not None:
         session = gate.session
@@ -92,10 +99,13 @@ def status_snapshot(runtime: ToolBrief) -> BriefStatus:
         goal, evidence, claims = parse_goal_state(raw_goal), parse_evidence(raw_evidence), parse_claims(raw_claims)
         phase, reason, error = "not_loaded", "", claims.state.last_maintenance_error
         brief = (
-            render_active_brief(claims, goal, evidence) if goal.description or goal.conclusions else claims.latest_brief
+            render_active_brief(claims, goal, evidence, review_only=review_only)
+            if goal.description or goal.conclusions
+            else claims.latest_brief
         )
         remaining = 0
     return BriefStatus(
+        review_only=review_only,
         goal_state=goal,
         claim_snapshot=claims,
         evidence_records=evidence,

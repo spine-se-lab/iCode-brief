@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from chrys.foundation import guard
-from chrys.foundation.events.types import Warning
 from chrys.foundation.models.approval_evidence import InheritedApprovalContext
 from chrys.foundation.models.execution_validity import ALWAYS_VALID, ExecutionValidity
 from chrys.foundation.models.session_env import SessionEnvironment
@@ -60,6 +59,7 @@ from chrys.orchestration.invoker.runtime import (
     create_runtime,
     create_validation,
 )
+from chrys.orchestration.skill_warnings import publish_skill_warnings
 from chrys.orchestration.sub_agents.registration import (
     acp_sub_agent_depth,
     sub_agent_registration_state,
@@ -80,13 +80,14 @@ from chrys.service.llm.clients import create_client
 from chrys.service.llm.route_sessions import derive_llm_route_session_id
 from chrys.service.mcp.adapter import MCPAdapter
 from chrys.service.mcp.thinking_warning import warn_if_tool_loading_unbinds_thinking
+from chrys.service.profiles.agents.schema import BoundAgentProfile
 from chrys.service.profiles.models.options import effective_chat_options, uses_responses_compact_continuation
 from chrys.service.profiles.models.schema import API_STYLE_RESPONSES
 from chrys.service.session.sub_agent_logs import SubAgentLogStats
 from chrys.service.skills.adapter import create_skills_provider
 from chrys.service.state.serializers import serialized_message_payload
 from chrys.service.tools import packs as tool_packs
-from chrys.service.tools.names import chrys_reserved_tool_names
+from chrys.service.tools.names import reserved_names_for_mcp, taken_names_for_extensions
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -295,7 +296,7 @@ async def _build_kernel_node(
     # Same order as the chat builder: sub-agents, then MCP (which reserves every name so far), then skills.
     sub_agent_tools = await _register_sub_agents(
         conversation,
-        profile=profile,
+        binding=binding,
         model=model,
         res=res,
         environment=environment,
@@ -307,17 +308,12 @@ async def _build_kernel_node(
         tools.extend(sub_agent_tools.get_tools())
     mcp_adapter: MCPAdapter | None = None
     if profile.tools.mcp:
-        reserved_names = chrys_reserved_tool_names()
-        reserved_names.update(tool.name for tool in tools)
-        # A provider-hosted web tool owns its name too, so a clashing MCP tool fails
-        # the build with the guidance to rename or exclude it.
-        reserved_names.update(web_tools.hosted)
         mcp_adapter = MCPAdapter(
             cache=res.mcp_cache,
             stdio_cwd=environment.cwd,
             workspace_roots=tuple(workspace_roots),
             session_dir=res.session_dir,
-            reserved_tool_names=reserved_names,
+            reserved_tool_names=reserved_names_for_mcp(tools, web_tools),
         )
         conversation.own(mcp_adapter.disconnect_all)
         tools.extend(await mcp_adapter.connect_all(profile.tools.mcp, acquisition_scope=initialization.mcp))
@@ -326,11 +322,8 @@ async def _build_kernel_node(
     extensions = await tool_packs.assemble_extensions(
         tool_build,
         profile.extensions,
-        taken=[
-            *(tool.name for tool in tools),
-            *web_tools.hosted,
-            *(mcp_adapter.tool_namespace if mcp_adapter is not None else ()),
-        ],
+        managed=profile.managed_extensions if isinstance(profile, BoundAgentProfile) else (),
+        taken=taken_names_for_extensions(tools, web_tools, mcp_adapter),
     )
     for warning in extensions.warnings:
         await res.bus.publish(warning)
@@ -342,9 +335,9 @@ async def _build_kernel_node(
         session_dir=res.session_dir,
         workdir_skills_enabled=res.settings.workdir_skills_enabled,
         discovery_scope=initialization.skills,
+        managed_snapshot=binding.managed_skills,
     )
-    for warn in skill_warnings:
-        await res.bus.publish(Warning(code=warn.code, message=warn.message, session_id=session_id))
+    await publish_skill_warnings(res.bus, skill_warnings, session_id=session_id)
 
     def read_node_memory() -> MemoryContent:
         # The node's workspace can differ from the chat's. Open the reader
@@ -377,15 +370,16 @@ async def _build_kernel_node(
         spill_quota=res.spill_quota,
         spill_record_dir=sub_agent_dropped_turn_relative_path(node_id, invocation_id, 0).parent,
         include_context_management=False,
+        standalone_reminder_instructions=True,
         parent_session_id=session_id,
         session_dir=res.session_dir,
         skip_local_history_for_service_context=(model.provider == "openai" and model.api_style == API_STYLE_RESPONSES),
         service_context_default_options=chat_options,
         tool_result_ceiling_tokens=res.settings.tool_result_ceiling_tokens,
-        memory_text=memory_content.text,
     )
     skill_tool_names = skills_provider.tool_names if skills_provider is not None else []
     reminder_inputs = ReminderInputs(
+        memory_text=memory_content.text,
         runtime=environment,
         automatic_compaction=profile.compaction.enabled,
         sub_agent_names=[tool.name for tool in sub_agent_tools.get_tools()] if sub_agent_tools is not None else None,
@@ -457,6 +451,7 @@ async def _build_kernel_node(
         profile_name=profile.name,
         session_id=session_id,
         workspace_cwd=res.workspace.primary_cwd,
+        serialize_implicit_windows=not res.settings.parallel_implicit_tools,
         mutation_coordinator=res.mutation_coordinator,
         tool_result_ceiling_tokens=res.settings.tool_result_ceiling_tokens,
         stats=stats,
@@ -662,7 +657,7 @@ async def _build_kernel_node(
 async def _register_sub_agents(
     conversation: Conversation,
     *,
-    profile: AgentProfile,
+    binding: AgentBinding,
     model: ModelProfile,
     res: AgentNodeResources,
     environment: SessionEnvironment,
@@ -675,10 +670,13 @@ async def _register_sub_agents(
     The registry is owned by *conversation* from construction, so an activation that fails part-way
     through registration still releases the sub-agents it prepared.
     """
-    if not profile.sub_agents.agents or res.agent_registry is None:
+    profile = binding.agent
+    agents = binding.agent_registry or res.agent_registry
+    if not profile.sub_agents.agents or agents is None:
         return None
     sub_agent_tools = SubAgentTools(
         request_scope=RequestScope.WORKFLOW,
+        managed_skills=binding.managed_skills,
         max_total_concurrency=profile.sub_agents.max_total_concurrency,
         event_bus=res.bus,
         session_id=res.session_id,
@@ -715,7 +713,7 @@ async def _register_sub_agents(
     acp_depth = acp_sub_agent_depth()
     entries: list[tuple[SubAgentRef, AgentProfile]] = []
     for ref in profile.sub_agents.agents:
-        sub_profile = res.agent_registry.get(ref.profile)
+        sub_profile = agents.get(ref.profile)
         state = sub_agent_registration_state(sub_profile, acp_depth=acp_depth)
         if sub_profile is None or state != "registered":
             logger.warning(
@@ -729,7 +727,7 @@ async def _register_sub_agents(
         environment,
         settings=res.settings,
         fallback_profile=model,
-        model_registry=res.model_registry,
+        model_registry=binding.model_registry or res.model_registry,
         initialization=initialization,
     )
     return sub_agent_tools

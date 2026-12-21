@@ -684,7 +684,7 @@ async def test_final_override_fails_without_recording_delivery():
     assert Ledger.load(session.state["chrys_history"]) == Ledger()
 
 
-async def _stored(session, msg, strategy=None):
+async def _stored_request(session, msg, strategy=None):
     opts = {"store": True, "max_tokens": 512}
     if session.service_prefix:
         opts["conversation_id"] = session.service_prefix.handle
@@ -696,7 +696,67 @@ async def _stored(session, msg, strategy=None):
             compaction_strategy=strategy,
             tokenizer=strategy.tokenizer if strategy else None,
         )
-        return json.loads(wire.requests[0].content)["input"]
+        return json.loads(wire.requests[0].content)
+
+
+async def _stored(session, msg, strategy=None):
+    return (await _stored_request(session, msg, strategy))["input"]
+
+
+@pytest.mark.parametrize("update", [False, True])
+async def test_stored_placement_is_counted_once_per_request(update):
+    session, delivery = _session()
+    await _stored(session, _user("one"))
+    prefix = session.service_prefix
+    if update:
+        delivery.stage(KEY, "replacement" * 120)
+    counted = []
+
+    def count(text):
+        counted.append(text)
+        return len(text)
+
+    attempt = delivery.begin(session, False, prefix)
+    plan = attempt.prepare({"store": True, "conversation_id": prefix.handle}, count)
+    [placement] = plan.remote.placements
+    messages = [_user("two")]
+    reserve = plan.reserve(messages)
+    projection, _ = plan.project(messages)
+    assert plan.remote.tokens == plan.remote.native_tokens + placement.cost(len)
+    assert counted.count(placement.rendered) == 1
+    if update:
+        [replacement] = projection.additions
+        assert replacement.action == "update"
+        assert counted.count(replacement.rendered) == 1
+        assert plan.remote.tokens < reserve < projection.tokens
+        assert projection.tokens == plan.remote.tokens + replacement.cost(len)
+        assert projection.local_tokens == replacement.cost(len)
+    else:
+        assert reserve == plan.remote.tokens == projection.tokens
+
+
+@pytest.mark.parametrize("scenario", ["empty", "optional", "replay"])
+async def test_only_extension_replay_can_reject_an_overfull_native_prefix(scenario):
+    session = AgentSession(scope_fingerprint="scope")
+    delivery = ContextDelivery()
+    session.context_delivery = delivery
+    if scenario == "replay":
+        delivery.stage(KEY, "already stored")
+    await _stored(session, _user("U   " * 6000))
+    prefix = session.service_prefix
+    assert prefix is not None
+    if scenario == "optional":
+        delivery.stage(KEY, "optional update")
+    strategy = UnifiedContextStrategy(max_context_tokens=4096)
+    if scenario == "replay":
+        with pytest.raises(ValueError, match="Context replay exceeds"):
+            await _stored(session, _user("two"), strategy)
+    else:
+        body = await _stored_request(session, _user("two"), strategy)
+        assert body["previous_response_id"] == prefix.handle
+        assert body["max_output_tokens"] == ResponsesApiClient.MIN_OUTPUT_CAP_TOKENS
+        assert "optional update" not in str(body["input"])
+        assert strategy.estimated_context_input_tokens > strategy.max_context_tokens
 
 
 async def test_remote_context_counts_against_model_window():
@@ -1271,6 +1331,7 @@ async def test_thinking_reserve_uses_final_anthropic_request(source):
 async def test_restored_paused_subagent_result_keeps_execution_identity(with_record):
     from chrys.foundation.trajectory.ids import new_analytics_id
     from chrys.foundation.trajectory.metadata import read_operation_id, stamp_operation_id
+    from chrys.service.extension_events import request_result_facts
     from chrys.service.session.history import SessionHistoryManager
     from chrys.service.state.serializers import deserialize_state, serialize_state
 
@@ -1286,6 +1347,7 @@ async def test_restored_paused_subagent_result_keeps_execution_identity(with_rec
     assert history.inject_error_results_for_sub_agents(records, {"Explore"}) == 1
     result = history.messages[-1].contents[0]
     assert read_operation_id(result.additional_properties) == operation
+    assert "status" not in request_result_facts(result)
     sent = await _send(session, [*history.messages, _user("next")])
     assert "id_1" in str(sent) and "fail-A" in str(sent[-1])
 

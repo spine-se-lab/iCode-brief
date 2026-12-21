@@ -14,7 +14,6 @@ from typing import Annotated
 from chrys.extensions import ToolContext
 
 from ..implementation.provenance import dump
-
 from .session.tool_session import tool_session
 
 
@@ -92,10 +91,8 @@ async def review_brief(ctx: ToolContext) -> str:
     creating a Goal or Brief. It first runs the same pending-evidence maintenance as update_brief(),
     then one closing maintenance pass over requirements still open, and returns soft reminders plus
     open_items (what stays weak, why, and the check to run) and queues the updated Brief for the next model request.
-    requirement_statuses lists every requirement and constraint ID under its status: met, partial or unverified from
-    an assessment, and by_rule where no assessment stands: not assessed, lapsed after a later change, or settled by
-    the evidence rule alone. A non-empty assessment_error means the assessment call failed and this review assessed
-    no status: call review once more to retry it.
+    In review-only mode, requirement_statuses lists requirement and constraint IDs by assessment: met, partial,
+    unverified, or by_rule if no assessment stands. Check open_items before treating an item as settled.
     No separate update call is needed immediately before review. Run each open item's check on the final code, then
     call review once more; state an item's ID and reason in the final answer only if its check cannot be run; this tool does not certify completion or block submission.
     Reuse an unchanged review; call again only after relevant changes or new evidence.

@@ -137,7 +137,7 @@ from chrys.orchestration.engine.run.attachments import replace_image_mentions_wi
 from chrys.orchestration.engine.workspaces import WORKSPACE_REFERENCE_MISSING
 from chrys.orchestration.workdir_migration import MIGRATION_NOTICE
 from chrys.service.approval.policy import ApprovalMode
-from chrys.service.mutations.types import FileHashDiff
+from chrys.service.mutations.types import FileHashDiff, recovery_notices
 from chrys.service.profiles.models.schema import DEFAULT_MAX_CONTEXT_TOKENS
 from chrys.service.state.store import StateStore
 
@@ -159,6 +159,8 @@ _SUBMIT_BLOCKING_ERROR_CODES = _IMAGE_ERROR_CODES | {
     "hook_blocked",
     "not_ready",
     "prompt_admission_conflict",
+    "plugin_build_stale",
+    "plugin_route_unavailable",
     "retry_missing_user_anchor",
     _WORKING_DIR_MISSING_CODE,
     # A prompt shortcut's message: its commands failed, its shortcut is gone from this
@@ -1152,11 +1154,24 @@ class BackendEventHandler:
                 retired_previous_turn=event.retired_previous_turn, removed_item_ids=event.removed_item_ids
             )
         elif event.is_retry:
-            self._ui().apply_retry_started(event.note_message_id, event.opening_item_id)
+            self._settle_retry_note(event.note_message_id, event.opening_item_id)
             if self.agent_running:
                 await self._ui().clear_settled_status()
         else:
             self._ui().apply_turn_started(event.turn_number, opening_item_id=event.opening_item_id)
+
+    def _settle_retry_note(self, note_id: str | None, opening_id: str | None) -> None:
+        """Commit an accepted note to input history, or hand its draft back without unlocking newer input."""
+        pending = self._state.run.pending_retry_note
+        if pending is not None and pending[0] == note_id:
+            self._state.run.pending_retry_note = None
+            if opening_id is None:
+                self._view.restore_input_draft(pending[1])
+            else:
+                text = pending[1].sent_text()
+                self._ui().set_terminal_title_for_user_message(text)
+                self._view.add_input_history(text, session_id=self._ui().chat_session_id() or None)
+        self._ui().apply_retry_started(note_id, opening_id)
 
     async def on_agent_thinking(self, _event: AgentThinking) -> None:
         s = self
@@ -2216,6 +2231,15 @@ class BackendEventHandler:
             "rollback_reset_failed",
             "rollback_failed",
         }
+        # A failed checkpoint can leave recovery copies after partial cleanup.
+        # A later restart failure may already include them in its hint.
+        if (rollback := result.rollback) is not None and not rollback.reached_target:
+            notices = recovery_notices(rollback.restore_results, rollback.recovery_path)
+            notices.update(recovery_notices([], rollback.swap_recovery_path))
+            persistent_error |= bool(notices)
+            for reference in notices.values():
+                if (notice := self._render_display(reference)) not in message:
+                    message += "\n" + notice
         if persistent_error:
             # Keep a persistent explanation in the chat when the runtime was lost
             # or a rollback failure left files/state needing user attention.
@@ -2309,6 +2333,8 @@ class BackendEventHandler:
         if s.defers_turn_event(event):
             s.defer_error(event)
             return
+        if event.note_message_id is not None and (event.session_id or "") == ui.chat_session_id():
+            self._settle_retry_note(event.note_message_id, None)
         # A classified failure shows what went wrong, then the service's own
         # words as evidence; other producers' display is their message in
         # the current locale, so it stands alone.
