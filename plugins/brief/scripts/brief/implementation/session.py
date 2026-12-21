@@ -32,7 +32,14 @@ from .claims.models import RequirementCoverage, RequirementStatus, evidence_id, 
 from .claims.store import ClaimDelta, ClaimStore, complete_file_pass, status_holds
 from .conversation.statements import StatementBuffer
 from .events import BriefUpdated, ClaimsUpdated, EvidenceUpdated, GoalUpdated, MaintenanceStatusUpdated
-from .evidence.actions import _test_invocations, is_test_attempt, is_test_command
+from .evidence.actions import (
+    _command_basename,
+    _shell_stages,
+    _test_invocations,
+    _unwrap_command_argv,
+    is_test_attempt,
+    is_test_command,
+)
 from .evidence.models import is_passing_test
 from .evidence.observation import ToolObservation, record_observation
 from .evidence.tracker import EvidenceTracker
@@ -185,9 +192,121 @@ _DEFINED_TEST_RE = re.compile(
 )
 
 
+# A reporter's line for a whole test file ("✓ src/total.test.ts (37 tests) 44ms"): it passed, and it names no test.
+_FILE_SUMMARY_RE = re.compile(r"(?:^|\s)(\S+\.[cm]?[jt]sx?)\s+\((\d+) tests?( \|[^)]*)?\)(?:\s+\d[\d.]*\s*m?s)?$")
+# The project and file a verbose reporter puts before each title ("|chromium| a.spec.ts > suite > title").
+_TITLE_PREFIX_RE = re.compile(r"^(?:\|[^|]+\|\s+)?\S+\.[cm]?[jt]sx?\s+>\s+")
+# What narrows a run to some of its tests. ``python -m <module>`` starts a program (the runner itself, or
+# ``py_compile`` before it in the same command) and is no marker filter.
+_SELECTION_RE = re.compile(r"(?:^|\s)(?:-[tkm]|--(?:testNamePattern|test-name-pattern|grep|filter))(?:[=\s]|$)")
+_MODULE_RUN_RE = re.compile(r"\bpython[\d.]*\s+-m\s+")
+_PYTEST_ID_RE = re.compile(r"""(?:^|[\s'"])([^\s'"]+\.py::[^\s'"|;&)]+)""")
+_TEST_FILES_READ = 200
+
+
 def _test_names(pattern, text) -> list[str]:
     """Distinct test names a runner's output or a test file shows, in order."""
-    return list(dict.fromkeys(" ".join(found[found.lastindex].split())[:120] for found in pattern.finditer(text)))
+    names = (_TITLE_PREFIX_RE.sub("", " ".join(found[found.lastindex].split())) for found in pattern.finditer(text))
+    return list(dict.fromkeys(name[:120] for name in names if not _FILE_SUMMARY_RE.search(name)))
+
+
+def _run_files(root: str, command: str, files) -> tuple[str | None, list[str]]:
+    """Where a command's leading ``cd`` steps leave it, and its files as paths from the repository root.
+
+    A runner started after ``cd packages/core`` names its files from there, while edits and the
+    reader of test files name them from the root. A directory outside the repository counts as the
+    root. The directory is None when a later step changes it again: then nothing says where the runner ran.
+    """
+    if not root:
+        return None, list(files)
+    base, directory = Path(root).resolve(), Path()
+    while step := re.match(r"\s*cd\s+(\S+)\s*&&\s*", command):
+        command = command[step.end() :]
+        target = (base / directory / step[1].strip("'\"")).resolve()
+        directory = target.relative_to(base) if target.is_relative_to(base) else Path()
+    if re.search(r"(?:^|[;&|(\n])\s*cd\s", command):
+        return None, list(files)
+    return "" if directory == Path() else directory.as_posix(), [
+        (directory / path).as_posix() if (base / directory / path).is_file() else path for path in files
+    ]
+
+
+def _summary_tests(root: str, directory: str, output: str, first=(), changed=()) -> tuple[list[str], list[str]]:
+    """Files and tests of a run whose output has one line per passed file and the number of its tests.
+
+    A file counts only when it defines exactly that many tests, so a skipped, generated or renamed
+    test leaves the file out, as does an edit after the run. Files in ``first`` are read first.
+    """
+    passed = {}
+    for line in output.splitlines():
+        found = re.match(r"[^\S\n]*[✓✔√]\s", line) and _FILE_SUMMARY_RE.search(line.strip())
+        if found and not found[3]:
+            passed[(Path(directory) / found[1]).as_posix()] = int(found[2])
+    files, names = [], []
+    for path in sorted(passed, key=lambda name: name not in first)[:_TEST_FILES_READ]:
+        defined = [] if path in changed else _defined_tests(root, [path])
+        if len(defined) == passed[path]:
+            files.append(path)
+            names += defined
+    return files, list(dict.fromkeys(names))
+
+
+def _go_package_tests(root: str, directory: str, command: str, output: str, changed=()) -> tuple[list[str], list[str]]:
+    """Test files and tests of a passing ``go test`` of local package directories, whose output names none.
+
+    Without ``-v`` it prints one ``ok`` line per package. What it ran is the ``Test`` functions in those
+    packages' ``_test.go`` files, narrowed by ``-run``. Anything else gives nothing: an import-path
+    target, ``-skip``, a file list, a pattern Python cannot read, or a package that ran no test.
+    Files in ``changed`` were edited after the run and are left out.
+    """
+    if not root or not re.search(r"(?m)^ok\s", output) or "[no tests to run]" in output:
+        return [], []
+    base, files, names = Path(root).resolve(), [], []
+    for line in command.splitlines():
+        for stage in _shell_stages(line, allow_pipes=True):
+            argv = _unwrap_command_argv(stage)
+            if len(argv) < 2 or _command_basename(argv[0]) != "go" or argv[1] != "test":
+                continue
+            pattern, bare, tokens = "", [], iter(argv[2:])
+            for token in tokens:
+                if set(token) <= {"<", ">"}:  # a redirection: its descriptor and its target are no arguments
+                    if bare and bare[-1].isdigit():
+                        bare.pop()
+                    next(tokens, None)
+                elif re.match(r"--?run=", token):
+                    pattern = token.split("=", 1)[1]
+                elif token in {"-run", "--run"}:
+                    pattern = next(tokens, "")
+                elif re.match(r"--?skip\b", token) or token.endswith(".go"):
+                    return [], []
+                elif not token.startswith("-"):
+                    bare.append(token)
+            targets = [token for token in bare if token == "." or token.startswith("./")]
+            if not bare:
+                targets = ["."]  # the package of the directory it ran in
+            try:
+                # Only the first element of the pattern selects top-level tests; the rest selects their subtests.
+                wanted = re.compile(pattern.split("/")[0])
+            except re.error:
+                return [], []
+            if not targets:
+                return [], []
+            found = []
+            for target in targets:
+                recursive = target.endswith("/...")
+                package = (base / directory / (target[:-4] if recursive else target)).resolve()
+                if not package.is_relative_to(base) or not package.is_dir():
+                    return [], []
+                for path in sorted(package.rglob("*_test.go") if recursive else package.glob("*_test.go")):
+                    relative = path.relative_to(base)
+                    if not {"vendor", "testdata"}.intersection(relative.parts):
+                        found.append(relative.as_posix())
+            for path in [path for path in dict.fromkeys(found) if path not in changed][:_TEST_FILES_READ]:
+                ran = [name for name in _defined_tests(root, [path]) if name != "TestMain" and wanted.search(name)]
+                if ran:
+                    files.append(path)
+                    names += ran
+    return list(dict.fromkeys(files)), list(dict.fromkeys(names))
 
 
 def _defined_tests(root: str, files) -> list[str]:
@@ -990,15 +1109,16 @@ class BriefSession:
                     if later.sequence > record.sequence and later.kind == "change"
                     for path in later.files
                 }
-                files = [path for path in record.files if path not in changed_after]
+                directory, ran = await asyncio.to_thread(_run_files, self._repo_path(), record.target, record.files)
+                files = [path for path in ran if path not in changed_after]
                 # A tail may list a few names but report a complete, unfiltered file run.
                 # Filtered runs can only establish the tests explicitly reported as passed.
                 # Only the runner's own stages can filter it: ``git commit -m`` in the same command is no
-                # pytest marker filter.
-                filtered = re.search(
-                    r"(?:^|\s)(?:-[tk]|-m(?!\s+pytest\b)|--(?:testNamePattern|test-name-pattern|grep|filter))(?:[=\s]|$)|::|\b\d+ (?:skipped|deselected)\b",
-                    (_test_invocations(record.target) or record.target) + "\n" + output,
-                )
+                # pytest marker filter, and ``::`` in a warning or a timing line of the output selects nothing.
+                command = _test_invocations(record.target) or record.target
+                selected = _SELECTION_RE.search(_MODULE_RUN_RE.sub(" ", command) + "\n" + output)
+                partial = re.search(r"\b\d+ (?:skipped|deselected)\b", output)
+                filtered = selected or partial or "::" in command
                 count = None
                 definitions: list[str] = []
                 if not filtered:
@@ -1076,6 +1196,23 @@ class BriefSession:
                         entry.setdefault("named_runs", {})[matched[0]] = evidence_id(old.sequence)
                     if names:
                         source = "current suite PASS by file; prior output or complete file count matched to current definitions"
+                if not names and not selected:
+                    # Quiet output (``pytest -q``, ``go test`` without ``-v``, a reporter with one line per
+                    # file) names no test, yet the run settles which tests passed.
+                    root, ids = self._repo_path(), list(dict.fromkeys(_PYTEST_ID_RE.findall(command)))
+                    if ids and not partial and not re.search(r"\b\d+ xfailed\b", output):
+                        names, source = ids, "its command: it ran exactly these and they passed"
+                    elif "::" not in command and directory is not None and not partial:
+                        files, names = await asyncio.to_thread(
+                            _go_package_tests, root, directory, record.target, output, changed_after
+                        )
+                        source = "the test files of the Go packages it ran, narrowed by -run"
+                    if not names and "::" not in command and directory is not None:
+                        # A line per file tells a file with a skipped test from one whose tests all passed.
+                        files, names = await asyncio.to_thread(
+                            _summary_tests, root, directory, output, written, changed_after
+                        )
+                        source = "the test files its output reports as passed, each with that many tests"
                 if names:
                     entry["verified_test_files"] = [
                         path for path in dict.fromkeys(files) if re.search(r"test|spec", Path(path).name, re.IGNORECASE)
