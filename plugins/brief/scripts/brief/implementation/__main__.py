@@ -1,4 +1,4 @@
-"""Run Brief with the iCode adapter: python -m brief."""
+"""Run the Brief evaluation launcher: ``python -m brief.scripts.brief.implementation`` (see ``cli``)."""
 
 from .cli import main
 

@@ -172,13 +172,15 @@ _ASSESS_RULES = (
 )
 _TESTS_SHOWN = 60
 # A passed test as the common runners print it: jest/mocha/vitest, pytest -v, go test -v, cargo test and unittest -v.
+# The indentation and the trailing blanks stay on the test's own line ([^\S\n] is whitespace other than a newline):
+# with \s a run of blank lines is scanned again from each of its lines, which takes quadratic time.
 _PASSED_TEST_RE = re.compile(
-    r"(?m)^\s*(?:[✓✔√]\s+(.+?)(?:\s+\(\d[\d.]*\s*m?s\))?|(\S+)\s+PASSED\b.*|--- PASS: (\S+).*"
-    r"|(?:test )?(\S+)(?: \(.*\))? \.\.\. ok)\s*$"
+    r"(?m)^[^\S\n]*(?:[✓✔√]\s+(.+?)(?:\s+\(\d[\d.]*\s*m?s\))?|(\S+)\s+PASSED\b.*|--- PASS: (\S+).*"
+    r"|(?:test )?(\S+)(?: \(.*\))? \.\.\. ok)[^\S\n]*$"
 )
 # A test as Python, Go and JavaScript/TypeScript test files define it.
 _DEFINED_TEST_RE = re.compile(
-    r"""(?m)^\s*(?:(?:async\s+)?def\s+(test_\w+)|func\s+(Test\w+)\(|(?:it|test)(?:\.\w+)*\(\s*(['"`])(.+?)\3)"""
+    r"""(?m)^[^\S\n]*(?:(?:async\s+)?def\s+(test_\w+)|func\s+(Test\w+)\(|(?:it|test)(?:\.\w+)*\(\s*(['"`])(.+?)\3)"""
 )
 
 

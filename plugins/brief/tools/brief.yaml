@@ -1,4 +1,5 @@
 # Tool point: the tools the main-session model can call, in this order.
+# Both entries register exactly these: the plugin root __init__.py takes them from the manifest-driven entry.
 # call: module:function under extensions/brief/ (the second layer, adapters/).
 tools:
   inspect_brief:

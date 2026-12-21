@@ -1,4 +1,9 @@
-"""Thin native iCode launcher; benchmarks own environment setup and verification."""
+"""Thin native iCode launcher; benchmarks own environment setup and verification.
+
+Run it as a module of the plugin package, from the directory that holds the
+plugin folder, with the Python environment iCode is installed in:
+``python -m brief.scripts.brief.implementation``.
+"""
 
 from __future__ import annotations
 
@@ -29,12 +34,30 @@ def prepare(config_directory: Path) -> Path:
     return path
 
 
+def _foreign_config_directory(config_directory: Path) -> str | None:
+    """Why a run cannot use *config_directory*, or None when it is the directory iCode reads.
+
+    iCode takes its configuration directory from the platform alone: no option or
+    environment variable moves it, so a profile prepared elsewhere is never loaded.
+    """
+    from chrys.foundation.platform import get_platform
+
+    given, native = config_directory.expanduser().resolve(), get_platform().config_dir.resolve()
+    if given == native:
+        return None
+    return (
+        f"--config-dir {given} is not the directory iCode reads ({native}), and iCode has no option "
+        "to change it. Prepare BriefEval in that directory, or leave --config-dir out of the run"
+    )
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--config-dir",
         type=Path,
-        help="Native iCode configuration directory; models stay host-owned",
+        help="Native iCode configuration directory; models stay host-owned. iCode cannot be pointed at "
+        "another directory, so a run accepts only the one iCode itself uses",
     )
     parser.add_argument(
         "--prepare-only",
@@ -78,9 +101,9 @@ def main(argv=None):
         str(cwd),
         "--json",
     ]
+    if args.config_dir is not None and (problem := _foreign_config_directory(args.config_dir)):
+        parser.error(problem)
     env = os.environ.copy()
-    if args.config_dir is not None:
-        env["CHRYS_CONFIG_DIR"] = str(args.config_dir.expanduser().resolve())
     # Preserve native stdout, stderr, exit status, prompts, retries and budgets.
     # No private host assembly, exploration gate, handoff or extra finishing turn.
     try:
