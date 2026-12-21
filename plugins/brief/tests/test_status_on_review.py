@@ -7,13 +7,25 @@
 from __future__ import annotations
 
 import re
+from types import SimpleNamespace
 
 import pytest
 from brief_testing import RecordedModel, open_gate, record_test_run
 from plugins.brief.scripts.brief.adapters.hooks.delivery import context_text
-from plugins.brief.scripts.brief.implementation.briefing.render import ASSESSED_NOTE, STATUS_ON_REVIEW_NOTE
+from plugins.brief.scripts.brief.adapters.ui.brief_text import brief_text
+from plugins.brief.scripts.brief.adapters.ui.commands import status_report, status_snapshot
+from plugins.brief.scripts.brief.adapters.ui.status import BriefStatusDialog
+from plugins.brief.scripts.brief.implementation.briefing.render import (
+    ASSESSED_NOTE,
+    STATUS_ON_REVIEW_NOTE,
+    render_active_brief,
+    review_label,
+)
+from plugins.brief.scripts.brief.implementation.claims.models import ClaimSnapshot, ClaimState, RequirementStatus
 from plugins.brief.scripts.brief.implementation.gate.controller import STATE
 from plugins.brief.scripts.brief.implementation.model_calls.policy import ModelCallError
+from plugins.brief.scripts.brief.implementation.task_contract.models import GoalConclusion, GoalState
+from textual.app import App
 
 _MARKED = re.compile(r"(?m)^\s*[!?]\s*[RK]\d+:")
 _ALL_MET = "All assessed items are met."
@@ -68,6 +80,83 @@ def _assert_shows_no_status(body):
     assert ASSESSED_NOTE not in body
     assert _ALL_MET not in body
     assert STATUS_ON_REVIEW_NOTE in body
+    assert "Reuse current passing evidence" in body
+
+
+async def test_inspect_and_dialog_keep_the_verdict_separate_from_live_support(tmp_path):
+    gate, session = await _gate(tmp_path.resolve())
+    runtime = SimpleNamespace(gate=gate)
+    await record_test_run(session)
+    await gate.automatic_brief()
+    assert "Not yet reviewed" in await gate.inspect(["R1"])
+    await _review(gate)
+    before = session.current_claims().state.requirement_status
+    current = "Last review: met (no evidence change recorded)"
+    assert current in await gate.inspect(["R1"])
+    assert current in status_report(status_snapshot(runtime))
+    await _edit_test_file(gate, session)
+    calls = list(gate.model.calls)
+    changed = "Last review: met (evidence changed, support lost)"
+    detail = await gate.inspect(["R1"])
+    assert changed in detail and "unmarked = met" not in detail
+    _assert_shows_no_status(await gate.inspect([]))
+    view = status_snapshot(runtime)
+    assert "Evidence changed: 1" in status_report(view)
+    assert changed in status_report(view)
+    dialog = BriefStatusDialog(view)
+    entry = dialog.groups["requirements"][0]
+    assert changed in entry.summary and changed in entry.body
+    app = App()
+    async with app.run_test(size=(118, 42)) as pilot:
+        await app.push_screen(dialog)
+        await pilot.pause()
+        assert "Last review · met 1 · Evidence changed: 1" in str(dialog.query_one("#brief-summary").render())
+        assert "unmarked" not in str(dialog.query_one("#brief-requirements-legend").render())
+        await pilot.press("escape")
+    assert session.current_claims().state.requirement_status == before
+    assert gate.model.calls == calls
+    await _review(gate)
+    assert "Evidence changed: 0" in status_report(status_snapshot(runtime))
+    assert "support lost" not in await gate.inspect(["R1"])
+
+
+def test_pending_changes_belong_to_individual_requirements_and_constraints():
+    snapshot = ClaimSnapshot(
+        state=ClaimState(
+            requirement_status={key: RequirementStatus("partial") for key in ("R1", "R2", "K1")},
+            pending_status_checks={"R1": True, "K1": False},
+        )
+    )
+    assert review_label(snapshot, "K1") == "Last review: partial (evidence added)"
+    assert review_label(snapshot, "R1") == "Last review: partial (evidence changed, support lost)"
+    assert review_label(snapshot, "R2") == "Last review: partial (no evidence change recorded)"
+
+
+async def test_read_only_checkpoint_and_compact_ui_have_no_status_legend(tmp_path):
+    gate, session = await _gate(tmp_path.resolve(), model=DownModel())
+    await session.goals.replace(
+        GoalState(
+            "Fix total",
+            (
+                GoalConclusion("Return the total.", tag="criteria"),
+                GoalConclusion("Keep the API.", tag="constraint"),
+            ),
+        )
+    )
+    await record_test_run(session)
+    await gate.automatic_brief()
+    assert not session.current_claims().state.requirement_coverage
+    unloaded = SimpleNamespace(session=None, state=gate.state, lock=gate.lock, auto_update_requirement_status=False)
+    view = status_snapshot(SimpleNamespace(gate=unloaded))
+    _assert_shows_no_status(view.brief)
+    for budget in (500, 750):
+        body = render_active_brief(
+            view.claim_snapshot, view.goal_state, view.evidence_records, review_only=True, brief_budget_chars=budget
+        )
+        assert not _MARKED.search(body)
+        assert "Legend (also used below)" not in brief_text(body).plain
+    assert "R1:" in body and "K1:" in body
+    _assert_shows_no_status(body)
 
 
 async def test_brief_shows_no_status_between_reviews(tmp_path):
@@ -96,7 +185,8 @@ async def test_brief_shows_no_status_between_reviews(tmp_path):
     await gate.review_brief()
     again = gate.latest_brief()["body"]
     _assert_shows_no_status(again)
-    assert "Changed since the last Brief: R1 were met (on E-001)" in again
+    assert "Evidence changed since the last review for R1. Recheck E-001" in again
+    assert "were met" not in again
     assert "Previous support expired for R1." in again
 
 
@@ -120,6 +210,12 @@ async def test_automatic_mode_still_marks_requirements(tmp_path):
     await _edit_test_file(gate, session)
     assert "  ! R1: Return the total." in gate.latest_brief()["body"]
     assert "attention_ids" not in gate.latest_brief()
+    view = status_snapshot(SimpleNamespace(gate=gate))
+    assert not view.review_only
+    assert "R1 expired" in status_report(view)
+    assert "Last review" not in status_report(view)
+    assert "Legend (also used below)" in await gate.inspect(["R1"])
+    assert "[expired]" in BriefStatusDialog(view).groups["requirements"][0].summary
 
 
 @pytest.mark.parametrize("automatic", [False, True])
@@ -130,19 +226,22 @@ async def test_review_lists_the_status_of_each_requirement(tmp_path, automatic):
 
     met = await _review(gate)
     assert met.keys() >= _REVIEW_KEYS
-    # A passing repository test needs no assessment in automatic mode: its rule-based level stands.
-    standing = "by_rule" if automatic else "met"
-    assert met["requirement_statuses"] == {"met": [], "partial": [], "unverified": [], "by_rule": []} | {
-        standing: ["R1"]
-    }
+    if automatic:
+        assert "requirement_statuses" not in met
+        assert met["assessment"] == {"met": 0, "partial": 0, "unverified": 0, "by_rule": 1}
+    else:
+        assert met["requirement_statuses"] == {"met": ["R1"], "partial": [], "unverified": [], "by_rule": []}
     assert not met["open_items"]
 
     await _edit_test_file(gate, session)
     lapsed = await gate.review_brief()
     if lapsed["outcome"] == "needs_inspect":
         lapsed = await _review(gate)
-    assert lapsed["requirement_statuses"] == {"met": [], "partial": [], "unverified": [], "by_rule": ["R1"]}
     assert [group["items"] for group in lapsed["open_items"]["groups"]] == [["R1"]]
+    if automatic:
+        assert "requirement_statuses" not in lapsed
+        return
+    assert lapsed["requirement_statuses"] == {"met": [], "partial": [], "unverified": [], "by_rule": ["R1"]}
     for result in (met, lapsed):
         counts = {status: len(ids) for status, ids in result["requirement_statuses"].items()}
         assert counts == result["assessment"]

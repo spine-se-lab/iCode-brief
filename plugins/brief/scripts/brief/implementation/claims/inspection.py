@@ -17,12 +17,13 @@ from ..briefing.render import (
     claim_source_label,
     render_active_brief,
     requirement_legend,
+    review_label,
 )
-from .coverage import inspection_candidates
-from .models import RequirementCoverage, grounding_counts, parse_claim_id, parse_evidence_id
 from ..evidence.models import EvidenceRecord, evidence_id
 from ..model_calls.policy import CallSettings, ModelCallError, structured_call
 from ..task_contract.extraction import requirement_entries
+from .coverage import inspection_candidates
+from .models import RequirementCoverage, grounding_counts, parse_claim_id, parse_evidence_id
 
 INSPECT_RESULT_CHARS: Final = 12000
 _SEARCH_MATCHES: Final = 5
@@ -301,19 +302,24 @@ class ClaimInspector:
         content = requirements.get(normalized)
         if content is None:
             return f"not found: {ref}"
-        coverage = self._claims.snapshot().state.requirement_coverage.get(normalized, RequirementCoverage())
+        snapshot = self._claims.snapshot()
+        coverage = snapshot.state.requirement_coverage.get(normalized, RequirementCoverage())
         label = "Constraint" if prefix == "K" else "Requirement"
         legend = requirement_legend(review_only=self._claims.review_only)
         lines = [normalized, legend, f"{label}: {content}", f"Level: {coverage.level}"]
-        status = self._claims.snapshot().state.requirement_status.get(normalized)
+        status = snapshot.state.requirement_status.get(normalized)
+        if self._claims.review_only and status is None:
+            lines.append(review_label(snapshot, normalized))
         if status is not None:
             # The assessed status and the rule-based level are separate facts: show both.
             cited = f" (cites {', '.join(status.evidence_refs)})" if status.evidence_refs else ""
-            state = "expired: its linked Claims changed" if status.expired or not coverage.assessed else "standing"
-            if coverage.review_only and not status.expired:
-                state = "last review; call review_brief to refresh"
             basis = " on a repository-state check" if status.about == "repository_state" else ""
-            lines.append(f"Assessed status: {status.status} [{state}]{basis}{cited}. {status.why}".rstrip())
+            if self._claims.review_only:
+                verdict = review_label(snapshot, normalized)
+            else:
+                state = "expired: its linked Claims changed" if status.expired or not coverage.assessed else "standing"
+                verdict = f"Assessed status: {status.status} [{state}]"
+            lines.append(f"{verdict}{basis}{cited}. {status.why}".rstrip())
         if coverage.assessed != "met" and (status or coverage.expired_ids or coverage.claim_ids):
             guided = status and coverage.assessed and status.diagnosis and status.guidance
             if guided:

@@ -15,12 +15,12 @@ from ..claims.coverage import inspection_candidates
 from ..claims.models import WEAK_COVERAGE_LEVELS, evidence_id, statement_excerpt
 from ..evidence.actions import _looks_like_test_source
 from ..evidence.observation import ToolObservation, record_observation
-from .maintenance import MaintenanceTriggerDecision
 from ..persistence.session_store import SessionStore
 from ..ports import EventSink, MaintenanceModel, SessionArtifactStore
 from ..provenance import dump
 from ..session import _URGENT_STEPS, REVIEW_GUIDANCE, REVIEW_GUIDANCE_AGAIN, BriefSession
 from ..task_contract.extraction import requirement_entries
+from .maintenance import MaintenanceTriggerDecision
 
 STATE = "brief_tools"
 # What the review says about checks that failed earlier in the session. It names their Evidence IDs
@@ -121,7 +121,7 @@ def _listed(ids: list[str], limit: int = 12) -> str:
     return ", ".join(ids[:limit]) + (f" and {len(ids) - limit} more" if len(ids) > limit else "")
 
 
-def _change_notice(groups: list[dict]) -> str:
+def _change_notice(groups: list[dict], *, review_only: bool = False) -> str:
     """Say once, per cause, which requirements lost their support and the one check that restores them."""
     lines = []
     for group in groups[:3]:
@@ -132,10 +132,12 @@ def _change_notice(groups: list[dict]) -> str:
             why = f"{evidence_id(cause.sequence)} changed {', '.join(cause.files[:3])}"
         else:
             why = f"the change recorded as {evidence_id(cause.sequence)}"
-        line = (
-            f"Changed since the last Brief: {_listed(group['ids'])} were met"
-            f" (on {', '.join(sorted(group['was'])[:3])}) and now need a fresh check after {why}."
-        )
+        ids = _listed(group["ids"])
+        refs = ", ".join(sorted(group["was"])[:3])
+        if review_only:
+            line = f"Evidence changed since the last review for {ids}. Recheck {refs} after {why}."
+        else:
+            line = f"Changed since the last Brief: {ids} were met (on {refs}) and now need a fresh check after {why}."
         if group["tests"]:
             line += (
                 f" One run of {', '.join(group['tests'][:3])} that prints each test name can re-establish them"
@@ -481,7 +483,7 @@ class BriefGate:
                     f"{first}\nThe same gap applies to {_listed(members)}: inspecting {identity} once and one fresh"
                     f" check cover all of them.\n{rest}"
                 )
-        notice = _change_notice(regressions) + notice
+        notice = _change_notice(regressions, review_only=not self.auto_update_requirement_status) + notice
         if self.standalone:
             rejected = sorted(
                 {r["key"] for r in snapshot.state.maintenance_rejections if not r.get("resolved_revision")}
@@ -1025,17 +1027,12 @@ class BriefGate:
                     {key: value for key, value in conditions.items() if state.requirement_status[key].diagnosis}
                 )
                 self.queue_brief(session)
-            standing = [item.assessed for item in session.current_claims().state.requirement_coverage.values()]
-            requirement_count = len(requirement_entries(session.goals.snapshot()))
-            assessment = {status: standing.count(status) for status in ("met", "partial", "unverified")} | {
-                "by_rule": requirement_count - sum(bool(status) for status in standing)
-            }
-            # The same standing statuses by ID: the Brief need not show them for the agent to know each one.
             coverage = session.current_claims().state.requirement_coverage
-            requirement_statuses: dict[str, list[str]] = {key: [] for key in assessment}
+            requirement_statuses: dict[str, list[str]] = {"met": [], "partial": [], "unverified": [], "by_rule": []}
             for identity, _ in requirement_entries(session.goals.snapshot()):
                 row = coverage.get(identity)
                 requirement_statuses[(row.assessed if row else "") or "by_rule"].append(identity)
+            assessment = {status: len(ids) for status, ids in requirement_statuses.items()}
             state = session.claims.snapshot().state
             pending_steps = sum(item.sequence > state.processed_evidence_seq for item in session.evidence.snapshot())
             if (
@@ -1066,7 +1063,7 @@ class BriefGate:
                     "open_before": closing["open_before"],
                     "open_after": closing["open_after"],
                     "explained": len(explanations),
-                    "assessed": sum(bool(status) for status in standing),
+                    "assessed": sum(assessment.values()) - assessment["by_rule"],
                     "unchanged": unchanged,
                     "groups_returned": len(open_items.get("groups", ())),
                     "items_omitted": open_items.get("omitted_items", 0),
@@ -1094,6 +1091,11 @@ class BriefGate:
                     "Otherwise report the unresolved IDs and stop."
                 )
                 priority = []
+            open_description = (
+                "what the Brief still marks ! or ?"
+                if self.auto_update_requirement_status
+                else "what is still open (! or ?)"
+            )
             return {
                 "outcome": "review_incomplete"
                 if error
@@ -1118,7 +1120,7 @@ class BriefGate:
                 "open_items": open_items,
                 **plan,
                 "assessment": assessment,
-                "requirement_statuses": requirement_statuses,
+                **({} if self.auto_update_requirement_status else {"requirement_statuses": requirement_statuses}),
                 "review_guidance": REVIEW_GUIDANCE if first else REVIEW_GUIDANCE_AGAIN,
                 "failure_evidence_ids": [item["evidence_id"] for item in failures],
                 "pending_maintenance_items": sum(
@@ -1147,7 +1149,7 @@ class BriefGate:
                             "Start with priority_checks: these are recorded comparison limits, not established defects. "
                             "Inspect other linked Claims and original Evidence; check each condition if still unverified, "
                             "or cite the supporting result. "
-                            "open_items lists what is still open (! or ?) after a closing maintenance pass, each with why and the check to run; "
+                            f"open_items lists {open_description} after a closing maintenance pass, each with why and the check to run; "
                             "run each check on the final code and call review once more, or name the ID and why its check cannot be run in the final answer; "
                             "when open_items says the same items were open at your previous review, do not call review again. "
                             'Use inspect_brief(["contract_review"]) only if you need the full requirement/claim comparison records. '

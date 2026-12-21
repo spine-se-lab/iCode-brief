@@ -11,20 +11,18 @@ from ...implementation.briefing.render import (
     claim_legend,
     claim_source_label,
     requirement_legend,
+    review_label,
     tension_lines,
 )
 from ...implementation.claims.models import ClaimSnapshot
 from ...implementation.task_contract.extraction import requirement_entries
-
 from .commands import assessment_label
 from .details import DetailEntry
 
 
-def section_legend(key, claims):
+def section_legend(key, claims, *, review_only=False):
     if key in {"requirements", "constraints"}:
-        return requirement_legend(
-            review_only=any(row.review_only for row in claims.state.requirement_coverage.values())
-        )
+        return requirement_legend(review_only=review_only)
     if key == "claims":
         return claim_legend(claim_source_label(item) for item in claims.claims if item.id in claims.state.active_ids)
     if key == "tensions":
@@ -69,7 +67,7 @@ def coverage_summary(coverage, *, compact=False):
     return f"Related claims: {refs}"
 
 
-def brief_entries(goal, claims, evidence):
+def brief_entries(goal, claims, evidence, *, review_only=False):
     """Read only. No retrieval, model calls, or reconstructed domain decisions."""
     groups = {}
     lookup = {}
@@ -103,20 +101,23 @@ def brief_entries(goal, claims, evidence):
         for identity, content in contracts:
             if not identity.startswith(prefix):
                 continue
-            label = assessment_label(claims, identity)
+            label = review_label(claims, identity) if review_only else assessment_label(claims, identity)
             assessment = state.requirement_status.get(identity)
             item = coverage.get(identity)
             refs = item.claim_ids if item else ()
             body = Text().append("Requirement" if prefix == "R" else "Constraint", style="bold")
             body.append("\n  " + content + "\n\n", style="none").append("Associated Claims", style="bold")
             body.append("\n  " + (", ".join(refs) or "No related claims recorded"))
-            body.append("\n\nStatus", style="bold").append(f"  {label}")
+            if review_only:
+                body.append("\n\n").append(label, style="bold")
+            else:
+                body.append("\n\nStatus", style="bold").append(f"  {label}")
             if assessment:
                 if assessment.evidence_refs:
                     body.append("\n" + ", ".join(assessment.evidence_refs))
                 if assessment.why:
                     body.append("\n" + assessment.why)
-                if label != "expired" and assessment.guidance:
+                if assessment.guidance and assessment_label(claims, identity) != "expired":
                     body.append("\n\nNext check", style="bold").append("\n" + assessment.guidance)
             original = contract_details[identity]
             if original.evidence_refs:

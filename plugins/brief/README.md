@@ -16,6 +16,8 @@ A Claim can support several related requirements. Each verdict has its own cited
 
 默认只有 `review_brief()` 会评估需求和约束。过程中仍然提取需求、收集证据、维护 Claim 和关联关系、更新 Brief。此模式下 Brief 的需求行不显示状态标记，Claim 关联仍随证据即时更新；各项需求的状态由 `review_brief()` 的返回给出，其中 `requirement_statuses` 按状态列出需求编号，`open_items` 列出未达标的条目、原因和应执行的检查。改动代码或补验后，请再次调用 `review_brief()`。变更任务要求时会清除旧要求的结论。
 
+用 `inspect_brief(["R1"])` 或 `/brief status` 查看上次评审结论和该条证据的变化。比如 R1 上次评审通过，之后修改了支撑它的测试，详情会显示 `Last review: met (evidence changed, support lost)`。新增证据会显示 `evidence added`。查看详情不会改写结论。评审结果中的 `by_rule` 表示当前没有有效评审结论，仍须结合 `open_items` 判断。
+
 如需恢复过程中的自动评估，在 iCode 配置目录的 `brief.json` 中加入以下字段，保留原有配置，然后重启 iCode。删除该字段或设为 `false` 可恢复默认行为。
 
 ```json
@@ -23,6 +25,8 @@ A Claim can support several related requirements. Each verdict has its own cited
 ```
 
 Only `review_brief()` updates requirement and constraint verdicts by default. Evidence collection, Claim maintenance and Brief refreshes continue between reviews. In this mode the Brief shows no status marker on a requirement line, while Claim links still follow the evidence at once; the status of each requirement is in the `review_brief()` result, where `requirement_statuses` lists the IDs by status and `open_items` lists what is still open, why, and the check to run. Run another review after edits or checks. Set `auto_update_requirement_status` to `true` in `brief.json` and restart iCode to enable automatic verdicts.
+
+Use `inspect_brief(["R1"])` or `/brief status` to see the last assessment and whether that item's evidence changed. For example, editing a supporting test can leave `Last review: met (evidence changed, support lost)` until review runs again. New support is labeled `evidence added`. Viewing details leaves the verdict untouched. In the review result, `by_rule` means no current assessment stands. Check `open_items` for remaining work.
 
 ## 安装与使用
 
