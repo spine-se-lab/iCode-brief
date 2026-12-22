@@ -324,6 +324,18 @@ def _defined_tests(root: str, files) -> list[str]:
     return list(dict.fromkeys(names))
 
 
+def _defined_title(name: str) -> str:
+    """The title a test file defines for a test name as its runner reports it.
+
+    Runners add what surrounds the title: ``tests/a.py::TestB::test_c[zero]``, ``suite > title 60ms``,
+    ``TestSum/empty``.
+    """
+    name = re.sub(r"\s+\d[\d.]*\s*m?s$", "", name).rsplit(" > ", 1)[-1]
+    if re.match(r"[^\s\[]+::", name):
+        name = re.sub(r"^\S*::", "", re.sub(r"\[.*$", "", name))
+    return re.sub(r"^(Test\w+)/.*$", r"\1", name)
+
+
 def _test_sources(root, files, names, requirements, *, limit=8):
     """Bounded context for interpreting self-authored test names, never independent execution evidence."""
     if not root or not files or not names:
@@ -1522,14 +1534,24 @@ class BriefSession:
                     else ()
                 )
                 names = entry.get("test_names") or []
+                # The model may cite a test by the title its source defines, without the path, suite or time the
+                # runner printed around it.
                 verified_names = {
-                    name for ref in entry["evidence_refs"] for name in evidence.get(ref, {}).get("tests", ())
+                    spelling: name
+                    for ref in entry["evidence_refs"]
+                    for name in evidence.get(ref, {}).get("tests", ())
+                    for spelling in (_defined_title(name), name)
                 }
-                scoped_names = (
-                    tuple(names)
-                    if isinstance(names, list) and all(isinstance(n, str) and n in verified_names for n in names)
-                    else ()
+                cited = (
+                    [
+                        verified_names.get(n) or verified_names.get(_defined_title(n))
+                        for n in names
+                        if isinstance(n, str)
+                    ]
+                    if isinstance(names, list)
+                    else []
                 )
+                scoped_names = tuple(dict.fromkeys(cited)) if cited and all(cited) else ()
                 if staged and entry["about"] != snapshot.state.requirement_status[identity].about:
                     continue
                 if staged and status == "met" and entry["about"] == "behaviour" and (not scoped or not scoped_names):
