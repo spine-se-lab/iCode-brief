@@ -91,7 +91,7 @@ from contextvars import ContextVar
 from copy import copy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, get_args
+from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 from chrys.foundation.models.approval_evidence import (
     EvidenceSource,
@@ -99,7 +99,11 @@ from chrys.foundation.models.approval_evidence import (
     read_message_source,
     stamp_content_provenance,
 )
-from chrys.foundation.models.history_markers import HistoryMarkerKind, LastWordsRecord, read_last_words_record
+from chrys.foundation.models.history_markers import (
+    HistoryMarkerKind,
+    LastWordsRecord,
+    read_last_words_record,
+)
 from chrys.foundation.models.turns import is_continuation_message, opens_turn
 from chrys.foundation.trajectory.metadata import ANALYTICS_ITEM_ID_KEY, read_analytics_item_id
 from chrys.kernel import (
@@ -112,6 +116,7 @@ from chrys.kernel import (
     is_local_history_conversation_id,
 )
 from chrys.kernel.client import continuation_token_response_id, resolve_effective_conversation_handle
+from chrys.kernel.context_marks import InputMark
 from chrys.kernel.middleware import ChatMiddleware
 from chrys.service.context.middleware.usage import stored_context_tokens
 from chrys.service.context.reminder_text import REMINDER_TAG_CLOSE, REMINDER_TAG_OPEN, escape_system_reminder_tags
@@ -119,7 +124,17 @@ from chrys.service.profiles.models.schema import DEFAULT_MAX_CONTEXT_TOKENS
 
 from .reminders import ReminderSources, build_sources
 from .reminders.extension_context import withdrawn_notice as extension_withdrawn_notice
-from .reminders.memory import MemorySource, retired_notice
+from .reminders.hook_notices import queued_events
+from .reminders.memory import MemorySource
+from .reminders.records import (
+    ReminderItem,
+    ReminderKind,
+    append_reminders,
+    find_user_message,
+    history_newest_first,
+    recorded_reminders,
+)
+from .reminders.skills import SkillReferenceReminder
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Generator, Iterable, Sequence
@@ -141,10 +156,7 @@ _log = logging.getLogger(__name__)
 SERVICE_CATALOGS_KEY = "service_catalogs"
 
 LAST_WORDS_PREFIX = "[LAST_WORDS] "
-"""Opens every LAST_WORDS block (rendered by ``compaction.last_words_state``).
-
-Load-bearing: ``refresh_last_words_reminder`` finds the blocks to replace by
-it, so it must stay byte-identical."""
+"""Model-facing label for the progress note."""
 
 
 def wrap_system_reminder(content: str) -> str:
@@ -152,91 +164,17 @@ def wrap_system_reminder(content: str) -> str:
     return f"{REMINDER_TAG_OPEN}\n{escape_system_reminder_tags(content)}\n{REMINDER_TAG_CLOSE}"
 
 
-_ReminderKind = Literal["turn", "event", "switch", "catalog", "memory", "retired_memory"]
-_REMINDER_KINDS: frozenset[str] = frozenset(get_args(_ReminderKind))
 _CATALOG_KINDS: frozenset[str] = frozenset(("catalog", "memory"))
 _MEMORY_RECORD_KINDS = _CATALOG_KINDS | {"retired_memory"}
 
 
-@dataclass(frozen=True, slots=True)
-class _ReminderItem:
-    """One reminder text and the rule that decides whether it is sent again.
-
-    ``turn``: turn-start snapshot, sent once per turn as a group.  ``event``:
-    sent once per turn per text.  ``switch``: the profile-switch notice, sent
-    while the turn's latest switch notice differs.  ``catalog``: standing
-    context, sent while the latest version of the catalog *name* in view
-    differs.  A retired memory retains its place in the catalog sequence
-    for replacement and withdrawal, but its body stays off the wire.
-    Records written before the runtime environment, todo list and
-    archive pointer became catalogs hold them as ``turn`` items.
-    """
-
-    kind: _ReminderKind
-    text: str
-    name: str | None = None
-    """Which catalog a ``catalog`` item is a version of; None for other kinds."""
-
-    def replay_text(self) -> str:
-        return retired_notice(self.text) if self.kind == "retired_memory" else self.text
-
-    def to_record(self) -> dict[str, str]:
-        record = {"kind": self.kind, "text": self.text}
-        if self.name is not None:
-            record["name"] = self.name
-        return record
-
-
-def _recorded_reminders(properties: Mapping[str, Any]) -> list[_ReminderItem]:
-    """Return the reminders recorded on a user message, skipping malformed entries."""
-    raw = properties.get(HistoryMarkerKind.SYSTEM_REMINDERS_KEY)
-    if not isinstance(raw, list):
-        return []
-    items: list[_ReminderItem] = []
-    for entry in raw:
-        if not isinstance(entry, Mapping):
-            continue
-        kind = entry.get("kind")
-        text = entry.get("text")
-        name = entry.get("name")
-        # Type checks first: a persisted list or object ``kind`` is unhashable.
-        if isinstance(kind, str) and kind in _REMINDER_KINDS and isinstance(text, str) and text:
-            resolved_name = (
-                MemorySource.name
-                if kind in ("memory", "retired_memory")
-                else (name if isinstance(name, str) and name else None)
-            )
-            items.append(_ReminderItem(cast("_ReminderKind", kind), text, resolved_name))
-    return items
-
-
-def _history_newest_first(state: Mapping[str, Any]) -> Iterable[Message]:
-    """Live turns follow the folded blocks, even when a later fold removes the last live reminder."""
-    yield from reversed(state.get("messages") or ())
-    for block in reversed(state.get("compressed_msgs") or ()):
-        yield from reversed(block.messages)
-
-
-def _visible_records(messages: Sequence[Message]) -> dict[int, list[_ReminderItem]]:
+def _visible_records(messages: Sequence[Message]) -> dict[int, list[ReminderItem]]:
     """Parse visible user messages in wire order, including those without a record yet."""
     return {
-        index: _recorded_reminders(message.additional_properties)
+        index: recorded_reminders(message.additional_properties)
         for index, message in enumerate(messages)
         if message.role == "user" and _is_visible(message)
     }
-
-
-def _append_reminders(properties: dict[str, Any], items: Sequence[_ReminderItem]) -> None:
-    """Record *items* on a message, always as a new list.
-
-    Retry rollback restores a props dict from a one-level copy that shares
-    its list values, so the stored list itself is never mutated.
-    """
-    key = HistoryMarkerKind.SYSTEM_REMINDERS_KEY
-    previous = properties.get(key)
-    records = list(previous) if isinstance(previous, list) else []
-    records.extend(item.to_record() for item in items)
-    properties[key] = records
 
 
 def _is_visible(message: Message) -> bool:
@@ -265,12 +203,12 @@ def _catalog_digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).hexdigest()
 
 
-def _catalog_key(item: _ReminderItem) -> str:
+def _catalog_key(item: ReminderItem) -> str:
     """The catalog *item* is a version of; an unnamed entry is its own catalog."""
     return item.name if item.name is not None else item.text
 
 
-def _latest_switch_notice(items: Iterable[_ReminderItem]) -> str | None:
+def _latest_switch_notice(items: Iterable[ReminderItem]) -> str | None:
     """The last profile-switch notice among *items*, if any."""
     latest: str | None = None
     for item in items:
@@ -279,7 +217,7 @@ def _latest_switch_notice(items: Iterable[_ReminderItem]) -> str | None:
     return latest
 
 
-def _latest_visible_catalogs(records: Mapping[int, list[_ReminderItem]]) -> tuple[dict[str, str], dict[str, str]]:
+def _latest_visible_catalogs(records: Mapping[int, list[ReminderItem]]) -> tuple[dict[str, str], dict[str, str]]:
     """Collect the latest versions for replay and the named subset for service checkpoints.
 
     An older version stays in view after a newer one was sent, so a catalog
@@ -343,7 +281,7 @@ def carried_catalog_tokens(
     for message in folded:
         if message.role != "user":
             continue
-        for item in _recorded_reminders(message.additional_properties):
+        for item in recorded_reminders(message.additional_properties):
             if item.kind in _CATALOG_KINDS:
                 folded_latest[_catalog_key(item)] = item.text
     return sum(
@@ -359,9 +297,9 @@ def _withdrawal(name: str, notices: Mapping[str, str]) -> str | None:
 
 def _catalog_updates(
     latest: Mapping[str, str],
-    current: Sequence[_ReminderItem],
+    current: Sequence[ReminderItem],
     withdrawn_notices: Mapping[str, str],
-) -> list[_ReminderItem]:
+) -> list[ReminderItem]:
     """The catalogs to send so that the latest version of each in view is current.
 
     A changed catalog (changed back included) goes out again; one no longer
@@ -373,8 +311,8 @@ def _catalog_updates(
     for name, text in latest.items():
         withdrawn = _withdrawal(name, withdrawn_notices)
         if name not in offered and withdrawn is not None and text != withdrawn:
-            kind: _ReminderKind = "memory" if name == MemorySource.name else "catalog"
-            updates.append(_ReminderItem(kind, withdrawn, name))
+            kind: ReminderKind = "memory" if name == MemorySource.name else "catalog"
+            updates.append(ReminderItem(kind, withdrawn, name))
     return updates
 
 
@@ -399,7 +337,7 @@ class TurnReminderState:
     """Turn-start snapshot sent once per turn: time and previous-turn usage."""
     context_warning: str | None = None
     """The context-usage warning, when this turn crosses the threshold."""
-    event_reminders: tuple[str, ...] = ()
+    event_reminders: tuple[ReminderItem, ...] = ()
     """Hook and skill-reference reminders queued for this turn."""
     runtime_hint: str | None = None
     sub_agent_tip: str | None = None
@@ -557,7 +495,7 @@ class _PendingCatalogs:
     fixed_tokens: int | None
     turn_reasoning: int
     keep_reasoning_across_turns: bool
-    delivered: tuple[tuple[Message, tuple[_ReminderItem, ...]], ...]
+    delivered: tuple[tuple[Message, tuple[ReminderItem, ...]], ...]
 
 
 @dataclass(slots=True)
@@ -568,7 +506,7 @@ class _RequestCatalogs:
     prefix_tokens: int
     local: dict[str, str]
     polled: bool
-    staged: list[tuple[Message, tuple[_ReminderItem, ...]]] = field(default_factory=list)
+    staged: list[tuple[Message, tuple[ReminderItem, ...]]] = field(default_factory=list)
     turn_reasoning: int = 0
     keep_reasoning_across_turns: bool = False
     previous_fixed_tokens: int | None = None
@@ -576,7 +514,7 @@ class _RequestCatalogs:
     prepared_tokens: int = 0
     carriers: list[Message] = field(default_factory=list)
 
-    def stage(self, carrier: Message, items: Sequence[_ReminderItem]) -> None:
+    def stage(self, carrier: Message, items: Sequence[ReminderItem]) -> None:
         """Keep changes off the history a fold may copy into an archive."""
         self.staged.append((carrier, tuple(items)))
         self.local.update((item.name, item.text) for item in items if item.kind in _CATALOG_KINDS and item.name)
@@ -586,7 +524,7 @@ class _RequestCatalogs:
         self.carriers = [carrier for carrier in self.carriers if _carrier_visible(carrier, messages)]
         for carrier, items in self.staged:
             if _carrier_visible(carrier, messages):
-                _append_reminders(carrier.additional_properties, items)
+                append_reminders(carrier.additional_properties, items)
                 if not any(c.additional_properties is carrier.additional_properties for c in self.carriers):
                     self.carriers.append(carrier)
         self.staged.clear()
@@ -679,14 +617,14 @@ class SystemReminderMiddleware(ChatMiddleware):
         # An interrupted stream may announce a response before it answers.
         # Only a matching terminal poll can promote this to a held prefix.
         self._pending_catalogs: _PendingCatalogs | None = None
-        self._confirmed_deliveries: tuple[tuple[Message, tuple[_ReminderItem, ...]], ...] = ()
+        self._confirmed_deliveries: tuple[tuple[Message, tuple[ReminderItem, ...]], ...] = ()
         self._pending_memory_change = False
         self._memory_cost: tuple[str, Callable[[str], int], int] | None = None
         self._request_catalogs: ContextVar[_RequestCatalogs | None] = ContextVar("chrys_request_catalogs", default=None)
-        self._pending_hook_reminders: list[str] = []
+        self._pending_hook_reminders: list[ReminderItem] = []
         self._next_current_run_scope_id = 1
         self._current_run_scopes: set[CurrentRunReminderScope] = set()
-        self._pending_current_run_hook_reminders: dict[CurrentRunReminderScope, list[str]] = {}
+        self._pending_current_run_hook_reminders: dict[CurrentRunReminderScope, list[ReminderItem]] = {}
         self._active_turn_scope: CurrentRunReminderScope | None = None
         self._current_run_reminder_generation = 0
         # One holder for both, so the note Phase 4 writes is in the container
@@ -832,7 +770,7 @@ class SystemReminderMiddleware(ChatMiddleware):
         """Queue hook reminders only if the captured current-run target is still valid."""
         if not self._is_current_run_target_valid(target):
             return False
-        clean = [reminder for reminder in reminders if reminder]
+        clean = queued_events(reminders)
         if not clean:
             return True
         if target.phase == "prepared" and target.state is not None:
@@ -911,7 +849,7 @@ class SystemReminderMiddleware(ChatMiddleware):
         count still describes the pre-refresh contents.  Returns the index of
         the replaced entry, or ``None`` when the list was left unmodified.
         """
-        _, last_idx = self._find_user_message(messages)
+        _, last_idx = find_user_message(messages)
         if last_idx < 0:
             return None
         idx = self._last_words_carrier(messages, last_idx)
@@ -1007,7 +945,7 @@ class SystemReminderMiddleware(ChatMiddleware):
             in_view = {**request.held, **in_view, **staged}
             request.local = {**local, **staged}
         state = self._turns.current()
-        message, idx = self._find_user_message(messages)
+        message, idx = find_user_message(messages)
         if state is None or message is None or not _is_visible(message):
             return None
         missing = _catalog_updates(in_view, self._catalog_items(state, in_view), self._withdrawn_notices)
@@ -1020,7 +958,9 @@ class SystemReminderMiddleware(ChatMiddleware):
             [
                 *kept,
                 *(
-                    self._stamped_text_content(wrap_system_reminder(item.text), source="system_generated")
+                    self._stamped_text_content(
+                        wrap_system_reminder(item.text), source="system_generated", origin=item.origin()
+                    )
                     for item in missing
                 ),
                 *last_words,
@@ -1029,25 +969,20 @@ class SystemReminderMiddleware(ChatMiddleware):
         if request is not None:
             request.stage(message, missing)
         else:
-            _append_reminders(message.additional_properties, missing)
+            append_reminders(message.additional_properties, missing)
         return idx
 
     @staticmethod
-    def _is_last_words_reminder_content(content: Any) -> bool:
-        """Whether a content item is a middleware-authored LAST_WORDS reminder.
+    def _is_last_words_reminder_content(content: Content) -> bool:
+        """Only the host's progress note is replaceable. Hook text may use the same prefix."""
+        origin = content.additional_properties.get(HistoryMarkerKind.REMINDER_ORIGIN_KEY)
+        return isinstance(origin, InputMark) and origin.kind == "progress_note"
 
-        User-authored reminder tags are escaped during enrichment, so a raw
-        wrapped ``[LAST_WORDS]`` block can only come from the LAST_WORDS state.
-        """
-        return (
-            content.type == "text"
-            and content.text is not None
-            and content.text.startswith(f"{REMINDER_TAG_OPEN}\n{LAST_WORDS_PREFIX}")
-        )
-
-    def queue_hook_reminders(self, reminders: list[str], *, for_next_turn: bool = False) -> None:
+    def queue_hook_reminders(
+        self, reminders: Sequence[str | SkillReferenceReminder], *, for_next_turn: bool = False
+    ) -> None:
         """Queue hook-provided reminders for the current or next user turn."""
-        clean = [r for r in reminders if r]
+        clean = queued_events(reminders)
         if not clean:
             return
         state = None if for_next_turn else self._turns.current()
@@ -1056,14 +991,14 @@ class SystemReminderMiddleware(ChatMiddleware):
             return
         self._pending_hook_reminders.extend(clean)
 
-    def queue_drained_injection_reminders(self, reminders: list[str]) -> None:
+    def queue_drained_injection_reminders(self, reminders: Sequence[str | SkillReferenceReminder]) -> None:
         """Queue a drained injection's hook/skill reminders for the call that sends it.
 
         The injection middleware runs before this one in the same call, so
         they land on the injected message; an injection that never reaches a
         call (cancelled, or returned to the input box) never queues them.
         """
-        clean = [reminder for reminder in reminders if reminder]
+        clean = queued_events(reminders)
         if clean:
             state = self._turns.ensure()
             state.event_reminders = (*state.event_reminders, *clean)
@@ -1163,7 +1098,7 @@ class SystemReminderMiddleware(ChatMiddleware):
         # ``Sequence`` accepted at its external boundary.
         messages = cast("list[Message]", context.messages)
         self.reapply_confirmed_deliveries(messages)
-        target, target_idx = self._find_user_message(messages)
+        target, target_idx = find_user_message(messages)
         if target is not None and not _is_visible(target):
             target, target_idx = None, -1
         records = self._rendered_records(messages)
@@ -1198,11 +1133,11 @@ class SystemReminderMiddleware(ChatMiddleware):
         note_properties = messages[note_idx].additional_properties if state_last_words else None
         for msg_idx, items in records.items():
             message = messages[msg_idx]
-            reminders = [text for item in items if (text := item.replay_text())]
+            reminders = [replay for item in items if (replay := item.for_replay()).text]
             last_words_record = read_last_words_record(message.additional_properties)
             last_words = [self._recorded_last_words(last_words_record)] if last_words_record is not None else []
             if msg_idx == target_idx:
-                reminders.extend(item.text for item in new_items)
+                reminders.extend(new_items)
             if msg_idx == note_idx and state_last_words:
                 last_words = [state_last_words]
             if reminders or last_words or self._has_system_reminder_tags(message):
@@ -1280,7 +1215,7 @@ class SystemReminderMiddleware(ChatMiddleware):
         """Every reminder text this turn offers, whether or not already sent."""
         return [item.text for item in self._build_reminder_items({})]
 
-    def _build_reminder_items(self, in_view: Mapping[str, str]) -> list[_ReminderItem]:
+    def _build_reminder_items(self, in_view: Mapping[str, str]) -> list[ReminderItem]:
         state = self._turns.local()
         if state is None:
             # Fallback for direct middleware use without ``prepare_turn()``.
@@ -1293,7 +1228,7 @@ class SystemReminderMiddleware(ChatMiddleware):
             self._turns.install_local(state)
         return self._compose_items(state, in_view)
 
-    def _compose_items(self, state: TurnReminderState, in_view: Mapping[str, str]) -> list[_ReminderItem]:
+    def _compose_items(self, state: TurnReminderState, in_view: Mapping[str, str]) -> list[ReminderItem]:
         """Every reminder *state* offers, in send order, each with the kind that decides its re-send.
 
         The one place the send order is written: the turn line, the
@@ -1302,28 +1237,28 @@ class SystemReminderMiddleware(ChatMiddleware):
         fixed order.  ``_unsent_reminders`` keeps this order and appends the
         withdrawals; a LAST_WORDS block goes after everything, from its own record.
         """
-        items = [_ReminderItem("turn", text) for text in state.turn_reminders]
+        items = [ReminderItem("turn", text) for text in state.turn_reminders]
         if state.context_warning:
-            items.append(_ReminderItem("event", state.context_warning))
+            items.append(ReminderItem("event", state.context_warning))
         if state.switch is not None:
-            items.append(_ReminderItem("switch", state.switch.notice))
-        items.extend(_ReminderItem("event", text) for text in state.event_reminders)
+            items.append(ReminderItem("switch", state.switch.notice))
+        items.extend(state.event_reminders)
         if state.file_change is not None:
-            items.append(_ReminderItem("event", state.file_change.text))
+            items.append(ReminderItem("event", state.file_change.text))
         items.extend(self._catalog_items(state, in_view))
         return items
 
-    def _catalog_items(self, state: TurnReminderState, in_view: Mapping[str, str]) -> list[_ReminderItem]:
+    def _catalog_items(self, state: TurnReminderState, in_view: Mapping[str, str]) -> list[ReminderItem]:
         """The standing context this turn offers, one item per catalog name."""
         runtime = self._sources.runtime_env
-        items: list[_ReminderItem] = []
+        items: list[ReminderItem] = []
         if runtime_text := runtime.with_departure(state.runtime_hint, in_view.get(runtime.name)):
-            items.append(_ReminderItem("catalog", runtime_text, runtime.name))
+            items.append(ReminderItem("catalog", runtime_text, runtime.name))
         memory = self._sources.memory
         if memory is not None and (text := memory.current_text(in_view.get(memory.name))) is not None:
-            items.append(_ReminderItem("memory", text, memory.name))
+            items.append(ReminderItem("memory", text, memory.name))
         items.extend(
-            _ReminderItem("catalog", text, name)
+            ReminderItem("catalog", text, name)
             for name, text in (
                 (self._sources.sub_agents.name, state.sub_agent_tip),
                 (self._sources.todo.name, state.todo),
@@ -1340,9 +1275,9 @@ class SystemReminderMiddleware(ChatMiddleware):
     @staticmethod
     def _turn_recorded(
         messages: list[Message],
-        records: Mapping[int, list[_ReminderItem]],
+        records: Mapping[int, list[ReminderItem]],
         target_idx: int,
-    ) -> list[_ReminderItem]:
+    ) -> list[ReminderItem]:
         """Reminders recorded on the current turn's user messages still in view.
 
         Messages a fold excluded (or left out of the list entirely) no longer
@@ -1356,9 +1291,9 @@ class SystemReminderMiddleware(ChatMiddleware):
     def _unsent_reminders(
         self,
         catalogs_in_view: Mapping[str, str],
-        turn_recorded: list[_ReminderItem],
-        items: list[_ReminderItem],
-    ) -> list[_ReminderItem]:
+        turn_recorded: list[ReminderItem],
+        items: list[ReminderItem],
+    ) -> list[ReminderItem]:
         """Return the reminders the last user message still has to carry.
 
         Only reminders in view count as sent: *turn_recorded* for turn, event
@@ -1368,8 +1303,8 @@ class SystemReminderMiddleware(ChatMiddleware):
         turn_started = any(item.kind == "turn" for item in turn_recorded)
         turn_texts = {item.text for item in turn_recorded}
         latest_switch = _latest_switch_notice(turn_recorded)
-        catalogs: list[_ReminderItem] = []
-        unsent: list[_ReminderItem] = []
+        catalogs: list[ReminderItem] = []
+        unsent: list[ReminderItem] = []
         for item in items:
             if item.kind == "turn":
                 sent = turn_started
@@ -1391,7 +1326,7 @@ class SystemReminderMiddleware(ChatMiddleware):
         unsent.extend(_catalog_updates(catalogs_in_view, catalogs, self._withdrawn_notices))
         return unsent
 
-    def _rendered_records(self, messages: Sequence[Message]) -> dict[int, list[_ReminderItem]]:
+    def _rendered_records(self, messages: Sequence[Message]) -> dict[int, list[ReminderItem]]:
         """Retarget pointers and retire superseded memory in the request view only."""
         records = _visible_records(messages)
         memory = self._sources.memory
@@ -1407,7 +1342,7 @@ class SystemReminderMiddleware(ChatMiddleware):
                 items[index] = item
         return records
 
-    def _rendered(self, item: _ReminderItem) -> _ReminderItem:
+    def _rendered(self, item: ReminderItem) -> ReminderItem:
         """A recorded reminder as this session renders it.
 
         A recorded archive pointer names this session's catalog
@@ -1499,7 +1434,7 @@ class SystemReminderMiddleware(ChatMiddleware):
             for index, message in enumerate(messages)
             if message.role == "user" and (item_id := read_analytics_item_id(message.additional_properties)) is not None
         }
-        remaining: list[tuple[Message, tuple[_ReminderItem, ...]]] = []
+        remaining: list[tuple[Message, tuple[ReminderItem, ...]]] = []
         for carrier, items in self._confirmed_deliveries:
             item_id = read_analytics_item_id(carrier.additional_properties)
             index = by_item_id.get(item_id) if item_id is not None else None
@@ -1519,14 +1454,14 @@ class SystemReminderMiddleware(ChatMiddleware):
             live = messages[index]
             # Rollback restores a prefix. A catalog or switch may legitimately
             # return to an earlier value on the same user message.
-            existing = tuple(_recorded_reminders(live.additional_properties))
+            existing = tuple(recorded_reminders(live.additional_properties))
             if len(existing) < len(items) and items[: len(existing)] == existing:
                 if snapshot:
                     # A running workflow transcript shares message objects with live history.
                     live = copy(live)
                     live.additional_properties = dict(live.additional_properties)
                     messages[index] = live
-                _append_reminders(live.additional_properties, items[len(existing) :])
+                append_reminders(live.additional_properties, items[len(existing) :])
         if not snapshot:
             self._confirmed_deliveries = tuple(remaining)
 
@@ -1567,12 +1502,12 @@ class SystemReminderMiddleware(ChatMiddleware):
             and re.fullmatch(r"[0-9a-f]{64}", digest)
         }
         matched: dict[str, str] = {}
-        for message in _history_newest_first(state):
+        for message in history_newest_first(state):
             if not missing:
                 break
             if message.role != "user":
                 continue
-            for item in reversed(_recorded_reminders(message.additional_properties)):
+            for item in reversed(recorded_reminders(message.additional_properties)):
                 if item.kind not in _CATALOG_KINDS or not item.name or item.name not in missing:
                     continue
                 text = self._rendered(item).text
@@ -1608,9 +1543,9 @@ class SystemReminderMiddleware(ChatMiddleware):
         previous = next(
             (
                 item.text
-                for message in _history_newest_first(state)
+                for message in history_newest_first(state)
                 if message.role == "user"
-                for item in reversed(_recorded_reminders(message.additional_properties))
+                for item in reversed(recorded_reminders(message.additional_properties))
                 if item.name == memory.name and item.kind in _MEMORY_RECORD_KINDS
             ),
             fallback,
@@ -1643,7 +1578,7 @@ class SystemReminderMiddleware(ChatMiddleware):
                 delivered=tuple(
                     (carrier, tuple(items))
                     for carrier in request.carriers
-                    if (items := _recorded_reminders(carrier.additional_properties))
+                    if (items := recorded_reminders(carrier.additional_properties))
                 ),
             )
 
@@ -1801,14 +1736,6 @@ class SystemReminderMiddleware(ChatMiddleware):
         return self._last_words.recorded_block(record) if self._last_words is not None else record.text
 
     @staticmethod
-    def _find_user_message(messages: Sequence[Message]) -> tuple[Message | None, int]:
-        """Return the last user ``Message`` and its index, or ``(None, -1)``."""
-        for i in range(len(messages) - 1, -1, -1):
-            if messages[i].role == "user":
-                return messages[i], i
-        return None, -1
-
-    @staticmethod
     def _has_system_reminder_tags(message: Message) -> bool:
         """Return true if a message contains raw reserved reminder tags."""
         for c in message.contents:
@@ -1828,11 +1755,16 @@ class SystemReminderMiddleware(ChatMiddleware):
         original_text: str | None = None,
         transformed: bool = False,
         item_id: str | None = None,
+        origin: InputMark | None = None,
     ) -> Content:
         """Build a fresh per-call text Content carrying non-wire provenance metadata."""
         props: dict[str, Any] = {}
         if item_id:
             props[ANALYTICS_ITEM_ID_KEY] = item_id
+        if source == "summary" and origin is None:
+            origin = InputMark("progress_note")
+        if origin is not None:
+            props[HistoryMarkerKind.REMINDER_ORIGIN_KEY] = origin
         stamp_content_provenance(
             props,
             source=source,
@@ -1845,7 +1777,7 @@ class SystemReminderMiddleware(ChatMiddleware):
     def _create_enriched(
         cls,
         original: Message,
-        turn_reminders: list[str],
+        turn_reminders: list[ReminderItem],
         last_words_reminders: list[str],
     ) -> Message:
         """Create a new ``Message`` with user contents first and reminders last.
@@ -1856,7 +1788,10 @@ class SystemReminderMiddleware(ChatMiddleware):
         shared ``additional_properties``.
         """
         reminder_contents = [
-            *(cls._stamped_text_content(wrap_system_reminder(r), source="system_generated") for r in turn_reminders),
+            *(
+                cls._stamped_text_content(wrap_system_reminder(r.text), source="system_generated", origin=r.origin())
+                for r in turn_reminders
+            ),
             *(cls._stamped_text_content(wrap_system_reminder(r), source="summary") for r in last_words_reminders),
         ]
         props = original.additional_properties
@@ -1870,6 +1805,9 @@ class SystemReminderMiddleware(ChatMiddleware):
             base_source = explicit_source
         elif is_continuation_message(original):
             base_source = "system_generated"
+        elif props.get(HistoryMarkerKind.INJECTED_KEY):
+            # Enriching an old injection cannot establish who sent it.
+            base_source = "unknown"
         else:
             base_source = "human_user"
         # Build fresh per-call text Content objects with structured provenance;

@@ -22,6 +22,7 @@ from chrys.service.agent_middleware.reminders.archive_pointer import (
     CATALOG_POINTER_RECORD_COUNT_STATE_KEY,
     _catalog_pointer_text,
 )
+from chrys.service.agent_middleware.reminders.records import ReminderItem
 from chrys.service.agent_middleware.system_reminder import SystemReminderMiddleware
 from chrys.service.agent_middleware.system_reminder import (
     wrap_system_reminder as _wrap,
@@ -207,9 +208,10 @@ class TestRefreshLastWordsReminder:
     def test_replaces_stale_note_block_keeping_turn_reminders(self) -> None:
         mw, lw = reminder_pair()
         lw.set_last_words("[old note]")
+
         enriched = SystemReminderMiddleware._create_enriched(
             _user("please do X"),
-            ["[runtime]"],
+            [ReminderItem("turn", "[runtime]")],
             lw.render(),
         )
         messages: list[Message] = [enriched]
@@ -254,6 +256,7 @@ class TestRefreshLastWordsReminder:
         re-misses on it."""
         mw, lw = reminder_pair()
         mw.prepare_turn(usage={})
+        mw.queue_hook_reminders(["[LAST_WORDS] keep this hook"])
         original = _user("please do X")
         compacting = ChatContext(client=None, messages=[original], options=None)
 
@@ -275,6 +278,7 @@ class TestRefreshLastWordsReminder:
         refreshed = compacting.messages[0]
         sent_next = next_call.messages[0]
         assert "[phase4 note]" in (refreshed.contents[-1].text or "")
+        assert any("keep this hook" in (c.text or "") for c in refreshed.contents)
         assert [c.text for c in refreshed.contents] == [c.text for c in sent_next.contents]
 
 
