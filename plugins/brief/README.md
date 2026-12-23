@@ -1,32 +1,20 @@
 # iCode-Brief · 动态任务简报
 
-iCode-Brief（以下简称 Brief）是一个 iCode 插件，为智能体记录任务要求、已有结论及其依据，并整理为一份随任务进展更新的**任务简报**。它不替代 iCode 现有的上下文管理，而是与其配合使用。
+Brief 为 iCode 记录任务要求、代码变更和验证结果，在任务推进时更新简报。上下文压缩后，智能体仍能查看任务进度、查询依据，并在结束前逐项复核。
 
-在长任务中，上下文持续增长，并可能经过多次压缩，常见问题包括：
+## 快速上手
 
-- **上下文腐坏**：无关或过时的内容不断累积，模型难以准确利用关键信息。
-- **目标漂移**：执行过程逐渐偏离最初的要求，或遗漏部分约束。
-- **细节丢失**：压缩后的摘要可能缺少具体条件和验证结果，导致重复检查或误判进度。
-
-Brief 与上下文压缩是**互补关系**。压缩控制上下文的长度，Brief 维护任务要求、结论和依据，以减少上述问题。Brief 的记录独立于对话历史保存，不受压缩影响。压缩后，智能体仍可获得最新简报，并按编号或用自然语言查询已有记录。
-
-**安装：** 在 iCode 源码根目录执行以下命令，然后重启 iCode，在 `/agents tools` 的“扩展”下勾选 `brief` 并保存。
-
-macOS / Linux：
+已有 iCode 0.41.0 源码时，在仓库根目录安装 Brief 并绑定 Code Agent。从源码运行时，可将 `icode` 换为 `uv run icode`。
 
 ```bash
-mkdir -p ~/.chrys/extensions
-cp -R plugins/brief ~/.chrys/extensions/
+cd /path/to/iCode
+icode plugin install plugins/brief
+icode plugin configure icode/brief --consumer Code --attach extensions=extension/brief
 ```
 
-Windows（PowerShell）：
+两次选择**同一作用域**。要在其他项目中使用，两次都选 **User global**。确认来源和权限后，重启 iCode，用 Code Agent 新建会话，输入 `/runtime`。在“工具”页确认已加载 `inspect_brief`、`update_brief_requirements`、`update_brief` 和 `review_brief`。
 
-```powershell
-New-Item -ItemType Directory -Force "$env:APPDATA\chrys\extensions"
-Copy-Item -Recurse -Force ".\plugins\brief" "$env:APPDATA\chrys\extensions\"
-```
-
-适用于 iCode 0.41.0。更新、停用和安装确认见[安装说明](#安装说明)。
+[更多安装方式与更新步骤](#安装与更新)
 
 ## 简报的生成与使用
 
@@ -68,7 +56,7 @@ Copy-Item -Recurse -Force ".\plugins\brief" "$env:APPDATA\chrys\extensions\"
 
 ### 快捷指令
 
-安装[快捷指令模板](#安装快捷指令模板)后，在 iCode 输入栏中用 `/brief` 直接提问。
+受管安装自带 `/brief`，手动安装可[复制模板](#手动安装)。在输入栏直接提问，按 Enter 展开模板，再按一次 Enter 发送。
 
 ```text
 /brief 哪些需求还没完成？
@@ -88,9 +76,67 @@ Brief 会先显示整个任务中还有多少要求和约束待确认，再列�
 | `/brief update brief` | 整理新证据并更新简报 |
 | `/brief update goal <变更内容>` | 更新任务要求 |
 
-#### 安装快捷指令模板
+### 状态弹窗
 
-将模板复制到 iCode 配置目录。升级 Brief 时，记得一并更新模板。
+发送 `/brief status` 可以查看要求、结论、证据和历史简报。标准安装无需修改 iCode，指令会作为一条消息发给智能体。
+
+![Brief 状态弹窗的要求页，列出各项要求、上次复核结论和关联的结论编号](docs/images/status-dialog.png)
+
+仅在手动安装且从源码运行 iCode 0.41.0 时，可使用[可选补丁](docs/tui-dialog.md#可选补丁)在本地直接打开弹窗，免发消息和模型请求。
+
+### 无界面模式
+
+绑定 Code Agent 后，可在可信目录中运行以下命令。`icode run` 不请求审批，详见[使用与配置](docs/usage.md#无界面模式)。
+
+```bash
+icode run "修复登录校验，运行相关测试，最后调用 review_brief 复核" --agent Code --json
+```
+
+## 安装与更新
+
+三种方式都需要手动发起更新，更新后重启 iCode。插件以当前用户权限运行，整理简报时会向模型发送任务要求、代码和工具输出，请仅安装可信来源的代码。
+
+已有手动安装的用户切换到受管安装前，先在 `/agents tools` 中取消勾选 `brief` 并保存。若复制过快捷指令，将旧的 `shortcuts/brief.md` 移到快捷指令目录外，以免重复加载或调用旧模板。
+
+### 本地安装
+
+按[快速上手](#快速上手)从源码根目录安装并绑定。更新时回到**原安装目录对应的仓库**，先更新源码，再让 iCode 读取新版本。
+
+```bash
+git pull --ff-only
+icode plugin update icode/brief
+```
+
+### 远程安装
+
+**官方仓库收录 Brief 后**，可直接从 Git 子目录安装。安装与绑定选择同一作用域。
+
+```bash
+icode plugin install https://github.com/openJiuwen-ai/iCode.git --subdir plugins/brief
+icode plugin configure icode/brief --consumer Code --attach extensions=extension/brief
+```
+
+更新时执行 `icode plugin update icode/brief`，iCode 从已记录的来源拉取新版本。
+
+### 手动安装
+
+从源码仓库根目录复制插件。重启 iCode，在 `/agents tools` 的“扩展”下勾选 `brief` 并保存。
+
+macOS / Linux：
+
+```bash
+mkdir -p ~/.chrys/extensions
+cp -R plugins/brief ~/.chrys/extensions/
+```
+
+Windows（PowerShell）：
+
+```powershell
+New-Item -ItemType Directory -Force "$env:APPDATA\chrys\extensions"
+Copy-Item -Recurse -Force ".\plugins\brief" "$env:APPDATA\chrys\extensions\"
+```
+
+如需 `/brief`，再复制快捷指令模板并重启 iCode。
 
 macOS / Linux：
 
@@ -106,47 +152,11 @@ New-Item -ItemType Directory -Force "$env:APPDATA\chrys\shortcuts"
 Copy-Item "$env:APPDATA\chrys\extensions\brief\shortcuts\brief.md" "$env:APPDATA\chrys\shortcuts\"
 ```
 
-输入指令后按 Enter 展开模板，再按一次 Enter 发送。请保留模板正文，以便 Brief 识别查询。
+更新时将旧的 `extensions/brief/` 移到扩展目录外，再复制新版本。使用 `/brief` 时也要替换旧模板。停用时取消勾选并保存即可。
 
-### 交互界面（需要打补丁）
+### 会话数据
 
-应用补丁后，输入 `/brief-status` 或 `/brief status` 并按一次 Enter，即可在本地打开状态弹窗，不发送消息，也不请求模型。
-
-![Brief 状态弹窗的要求页，列出各项要求、上次复核结论和关联的结论编号](docs/images/status-dialog.png)
-
-**补丁会修改本地的 iCode 源码，请自行决定是否应用。** 补丁适用于从源码运行的 iCode 0.41.0。在 iCode 源码根目录执行：
-
-```bash
-git apply plugins/brief/patches/icode-0.41.0-brief-status.patch
-uv run icode
-```
-
-未打补丁时，`/brief status` 会作为一条消息发送给智能体，随后打开同一弹窗。补丁的检查与撤销步骤见[状态弹窗与可选补丁](docs/tui-dialog.md)。
-
-### 无界面模式
-
-`icode run` 通过 `--agent` 指定智能体配置（agent profile），该配置必须已启用 Brief 插件。可以在 `/agents tools` 中勾选 `brief`，也可以在配置目录的 `agents/<智能体名称>.yaml` 中添加：
-
-```yaml
-extensions:
-  - brief
-```
-
-然后使用该智能体运行任务：
-
-```bash
-icode run "修复登录校验，运行相关测试，最后调用 review_brief 复核" --agent <已启用 Brief 的智能体名称> --json
-```
-
-`icode run` 不请求审批，请在可信的工作目录中使用。创建专用智能体、指定模型和查看结果的方法见[使用与配置](docs/usage.md#无界面模式)。
-
-## 安装说明
-
-- **确认安装**：新建会话，输入 `/runtime`，在“工具”标签页确认四个工具已加载。
-- **更新**：删除 `extensions/brief/`，复制新版本后重启 iCode。
-- **停用**：取消勾选 `brief` 并保存，已有记录会保留。
-- **安装方式**：仅支持复制目录，暂不支持 `icode plugin install`。
-- **数据与权限**：Brief 会单独请求模型，请求内容可能包含任务要求、代码和工具输出。插件以当前用户的权限运行，请仅安装可信来源的代码。
+受管安装在同一来源和作用域内更新或回滚会保留会话记录，重启后恢复原会话即可查看。手动安装只需替换扩展和模板，保留会话目录。两种方式使用不同的数据目录，切换后不会自动合并历史记录。旧记录仍可用 [`status.py`](docs/usage.md#无界面模式) 查看。
 
 ## 更多文档
 

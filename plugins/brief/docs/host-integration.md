@@ -4,9 +4,11 @@
 
 ## 加载方式
 
-iCode 将 `extensions/brief/` 作为 Python 扩展加载，入口为插件根目录的 `__init__.py`。插件不修改 iCode 源码，也不需要额外安装 Python 包。
+[安装与更新](../README.md#安装与更新)支持本地目录、Git 子目录和手动复制。三种方式共用根目录 `__init__.py`，无需修改宿主或添加依赖。
 
-`icode.plugin.yaml` 是 `icode plugin` 命令使用的插件清单，扩展加载器不读取它。清单要求的 `extension.host_source.v1` 尚未由 iCode 提供，其中 `group/daily` 的绑定格式也不符合 0.41.0 的校验规则，因此 `icode plugin validate` 和 `icode plugin install` 目前不可用。
+受管安装遵循 [iCode 插件与 Bundle 规范](../../../docs/zh-Hans/guides/extensions/plugins.md)。`icode.plugin.yaml` 声明 `extension/brief` 的接口、构建期运行实例和模型访问权限。`shortcut/brief` 随包启用，要求当前智能体已挂载四个工具。可选的 `agent/brief-eval` 默认关闭，通过 `eval_model` 绑定已有的宿主模型，审批策略由宿主控制。
+
+受管工具的类型名由宿主生成。后置钩子比较目标绑定与上下文的绑定，手动安装时按扩展类型识别自身调用。运行实例从 `ctx.session_data_dir` 读写当前会话，从 `ctx.data_dir` 读取维护模型设置，见[数据存储](how-it-works.md#数据存储)。
 
 ## 扩展接口
 
@@ -51,7 +53,7 @@ plugins/brief/
 ├── icode.plugin.yaml    插件清单
 ├── tools/               四个工具的定义
 ├── hooks/ contexts/ runtime/ model/ ui/
-│                        其他扩展点的定义，供支持清单加载的宿主使用，加载时会校验
+│                        Brief 内部适配器声明，加载时会校验
 ├── scripts/brief/
 │   ├── adapters/        与 iCode 对接的代码
 │   └── implementation/  要求、证据、结论和复核的核心逻辑
@@ -68,6 +70,7 @@ plugins/brief/
 在 iCode 源码根目录执行：
 
 ```bash
+uv run icode plugin validate plugins/brief
 uv run pytest plugins/brief/tests
 ```
 
@@ -75,4 +78,4 @@ uv run pytest plugins/brief/tests
 
 构建号同时写在 `icode.plugin.yaml` 的 `version` 和 `CHANGELOG.md` 最新一节的标题中，测试会检查两者是否一致。
 
-修改 `shortcuts/brief.md` 时，需同步修改 `scripts/brief/adapters/shortcuts/brief.md`。插件按模板全文识别状态查询，修改后用户需要重新复制模板。
+修改 `shortcuts/brief.md` 时，需同步修改 `scripts/brief/adapters/shortcuts/brief.md`。插件按模板全文识别状态查询，手动安装的用户需要重新复制模板，受管安装会随包更新。

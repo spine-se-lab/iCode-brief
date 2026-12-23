@@ -15,8 +15,8 @@
 
 | 现象 | 处理方法 |
 | --- | --- |
-| “扩展”下没有 `brief`，或无法勾选 | 确认存在 `extensions/brief/__init__.py`，且 `extensions/` 下没有其他名为 `brief` 的扩展。旧版备份请移到该目录之外 |
-| 会话中没有 Brief 的工具 | 确认当前智能体已勾选 `brief` 并保存，重启 iCode 后输入 `/runtime` 查看加载错误 |
+| 手动安装后“扩展”下没有 `brief`，或无法勾选 | 确认存在 `extensions/brief/__init__.py`，且 `extensions/` 下没有其他名为 `brief` 的扩展。旧版备份请移到该目录之外 |
+| 会话中没有 Brief 的工具 | 受管安装请用 `icode plugin show icode/brief` 核对作用域和智能体绑定。手动安装请确认当前智能体已勾选 `brief` 并保存，重启 iCode 后输入 `/runtime` 查看加载错误 |
 | 启用后智能体无法处理消息 | 检查 `brief.json`。JSON 格式错误、未知字段或无效取值都会使 Brief 启动失败。同时检查 `maintenance-profile.txt` 指定的模型配置是否存在 |
 | 简报长时间没有更新 | 自动维护失败后会暂停重试，间隔从 1 分钟起逐次加倍，最长 15 分钟。调用 `update_brief` 可立即重试。同时确认[维护模型](usage.md#维护模型)与会话模型一致 |
 | 输入自然语言问题后只显示指令用法 | 确认已更新插件和快捷指令模板，重启 iCode 后输入 `/brief 哪些需求还没完成？` |

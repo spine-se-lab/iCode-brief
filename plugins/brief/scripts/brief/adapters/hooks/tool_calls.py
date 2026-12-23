@@ -1,18 +1,20 @@
 """Stage tool fingerprints, confirm final results and maintain before the next request."""
 
+# ruff: noqa: TID252 - iCode assigns the installed package a dynamic name.
+
 from __future__ import annotations
 
 import logging
 from typing import TYPE_CHECKING
 
-from ...implementation.evidence.actions import classify_shell, split_trailing_check
-from ...implementation.evidence.observation import ToolObservation
 from chrys.extensions import ObservedResult, ToolCall, ToolResult
 from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.foundation.platform.paths import resolve_workspace_path
 from chrys.foundation.tool_result_metadata import result_text_exit_code
 from chrys.orchestration.invoker.origin import current_invocation_origin
 
+from ...implementation.evidence.actions import classify_shell, split_trailing_check
+from ...implementation.evidence.observation import ToolObservation
 from ..session.scope import is_non_main_invocation
 from ..session.tool_session import tool_session
 
@@ -28,6 +30,13 @@ EVIDENCE_KINDS = frozenset({"filesystem.read", "filesystem.write", "search", "sh
 PIPEFAIL_SHELLS = frozenset({"bash", "zsh", "git_bash"})
 
 
+def is_brief_call(call: ToolCall, extension_id: str = "brief") -> bool:
+    """Managed tool kinds are host-generated. Only the target binding identifies our calls."""
+    if call.context.binding_id is not None:
+        return call.target_binding_id == call.context.binding_id
+    return call.target_binding_id is None and call.kind == f"extension.{extension_id}"
+
+
 def record_tool_result(
     information: InformationInput, call: ToolCall, result: ToolResult, origin: InvocationOrigin | None
 ) -> None:
@@ -35,7 +44,7 @@ def record_tool_result(
     origin = information.check_origin(origin, call.context)
     if result.rejected:
         disposition = "rejected_not_executed"
-    elif call.kind == f"extension.{information.extension_id}":
+    elif is_brief_call(call, information.extension_id):
         disposition = "brief_feedback_not_repository_evidence"
     elif call.kind not in EVIDENCE_KINDS:
         disposition = "unmapped_tool_kind"

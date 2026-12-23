@@ -4,15 +4,47 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 
-def snapshot(session: Path) -> dict:
-    path = session / "extension-data" / "brief" / "session.json"
-    document = json.loads(path.read_text(encoding="utf-8"))
-    if document.get("format") != "brief-session-v1" or document["state"].get("version") != 1:
+def _checkpoint(directory: Path) -> dict:
+    document = json.loads((directory / "session.json").read_text(encoding="utf-8"))
+    if not isinstance(document, dict) or document.get("format") != "brief-session-v1":
         raise ValueError("Unknown Brief checkpoint")
     saved = document["state"]
+    if saved.get("version") != 1:
+        raise ValueError("Unknown Brief checkpoint")
+    return saved
+
+
+def _find_checkpoint(session: Path) -> dict:
+    data = session / "extension-data"
+    if not data.is_dir():
+        return _checkpoint(session)
+    # A managed partition name is opaque. Never pick a checkpoint by modification time.
+    found = None
+    managed = data / ".managed"
+    candidates = [data / "brief"]
+    if managed.is_dir() and not managed.is_symlink():
+        candidates.extend(managed.iterdir())
+    for directory in candidates:
+        if directory.is_symlink() or (directory / "session.json").is_symlink():
+            continue
+        try:
+            saved = _checkpoint(directory)
+        except OSError, ValueError, KeyError, TypeError, AttributeError:
+            continue
+        if found is not None:
+            raise ValueError("Multiple Brief checkpoints. Pass the specific Brief data directory.")
+        found = saved
+    if found is None:
+        raise ValueError("No readable Brief checkpoint in this session.")
+    return found
+
+
+def snapshot(session: Path) -> dict:
+    saved = _find_checkpoint(session)
     delivery = saved.get("delivery", {})
     latest = delivery.get("latest") or {}
     core = (saved.get("core") or {}).get("brief", {})
@@ -36,8 +68,11 @@ def snapshot(session: Path) -> dict:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("session", type=Path, help="iCode session directory containing extension-data/")
+    parser.add_argument("session", type=Path, help="iCode session directory or a specific Brief data directory")
     try:
-        print(json.dumps(snapshot(parser.parse_args().session), indent=2, ensure_ascii=False))
-    except OSError, ValueError, KeyError, TypeError, AttributeError:
+        json.dump(snapshot(parser.parse_args().session), sys.stdout, indent=2, ensure_ascii=False)
+        sys.stdout.write("\n")
+    except ValueError as exc:
+        parser.error(str(exc))
+    except OSError, KeyError, TypeError, AttributeError:
         parser.error("Cannot read a Brief snapshot for this session.")
