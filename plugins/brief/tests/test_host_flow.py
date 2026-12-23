@@ -453,7 +453,7 @@ def test_brief_lookup_does_not_change_the_task():
     command = _template_prefix()
     old = _template_prefix("legacy.md")
     previous = re.sub(r"(?m)^- `check <问题或文件路径>`.*\n", "", old)
-    for prefix in (command, old, previous):
+    for prefix in ("/brief ", command, old, previous):
         assert task_input(prefix + "check 前三个claim") is None
         assert task_input(prefix + "没有关闭的requirements") is None
         assert lookup_refs(prefix + "check R1 的改动包含哪些文件") == ["R1 的改动包含哪些文件"]
@@ -467,6 +467,10 @@ def test_brief_lookup_does_not_change_the_task():
         assert task_input(prefix + "update goal Return zero.") == "Return zero."
     assert lookup_refs(command + "check update goal keep this literal") == ["update goal keep this literal"]
     assert task_input("check 前三个claim") == "check 前三个claim"
+    assert lookup_refs("/brief") == []
+    assert lookup_refs(command.rstrip()) == []
+    assert lookup_refs("/briefing check R1") is None
+    assert task_input("Explain /brief status") == "Explain /brief status"
     assert lookup_refs("没有关闭的requirements") is None
     assert task_input("Explain " + command + "question") == "Explain " + command + "question"
 
@@ -488,6 +492,25 @@ async def test_question_uses_search_and_full_open_counts_without_changing_the_ta
         assert question in result
         assert "Open requirements: 1/1 (R1)" in result
         assert await host.model_request() == []
+        assert [row["text"] for row in host.runtime.gate.state()[STATE]["user_inputs"]] == [_REQUEST]
+
+
+async def test_managed_tui_lookup_precedes_expanded_input_and_skips_deferred_maintenance(home, endpoint):
+    host = Host(home, loaded_entry.extension, managed=_MANAGED)
+    host.select_maintenance_profile()
+    async with host:
+        await host.user_input(_REQUEST)
+        await host.runtime.update_requirements()
+        await host.shell("pytest test_total.py", "1 passed")
+        assert host.queued() == 1
+        before = len(endpoint.calls)
+        question = "Which requirements remain open?"
+        context = host.bound.contexts[0]
+        result = await context.declaration.func(context.turn_context("/brief " + question))
+        await host.user_input(_template_prefix() + question)
+        assert "Open requirements: 1/1 (R1)" in result
+        assert await host.model_request() == []
+        assert endpoint.calls[before:] == ["BriefRecordSearch"]
         assert [row["text"] for row in host.runtime.gate.state()[STATE]["user_inputs"]] == [_REQUEST]
 
 

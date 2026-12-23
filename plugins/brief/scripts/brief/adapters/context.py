@@ -72,22 +72,28 @@ def _shortcut_prefixes() -> tuple[str, ...]:
     return _template_prefix(), previous_lookup, legacy, legacy.replace(" 或 `check status`", ""), previous
 
 
+def _argument(text: str) -> str | None:
+    """The TUI prepares context with the typed command and records the expanded template later."""
+    text = text.strip()
+    if match := re.fullmatch(r"/brief(?:\s+(.*))?", text, re.DOTALL):
+        return match.group(1) or ""
+    for prefix in _shortcut_prefixes():
+        if text.startswith(prefix):
+            return text[len(prefix) :].strip()
+        if text == prefix.rstrip():
+            return ""
+    return None
+
+
 def status_requested(text: str) -> bool:
     """Match a complete user command, never a mention or an arbitrary prompt ending in status."""
-    command = text.strip()
-    return any(command in {prefix + "status", prefix + "check status"} for prefix in ("/brief ", *_shortcut_prefixes()))
-
-
-def _argument(text: str) -> str | None:
-    """Match only the bundled shortcut. Ordinary chat containing a query stays a task."""
-    prefix = next((item for item in _shortcut_prefixes() if text.startswith(item)), None)
-    return text[len(prefix) :].strip() if prefix else None
+    return _argument(text) in {"status", "check status"}
 
 
 def lookup_refs(text: str) -> list[str] | None:
     """Return lookup arguments, or None for status, explicit updates and ordinary chat."""
     argument = _argument(text)
-    if argument is None or status_requested(text):
+    if argument is None or argument in {"status", "check status"}:
         return None
     if re.fullmatch(r"update(?:\s+(?:brief|goal(?:\s+.*)?))?", argument, re.DOTALL):
         return None
@@ -102,8 +108,6 @@ def lookup_refs(text: str) -> list[str] | None:
 
 def task_input(text: str) -> str | None:
     """Only update goal can add task text through a shipped shortcut."""
-    if status_requested(text):
-        return None
     argument = _argument(text)
     if argument is None:
         return text
