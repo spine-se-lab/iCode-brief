@@ -1,11 +1,7 @@
-"""Brief requirements, evidence and Brief for the stock iCode extension loader.
+"""Shared entry for managed and manually installed Brief extensions.
 
-This module is the entry iCode runs: the loader imports it from
-``<config_dir>/extensions/brief/`` and takes ``extension``. The tools come from
-the manifest-driven declaration (``scripts/brief``, read from ``tools/brief.yaml``).
-The user-input capture, the ``brief_tools`` context, the tool and model hooks and
-the runtime are registered here, around the adapter functions the point files
-name, with the maintenance trigger a host without a prepare seam needs.
+The registry resolves tool declarations from tools/brief.yaml. This entry adds
+the build runtime, input capture, context, and tool and model callbacks.
 """
 
 from __future__ import annotations
@@ -39,7 +35,7 @@ from .scripts.brief import extension as declarations
 from .scripts.brief.adapters.context import brief_tools, lookup_refs, status_requested, task_input
 from .scripts.brief.adapters.hooks.capture import after_model
 from .scripts.brief.adapters.hooks.delivery import before_model
-from .scripts.brief.adapters.hooks.tool_calls import confirm_tool_result, observe_execution
+from .scripts.brief.adapters.hooks.tool_calls import confirm_tool_result, is_brief_call, observe_execution
 from .scripts.brief.adapters.model import SelectedModel
 from .scripts.brief.adapters.prompts import BRIEF_READING_GUIDE
 from .scripts.brief.adapters.session.tool_session import ToolBrief, open_runtime, tool_session
@@ -152,7 +148,7 @@ def _show_status(runtime: ToolBrief) -> None:
     if (
         not directory
         or engine.session_id != runtime.session_id
-        or runtime.directory != directory / "extension-data" / "brief"
+        or not runtime.directory.is_relative_to(directory / "extension-data")
     ):
         return
     from .scripts.brief.adapters.ui.commands import brief_history, status_snapshot
@@ -273,7 +269,7 @@ async def stage(call: ToolCall, result: ToolResult) -> None:
         return
     await observe_execution(call, result)
     # This call is still filterable. Only earlier on_tool_result observations are eligible.
-    if not result.rejected and call.kind != "extension.brief":
+    if not result.rejected and not is_brief_call(call):
         await maintain(call.context)
 
 

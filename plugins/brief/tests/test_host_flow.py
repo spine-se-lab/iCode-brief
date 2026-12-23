@@ -18,11 +18,12 @@ from types import SimpleNamespace
 import plugins.brief as loaded_entry
 import pytest
 from brief_testing import claim, delta, verdict, with_every_requirement
-from plugins.brief import ProfileModel
+from plugins.brief import ProfileModel, status
 from plugins.brief.scripts.brief.adapters import model as model_module
 from plugins.brief.scripts.brief.adapters.context import _template_prefix, lookup_refs, status_requested, task_input
 from plugins.brief.scripts.brief.adapters.session import config as config_module
 from plugins.brief.scripts.brief.adapters.session.tool_session import ToolBrief
+from plugins.brief.scripts.brief.adapters.ui.commands import brief_history, status_snapshot
 from plugins.brief.scripts.brief.implementation.briefing.render import STATUS_ON_REVIEW_NOTE
 from plugins.brief.scripts.brief.implementation.gate.controller import STATE
 
@@ -43,6 +44,7 @@ from chrys.service.agent_middleware.events.extension_hooks import ExtensionToolH
 from chrys.service.extension_events import new_analytics_id
 from chrys.service.extension_runtime import ExtensionScope, current_extension_scope
 from chrys.service.extensions import bind_extension
+from chrys.service.plugins.managed_extensions import ManagedExtension
 from chrys.service.profiles.agents.schema import ToolsConfig
 from chrys.service.tools.packs import ToolBuild
 from chrys.service.tools.spill import bound_process_output
@@ -112,7 +114,7 @@ def home(tmp_path, monkeypatch):
 class Host:
     """One main session of iCode with the plugin bound, as the agent build and the turn loop drive it."""
 
-    def __init__(self, home, extension, *, kind="turn"):
+    def __init__(self, home, extension, *, kind="turn", managed=None):
         self.home = home
         work = home / "work"
         work.mkdir(exist_ok=True)
@@ -125,7 +127,7 @@ class Host:
             session_id=_SESSION,
             session_dir=home / "session",
         )
-        self.bound = bind_extension("brief", extension, build)
+        self.bound = bind_extension(managed.id if managed else "brief", extension, build, managed=managed)
         self.scope = ExtensionScope([self.bound.runtime], lambda failed: ())
         self.origin = InvocationOrigin(kind, _SESSION, "invocation-1", None)
         self.tools = {tool.name: tool for tool in self.bound.tools}
@@ -171,7 +173,7 @@ class Host:
     async def model_reply(self, text):
         await self.scope.events.reply(ChatResponse(messages=[Message("assistant", [Content.from_text(text)])]))
 
-    async def tool_result(self, name, kind, arguments, text, *, exit_code=None, budget=None):
+    async def tool_result(self, name, kind, arguments, text, *, exit_code=None, budget=None, target_binding_id=None):
         """One executed tool call, in the order the kernel's tool loop sends it.
 
         Dispatch, the tool's own shortening of its output, the after-tool hooks, then the confirmed
@@ -188,7 +190,14 @@ class Host:
             if budget is not None:
                 text = await bound_process_output(self.home / "spill", "shell", text, budget)
             seen = ToolResult(text=text, failed=exit_code not in (None, 0), rejected=False, duration_ms=12)
-            await hooks.review_result(name=name, kind=kind, call_id=call_id, arguments=arguments, result=seen)
+            await hooks.review_result(
+                name=name,
+                kind=kind,
+                call_id=call_id,
+                arguments=arguments,
+                result=seen,
+                target_binding_id=target_binding_id,
+            )
             metadata = (
                 {} if exit_code is None else {TOOL_RESULT_METADATA_KEY: {SHELL_EXIT_CODE_METADATA_KEY: exit_code}}
             )
@@ -220,13 +229,33 @@ def endpoint(monkeypatch):
     return stub
 
 
-async def test_turn_reaches_the_brief_and_the_review_through_the_host(home, endpoint):
+_MANAGED = ManagedExtension(
+    plugin_id="icode/brief",
+    origin="test",
+    revision="a",
+    tree="test",
+    component="extension/brief",
+    path="__init__.py",
+    binding="current",
+    authorization="authorized",
+    partition="opaque",
+    data_format="1",
+    settings={},
+    inputs={},
+    exports={},
+    optional=False,
+    uses_model=True,
+)
+
+
+@pytest.mark.parametrize("managed", [None, _MANAGED], ids=["manual", "managed"])
+async def test_turn_reaches_the_brief_and_the_review_through_the_host(home, endpoint, managed):
     endpoint.deltas.append(
         delta(
             claims=[claim("pytest test_total.py passed.", ["E-001"], ["test_total.py"])], coverage={"R1": ["<new:0>"]}
         )
     )
-    host = Host(home, loaded_entry.extension)
+    host = Host(home, loaded_entry.extension, managed=managed)
     host.select_maintenance_profile()
     async with host:
         assert type(host.runtime) is ToolBrief
@@ -264,6 +293,63 @@ async def test_turn_reaches_the_brief_and_the_review_through_the_host(home, endp
         assert endpoint.calls[-1] == "BriefRequirementAssessment"
         result = await host.runtime.inspect(["Any unresolved requirements?"])
         assert "Open requirements: 0/1" in result
+
+        history = brief_history(host.runtime)
+        assert history
+
+    assert status.snapshot(home / "session")["assessments"] == {"R1": "met"}
+    async with Host(home, loaded_entry.extension, managed=managed) as restored:
+        assert brief_history(restored.runtime) == history
+        assert status_snapshot(restored.runtime).processed_evidence == 2
+        assert "Open requirements: 0/1" in await restored.runtime.inspect(["Any unresolved requirements?"])
+
+
+@pytest.mark.parametrize(
+    ("managed", "kind", "target", "own"),
+    [
+        (None, "extension.brief", None, True),
+        (_MANAGED, "extension.p_brief_generated", "current", True),
+        (_MANAGED, "extension.p_brief_generated", "other", False),
+        (_MANAGED, "extension.brief", None, False),
+    ],
+)
+async def test_only_own_feedback_skips_maintenance(home, endpoint, managed, kind, target, own, monkeypatch):
+    host = Host(home, loaded_entry.extension, managed=managed)
+    host.select_maintenance_profile()
+    calls = []
+
+    async def maintain(ctx):
+        calls.append(ctx.binding_id)
+
+    monkeypatch.setattr(loaded_entry, "maintain", maintain)
+    async with host:
+        await host.user_input(_REQUEST)
+        await host.tool_result("inspect_brief", kind, {"refs": ["R1"]}, "one requirement", target_binding_id=target)
+        assert len(calls) == (0 if own else 1)
+        assert host.queued() == 0
+        path = host.runtime.directory / "tool-result-comparison.jsonl"
+        row = json.loads(path.read_text(encoding="utf-8"))
+        assert row["hook_disposition"] == ("brief_feedback_not_repository_evidence" if own else "unmapped_tool_kind")
+
+
+def test_status_distinguishes_checkpoints_without_guessing(tmp_path):
+    data = tmp_path / "extension-data"
+    manual = data / "brief"
+    managed = data / ".managed" / "opaque"
+    other = data / ".managed" / "other"
+    other.mkdir(parents=True)
+    (other / "session.json").write_text('{"format":"other"}', encoding="utf-8")
+    for directory in [managed, manual]:
+        directory.mkdir(parents=True)
+        state = {"version": 1, "delivery": {"latest": {"text": directory.name}}}
+        (directory / "session.json").write_text(
+            json.dumps({"format": "brief-session-v1", "state": state}), encoding="utf-8"
+        )
+        assert status.snapshot(directory)["brief"] == directory.name
+        if directory == managed:
+            assert status.snapshot(tmp_path)["brief"] == "opaque"
+    with pytest.raises(ValueError, match="Multiple Brief"):
+        status.snapshot(tmp_path)
 
 
 _EDIT_THEN_TEST = "cp fixed.py total.py\npytest test_total.py"
@@ -367,7 +453,7 @@ def test_brief_lookup_does_not_change_the_task():
     command = _template_prefix()
     old = _template_prefix("legacy.md")
     previous = re.sub(r"(?m)^- `check <问题或文件路径>`.*\n", "", old)
-    for prefix in (command, old, previous):
+    for prefix in ("/brief ", command, old, previous):
         assert task_input(prefix + "check 前三个claim") is None
         assert task_input(prefix + "没有关闭的requirements") is None
         assert lookup_refs(prefix + "check R1 的改动包含哪些文件") == ["R1 的改动包含哪些文件"]
@@ -381,6 +467,10 @@ def test_brief_lookup_does_not_change_the_task():
         assert task_input(prefix + "update goal Return zero.") == "Return zero."
     assert lookup_refs(command + "check update goal keep this literal") == ["update goal keep this literal"]
     assert task_input("check 前三个claim") == "check 前三个claim"
+    assert lookup_refs("/brief") == []
+    assert lookup_refs(command.rstrip()) == []
+    assert lookup_refs("/briefing check R1") is None
+    assert task_input("Explain /brief status") == "Explain /brief status"
     assert lookup_refs("没有关闭的requirements") is None
     assert task_input("Explain " + command + "question") == "Explain " + command + "question"
 
@@ -402,6 +492,25 @@ async def test_question_uses_search_and_full_open_counts_without_changing_the_ta
         assert question in result
         assert "Open requirements: 1/1 (R1)" in result
         assert await host.model_request() == []
+        assert [row["text"] for row in host.runtime.gate.state()[STATE]["user_inputs"]] == [_REQUEST]
+
+
+async def test_managed_tui_lookup_precedes_expanded_input_and_skips_deferred_maintenance(home, endpoint):
+    host = Host(home, loaded_entry.extension, managed=_MANAGED)
+    host.select_maintenance_profile()
+    async with host:
+        await host.user_input(_REQUEST)
+        await host.runtime.update_requirements()
+        await host.shell("pytest test_total.py", "1 passed")
+        assert host.queued() == 1
+        before = len(endpoint.calls)
+        question = "Which requirements remain open?"
+        context = host.bound.contexts[0]
+        result = await context.declaration.func(context.turn_context("/brief " + question))
+        await host.user_input(_template_prefix() + question)
+        assert "Open requirements: 1/1 (R1)" in result
+        assert await host.model_request() == []
+        assert endpoint.calls[before:] == ["BriefRecordSearch"]
         assert [row["text"] for row in host.runtime.gate.state()[STATE]["user_inputs"]] == [_REQUEST]
 
 

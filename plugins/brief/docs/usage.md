@@ -6,7 +6,7 @@
 
 `icode run` 没有启用扩展的命令行选项，需要在智能体配置中启用 `brief`。
 
-1. 按 [README](../README.md) 中的步骤为智能体启用 `brief`。也可以直接编辑配置目录下的 `agents/<名称>.yaml`，在顶层的 `extensions` 列表中添加 `brief`，保留已有条目：
+1. 按 [README](../README.md) 中的步骤为智能体启用 `brief`。受管安装直接使用已绑定的 Code Agent。以下手动配置仅适用于复制安装。可以编辑配置目录下的 `agents/<名称>.yaml`，在顶层的 `extensions` 列表中添加 `brief`，保留已有条目：
 
    ```yaml
    extensions:
@@ -21,10 +21,10 @@
 
    Windows 上将 `~/.chrys` 替换为 `"$env:APPDATA\chrys"`。
 
-2. 使用该智能体运行任务。`icode run` 不请求审批，请在可信的工作目录中使用。
+2. 使用已绑定的智能体运行任务。手动创建了 `BriefEval` 时将 `Code` 换成 `BriefEval`。`icode run` 不请求审批，请在可信的工作目录中使用。
 
    ```bash
-   icode run "修复登录校验，运行相关测试，最后调用 review_brief 复核" --agent BriefEval --json
+   icode run "修复登录校验，运行相关测试，最后调用 review_brief 复核" --agent Code --json
    ```
 
    使用 `--model` 指定的模型与用户设置中的当前模型不同时，请先按[维护模型](#维护模型)指定维护模型，否则 Brief 无法请求模型来提取要求和整理结论。
@@ -32,8 +32,10 @@
 3. 查看结果。JSON 输出中的 `session_id` 去掉连字符后，前 12 位是会话目录名：
 
    ```bash
-   uv run --no-project --python 3.14 python -I ~/.chrys/extensions/brief/status.py ~/.chrys/sessions/<会话目录名>
+   uv run python -I plugins/brief/status.py ~/.chrys/sessions/<会话目录名>
    ```
+
+   在源码根目录运行。手动安装时也可使用配置目录下的 `extensions/brief/status.py`。若会话内有多份 Brief 记录，请把会话路径替换为[具体的数据目录](how-it-works.md#数据存储)，例如 `<会话目录>/extension-data/.managed/<分区>`。
 
    Windows 上将路径中的 `~/.chrys` 替换为 `$env:APPDATA\chrys`，并为路径加上双引号。该命令需要 Python 3.14，只读取已保存的简报和复核状态，不请求模型。它同样适用于交互界面中的会话。
 
@@ -62,7 +64,7 @@
 
 Brief 默认使用用户设置中的当前模型（`model.profile.active`）。如果会话或命令行临时切换到了其他模型，Brief 会停止自动选择，不发送维护请求。
 
-如需固定使用某个模型，在配置目录下创建 `extension-data/brief/maintenance-profile.txt`，写入 `models/` 中模型配置的文件名，不含 `.yaml`。例如，使用 `models/my-model.yaml`：
+如需固定使用某个模型，在配置目录内的[扩展数据目录](how-it-works.md#数据存储)创建 `maintenance-profile.txt`，写入 `models/` 中模型配置的文件名，不含 `.yaml`。以下以手动安装和 `models/my-model.yaml` 为例。受管安装时将 `brief` 目录换成 `.managed/<分区>`，分区名与当前会话使用的一致。
 
 ```bash
 mkdir -p ~/.chrys/extension-data/brief && echo "my-model" > ~/.chrys/extension-data/brief/maintenance-profile.txt

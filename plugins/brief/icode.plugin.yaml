@@ -1,63 +1,39 @@
 plugin_api: 1
-id: spine-se-lab/brief
-# The part after + is the build number the newest CHANGELOG.md section and the commit subjects use.
-version: 0.2.15-preview.2+0091
+id: icode/brief
+version: 0.2.15-preview.3+0092
 name: Brief
 description: Requirements, evidence, claims and progressive inspection for coding sessions.
 components:
-  # The manifest-driven entry, for a host that implements extension.host_source.v1.
-  # iCode 0.41.0 reads this file only for the `icode plugin` commands and does not
-  # offer that feature. Its extension loader imports the plugin root __init__.py
-  # instead (see x-brief-integration.loaded_entry).
   extension/brief:
-    path: scripts/brief
+    path: __init__.py
     runtime: host
-    requires_features: [extension.host_source.v1]
+    uses_model: true
     exports:
-      tools:
-        - inspect_brief
-        - update_brief_requirements
-        - update_brief
-        - review_brief
+      tools: [inspect_brief, update_brief_requirements, update_brief, review_brief]
+      contexts: [brief_tools]
+      after_tool_hooks: [stage]
+      observers: [on_user_input, on_tool_result, before_model, after_model]
+      runtime: build
   shortcut/brief:
     path: shortcuts/brief.md
     alias: brief
-    requires: [extension/brief]
+    uses:
+      - ref: extension/brief
+        tools: [inspect_brief, update_brief_requirements, update_brief, review_brief]
   agent/brief-eval:
     path: agents/brief-eval.yaml
     default_enabled: false
 bindings:
   agent/brief-eval:
-    extensions: [extension/brief]
+    extensions: [{ref: extension/brief}]
     model: {input: eval_model}
 inputs:
   eval_model:
-    type: model
-    from: [user.native, workdir.native]
-    description: Existing host model profile to use for the evaluation.
-  daily_agent:
-    type: agent
-    description: Agent selected by the user for the optional daily setup.
-groups:
-  group/daily:
-    members: [shortcut/brief]
-    attach:
-      - target: {input: daily_agent}
-        extensions: [extension/brief]
+    type: host_ref
+    kind: model
+    description: Existing host model profile for the optional evaluation agent.
+# Brief's internal adapter registry. The host only loads the component above.
 x-brief-integration:
-  status: author-preview
-  # What the released iCode runs: its loader imports this file from
-  # <config_dir>/extensions/brief/ and takes the module's `extension`. That entry
-  # registers the tools listed in tools/brief.yaml and, in its own code, the
-  # user-input capture, the brief_tools context, the tool and model hooks and the
-  # runtime, each with the maintenance trigger the point files do not describe.
-  loaded_entry: __init__.py
-  # First layer: one folder and one YAML file per extension point, relative to
-  # this plugin root. Each file names the adapter function that point calls. The
-  # manifest-driven entry (scripts/brief) reads them and registers what they
-  # name; loaded_entry imports it, so a malformed file fails the load, but takes
-  # only its tools. They are Brief extension-point definitions, not iCode native
-  # hook or model files: none is declared as a hook/ or model/ component.
   extension_points:
     tools: tools/brief.yaml
     hooks: hooks/brief.yaml
@@ -65,5 +41,4 @@ x-brief-integration:
     runtime: runtime/brief.yaml
     model: model/brief.yaml
     ui: ui/brief.yaml
-  # Points iCode has no public seam for yet; each file says what the host must wire.
   requires_host_wiring: [runtime, ui]

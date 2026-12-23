@@ -14,6 +14,8 @@ import yaml
 from plugins.brief.scripts import brief as manifest_entry
 
 from chrys.extensions import ModelReply, ModelRequest, ObservedResult, UserInput
+from chrys.service.plugins.managed_extensions import observer_events
+from chrys.service.plugins.sources import fetch_source
 
 _ROOT = Path(__file__).resolve().parents[1]
 _TOOLS = ["inspect_brief", "update_brief_requirements", "update_brief", "review_brief"]
@@ -54,11 +56,28 @@ def test_both_entries_register_the_tools_the_manifest_exports():
     ]
 
 
-def test_manifest_names_the_entry_icode_loads():
-    integration = _manifest()["x-brief-integration"]
-
-    assert integration["loaded_entry"] == "__init__.py"
-    assert (_ROOT / integration["loaded_entry"]).samefile(loaded_entry.__file__)
+def test_managed_package_matches_the_shared_entry():
+    manifest = fetch_source(str(_ROOT)).manifest
+    assert manifest.plugin_id == "icode/brief"
+    assert not manifest.diagnostics
+    component = manifest.components["extension/brief"]
+    assert (_ROOT / component.path).samefile(loaded_entry.__file__)
+    assert component.raw["uses_model"] is True
+    extension = loaded_entry.extension
+    assert component.exports == {
+        "tools": _TOOLS,
+        "contexts": [ctx.name for ctx in extension.contexts],
+        "after_tool_hooks": [hook.name for hook in extension.after_tool_hooks],
+        "observers": observer_events(extension.observers),
+        "runtime": extension.runtime_factory.scope,
+    }
+    assert list(manifest.default_enabled_roots()) == ["shortcut/brief"]
+    assert manifest.components["shortcut/brief"].raw["uses"] == [{"ref": "extension/brief", "tools": _TOOLS}]
+    assert manifest.bindings["agent/brief-eval"] == {
+        "extensions": [{"ref": "extension/brief"}],
+        "model": {"input": "eval_model"},
+    }
+    assert manifest.inputs["eval_model"].kind == "model"
 
 
 def test_manifest_driven_entry_lacks_the_points_only_the_loaded_entry_registers():
