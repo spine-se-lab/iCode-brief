@@ -11,8 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from ..briefing.failures import COMPLETION_REVIEW, failed_check_reviews
-from ..claims.coverage import inspection_candidates
-from ..claims.models import WEAK_COVERAGE_LEVELS, evidence_id, statement_excerpt
+from ..claims.models import evidence_id
 from ..evidence.actions import _looks_like_test_source
 from ..evidence.observation import ToolObservation, record_observation
 from ..persistence.session_store import SessionStore
@@ -37,6 +36,7 @@ INSPECT_IDS = (
     "linked Claims; a C ID shows the Claim and its Evidence; an E ID shows the recorded command and output."
 )
 _CONTRACT_POLICY_VERSION = 5
+_REVIEW_VERSION = 5
 # A failed automatic attempt holds off the next one: one minute, doubling to a quarter of an hour.
 _RETRY_BASE_SECONDS = 60
 _RETRY_MAX_SECONDS = 900
@@ -95,10 +95,10 @@ def _regressions(previous: dict, current: dict, evidence) -> list[dict]:
     """Requirements the last Brief showed as met that no longer are, grouped by the change after their support.
 
     The cause is the latest change after the cited support that touched one of its files, else the
-    latest change after it. The remedy names the test files the cited runs ran.
+    latest change after it.
     """
     records = {evidence_id(item.sequence): item for item in evidence}
-    groups: dict[tuple, dict] = {}
+    groups: dict[int, dict] = {}
     for identity, now in current.items():
         before = previous.get(identity)
         if not before or before.get("state") != "met" or now["state"] == "met":
@@ -108,10 +108,7 @@ def _regressions(previous: dict, current: dict, evidence) -> list[dict]:
         files = {path for item in cited for path in item.files}
         changes = [item for item in evidence if item.sequence > since and item.kind == "change"]
         cause = next((item for item in reversed(changes) if files & set(item.files)), changes[-1] if changes else None)
-        tests = sorted({path for item in cited if item.kind == "test" for path in item.files})
-        group = groups.setdefault(
-            (cause.sequence if cause else 0, tuple(tests)), {"ids": [], "was": set(), "cause": cause, "tests": tests}
-        )
+        group = groups.setdefault(cause.sequence if cause else 0, {"ids": [], "was": set(), "cause": cause})
         group["ids"].append(identity)
         group["was"].update(before.get("refs", []))
     return sorted(groups.values(), key=lambda group: -len(group["ids"]))
@@ -122,7 +119,7 @@ def _listed(ids: list[str], limit: int = 12) -> str:
 
 
 def _change_notice(groups: list[dict], *, review_only: bool = False) -> str:
-    """Say once, per cause, which requirements lost their support and the one check that restores them."""
+    """Group requirements that lost their support for the same reason."""
     lines = []
     for group in groups[:3]:
         cause = group["cause"]
@@ -135,14 +132,9 @@ def _change_notice(groups: list[dict], *, review_only: bool = False) -> str:
         ids = _listed(group["ids"])
         refs = ", ".join(sorted(group["was"])[:3])
         if review_only:
-            line = f"Evidence changed since the last review for {ids}. Recheck {refs} after {why}."
+            line = f"Evidence changed since the last review for {ids}. Recheck {refs} after {why}. Previous support expired for {ids}."
         else:
             line = f"Changed since the last Brief: {ids} were met (on {refs}) and now need a fresh check after {why}."
-        if group["tests"]:
-            line += (
-                f" One run of {', '.join(group['tests'][:3])} that prints each test name can re-establish them"
-                " together; then call update_brief() once."
-            )
         lines.append(line)
     return "\n".join(lines) + "\n\n" if lines else ""
 
@@ -263,7 +255,7 @@ class BriefGate:
         """Reproject restored outboxes after budget or Claim format changes; no model call."""
         latest = self.latest_brief()
         if latest and (
-            latest.get("claim_projection_version") != 19
+            latest.get("claim_projection_version") != 20
             or latest.get("auto_update_requirement_status", True) != self.auto_update_requirement_status
             or latest.get("brief_budget_chars") != self.brief_budget_chars
             or latest.get("requirement_excerpt_chars", 80) != self.requirement_excerpt_chars
@@ -299,33 +291,6 @@ class BriefGate:
             shown.update(latest.get("inspect_group") or {})
         # A restored outbox can reach the first request before lazy core loading.
         self.store.save(self.state()[STATE])
-
-    def _inspection_action(self) -> dict:
-        # A session whose first input was a command has no saved state yet.
-        delivery = (self.state().get(STATE) or {}).get("delivery", {})
-        request = delivery.get("inspection_request")
-        if not request or request.get("confirmed"):
-            return {}
-        refs = request["refs"]
-        return {
-            "next_action": {"tool": "inspect_brief", "refs": refs},
-            "next_check": f"Call inspect_brief({dump(refs)}) alone now. Wait for the result before choosing any other tool. Reuse matching evidence and check only missing conditions.",
-        }
-
-    def _redirect_once(self, *, review: bool = False) -> dict | None:
-        if not self.standalone or not (action := self._inspection_action()):
-            return None
-        request = self.state()[STATE]["delivery"]["inspection_request"]
-        if request.get("redirected"):
-            return None
-        request["redirected"] = True
-        if review:
-            request["resume_review"] = True
-            action["next_check"] += (
-                " This was not a review. After inspection, call review_brief() again before finishing."
-            )
-        self.store.save(self.state()[STATE])
-        return {"outcome": "needs_inspect", "advisory_only": True, **action}
 
     def confirm_inspection(self, refs: list[str]) -> None:
         """A matched, complete result can guide the next model request, never a sibling call."""
@@ -389,128 +354,12 @@ class BriefGate:
 
         delivery = self.state()[STATE].setdefault("delivery", {})
         snapshot = session.current_claims()
-        shown = delivery.get("shown_inspect_gaps", {})
-        notice = ""
-        gap = None
-        best = None
+        # A review can be completed directly. Inspection is available on demand.
+        delivery.pop("inspection_request", None)
         evidence = session.evidence.snapshot()
-        claims = {claim.id: claim for claim in snapshot.claims}
-        requirements = requirement_entries(session.goals.snapshot())
-        states = _shown_states(snapshot, requirements)
+        states = _shown_states(snapshot, requirement_entries(session.goals.snapshot()))
         regressions = _regressions(delivery.get("shown_status", {}), states, evidence)
-        gaps: dict[str, tuple[list[str], list]] = {}
-        conditions = self._conditions(session) if self.standalone else {}
-        repeats = self._repeat_actions(conditions)
-        repeated = []
-        for identity, content in requirements:
-            coverage = snapshot.state.requirement_coverage.get(identity)
-            status = snapshot.state.requirement_status.get(identity)
-            if (
-                not coverage
-                or coverage.assessed == "met"
-                or not (
-                    coverage.expired_ids or status or (coverage.claim_ids and coverage.level in WEAK_COVERAGE_LEVELS)
-                )
-            ):
-                continue
-            if identity in repeats and status and status.diagnosis:
-                repeated.append(identity)
-                continue
-            candidates = inspection_candidates(content, status, evidence)
-            expired = bool((status and status.expired) or (coverage.expired_ids and not coverage.assessed))
-            linked = [cid for cid in coverage.claim_ids if not expired or (cid in claims and claims[cid].evidence_refs)]
-            refs = [identity, *linked[-1:], *(evidence_id(item.sequence) for item in candidates[:1])]
-            signature = [
-                content,
-                list(coverage.claim_ids),
-                list(coverage.expired_ids),
-                coverage.assessed,
-                status.check if status else "",
-                conditions.get(identity),
-                refs,
-            ]
-            gaps[identity] = (refs, signature)
-            if shown.get(identity) == signature and not (
-                self.standalone
-                and delivery.get("inspection_request", {}).get("signature") == signature
-                and not delivery["inspection_request"].get("confirmed")
-            ):
-                continue
-            priority = (
-                expired,
-                bool(candidates),
-                bool(status and status.check),
-                candidates[0].sequence if candidates else 0,
-            )
-            if best is not None and priority <= best:
-                continue
-            best = priority
-            reason = "Previous support expired" if expired else "Evidence is incomplete"
-            condition = statement_excerpt(" ".join((status.check if status and status.check else content).split()), 144)
-            support = f"Compare {refs[-1]} first." if candidates else "Check what needs fresh evidence."
-            if expired and not candidates:
-                support = (
-                    "Run the smallest current test for this requirement."
-                    if not status or status.about == "behaviour"
-                    else "Check the current repository state."
-                )
-            notice = (
-                f"{reason} for {identity}. Next, call inspect_brief({dump(refs)}) alone. Wait for its result before choosing any other tool. "
-                f"{support} Reuse matching results or verify only the gap, then call update_brief().\n"
-                f"Condition to verify: {condition}\n\n"
-            )
-            gap = [identity, signature]
-        group: dict[str, list] = {}
-        if gap:
-            # Requirements that lost support to the same change, or rest on the same Claim, share one
-            # inspection and one fresh check instead of being walked one at a time.
-            identity, refs = gap[0], gaps[gap[0]][0]
-            same = next((g["ids"] for g in regressions if identity in g["ids"]), [])
-            claim = refs[1] if len(refs) > 1 and refs[1].startswith("C-") else None
-            members = [
-                other
-                for other, (other_refs, _) in gaps.items()
-                if other != identity
-                and not any(
-                    key in conditions and snapshot.state.requirement_status[key].diagnosis for key in (identity, other)
-                )
-                and (other in same or (claim is not None and len(other_refs) > 1 and other_refs[1] == claim))
-            ][:20]
-            group = {other: gaps[other][1] for other in members}
-            if members:
-                first, rest = notice.split("\n", 1)
-                notice = (
-                    f"{first}\nThe same gap applies to {_listed(members)}: inspecting {identity} once and one fresh"
-                    f" check cover all of them.\n{rest}"
-                )
-        notice = _change_notice(regressions, review_only=not self.auto_update_requirement_status) + notice
-        if self.standalone:
-            rejected = sorted(
-                {r["key"] for r in snapshot.state.maintenance_rejections if not r.get("resolved_revision")}
-            )
-            if not rejected:
-                delivery.pop("inspected_maintenance", None)
-            if not gap and repeated:
-                identity = repeated[0]
-                row = snapshot.state.requirement_status[identity]
-                notice = f"{identity}: {repeats[identity]} {row.guidance}\n\n" + notice
-            if not gap and rejected and not repeated:
-                gap = ["maintenance", [rejected, ["maintenance"]]]
-                notice = 'Maintenance has unresolved operations. Call inspect_brief(["maintenance"]) alone before closing.\n\n'
-            if gap:
-                signature = gap[1]
-                if delivery.get("inspection_request", {}).get("signature") != signature:
-                    delivery["inspection_request"] = {"refs": signature[-1], "signature": signature, "group": group}
-                    if gap[0] in conditions and snapshot.state.requirement_status[gap[0]].diagnosis:
-                        delivery["inspection_request"]["condition"] = conditions[gap[0]]
-                    if gap[0] == "maintenance" and delivery.get("inspected_maintenance") == signature:
-                        delivery["inspection_request"]["confirmed"] = True
-                if action := self._inspection_action():
-                    notice = "Next action " + dump(action["next_action"]) + "\n" + notice
-                else:
-                    notice = "Maintenance is still unresolved. Review the rejected operations before closing.\n\n"
-            else:
-                delivery.pop("inspection_request", None)
+        notice = _change_notice(regressions, review_only=not self.auto_update_requirement_status)
         if (
             not notice
             and self.auto_update_requirement_status
@@ -528,8 +377,6 @@ class BriefGate:
         if assessment_notice:
             # The injected Brief and the review result must agree on the next tool.
             notice = assessment_notice + "\n\n"
-            gap, group = None, {}
-            delivery.pop("inspection_request", None)
         body, original_chars, actions = delivery_body(
             session,
             self.brief_budget_chars - len(notice) if self.brief_budget_chars else None,
@@ -547,8 +394,7 @@ class BriefGate:
         if (
             previous.get("body") == body
             and previous.get("attention_ids") == attention
-            and previous.get("inspect_gap") == gap
-            and previous.get("claim_projection_version") == 19
+            and previous.get("claim_projection_version") == 20
             and previous.get("auto_update_requirement_status", True) == self.auto_update_requirement_status
             and previous.get("brief_budget_chars") == self.brief_budget_chars
             and previous.get("requirement_excerpt_chars", 80) == self.requirement_excerpt_chars
@@ -560,11 +406,9 @@ class BriefGate:
         delivery["shown_status"] = states
         delivery["latest"] = {
             "sequence": sequence,
-            "inspect_gap": gap,
-            "inspect_group": group,
             "revision": session.claims.snapshot().state.revision,
             "body": body,
-            "claim_projection_version": 19,
+            "claim_projection_version": 20,
             "auto_update_requirement_status": self.auto_update_requirement_status,
             "brief_budget_chars": self.brief_budget_chars,
             "requirement_excerpt_chars": self.requirement_excerpt_chars,
@@ -612,13 +456,25 @@ class BriefGate:
             if rest or not sections:
                 sections.append(await session.inspect(rest))
                 searches = session.last_searches
+            if searches:
+                # Ranked matches are a sample. Report open counts from the entire Brief.
+                entries = tuple(requirement_entries(session.goals.snapshot()))
+                if entries:
+                    markers = session.open_markers()
+                    summary = []
+                    for prefix, label in (("R", "requirements"), ("K", "constraints")):
+                        ids = [key for key, _ in entries if key.startswith(prefix)]
+                        if ids:
+                            remaining = [key for key in ids if key in markers]
+                            detail = f" ({_listed(remaining)})" if remaining else ""
+                            summary.append(f"Open {label}: {len(remaining)}/{len(ids)}{detail}")
+                    sections.insert(0, "\n".join(summary))
+                else:
+                    sections.insert(0, "No requirements or constraints recorded yet.")
             result = "\n\n".join(sections)
-            request = self.state()[STATE].get("delivery", {}).get("inspection_request", {})
             for identity, instruction in self._repeat_actions(self._conditions(session)).items():
                 if identity in refs:
                     result = f"{identity}: {instruction}\n" + result
-            if request.get("resume_review") and request["refs"][0] in refs:
-                result += "\n\nThe previous review was interrupted. Call review_brief() again as your next tool, alone. It will refresh the ledger before deciding what still needs verification."
             # One row per lookup: when it came and what kind it was.
             evidence = session.evidence.snapshot()
             self.state()[STATE]["inspections"] = [
@@ -812,8 +668,6 @@ class BriefGate:
     async def update_brief(self) -> dict[str, Any]:
         async with self.lock:
             session = await self.ready()
-            if redirect := self._redirect_once():
-                return redirect
             result = await self._update_brief(session, flush_pending=True)
             if (
                 self.auto_update_requirement_status
@@ -875,19 +729,8 @@ class BriefGate:
                 "filter, including every loop iteration. Skip covered tests. A different condition needs new evidence."
             )
         if expired or pending:
-            gap = (self.pending_brief() or {}).get("inspect_gap")
-            candidates = expired or [key for group in pending.values() for key in group]
-            target = gap[0] if gap and gap[0] in candidates else candidates[0]
-            plan["next_check"] = (
-                f"Inspect current links with inspect_brief({dump([target])}) alone first. "
-                "Resolve all remaining groups, including partial and unverified after expiry clears. "
-                "For shared_checks, inspect the common output once. If names are missing, run the relevant files "
-                "together with names visible, before trying individual filters. Run tests separately from writes or Git commits. "
-                "Use a separate read-only command to verify repository state. Update and review again after new evidence. "
-                "If blocked, report each remaining ID and reason."
-            )
-        elif any(not row.get("resolved_revision") for row in state.maintenance_rejections):
-            plan["next_check"] = "Resolve the pending maintenance operations before closing. Reuse passing tests."
+            steps = [f"{key}: {row.guidance}" for key, row in state.requirement_status.items() if row.guidance]
+            plan["next_check"] = steps[0] if steps else "Compare the current work with the outstanding requirements."
         elif names:
             plan["next_check"] = "No outstanding requirement checks. Do not rerun passing subsets."
         if actions and not expired:
@@ -895,8 +738,6 @@ class BriefGate:
             plan["next_check"] = f"{focus}: " + repeats.get(focus, "") + " " + actions[focus]["next"]
         if state.pending_status_checks:
             plan["next_check"] = "Evidence changed since the last review. Call review_brief() to reassess it."
-        if self.standalone:
-            plan.update(self._inspection_action())
         return plan
 
     async def _recheck_inspected(self, session: BriefSession, result: dict) -> None:
@@ -932,15 +773,15 @@ class BriefGate:
     async def review_brief(self) -> dict[str, Any]:
         """Refresh an existing Brief, then offer a ledger-based advisory review."""
         async with self.lock:
-            if redirect := self._redirect_once(review=True):
-                return redirect
             existing = self.latest_brief()
             bootstrap = False
             if self.standalone and not existing:
                 session = await self.ready()
                 await self.flush_observations(session)
-                bootstrap = self.maintenance_decision(session).trigger or bool(
-                    self.state()[STATE].get("retry_through_seq")
+                bootstrap = (
+                    any(row.kind == "change" and row.outcome == "ok" for row in session.evidence.snapshot())
+                    or self.maintenance_decision(session).trigger
+                    or bool(self.state()[STATE].get("retry_through_seq"))
                 )
             if not bootstrap and (not existing or not existing.get("body", "").strip()):
                 return {
@@ -953,58 +794,65 @@ class BriefGate:
             try:
                 outcome = await self._update_brief(session, flush_pending=True)
             except Exception as exc:
-                # Cancellation still propagates. Do not present a saved old Brief as fresh.
-                return {
-                    "outcome": "review_incomplete",
-                    "advisory_only": True,
+                # Only review a current task with all tool results recorded. Claim
+                # maintenance may fail independently of these inputs.
+                if (
+                    self.requirements_missing(session)
+                    or self.requirements_outdated(session)
+                    or self.state()[STATE].get("pending")
+                ):
+                    return {
+                        "outcome": "review_incomplete",
+                        "advisory_only": True,
+                        "maintenance_error": type(exc).__name__,
+                        "reminder": "Current requirements or tool results are unavailable for review.",
+                    }
+                evidence = session.evidence.snapshot()
+                outcome = {
                     "maintenance_error": type(exc).__name__,
-                    "reminder": "Brief maintenance failed; no fresh review was generated. "
-                    "Check maintenance diagnostics and retry, or report that final review remains unverified.",
+                    "latest_evidence_seq": max((item.sequence for item in evidence), default=0),
+                    "failure_review": failed_check_reviews(session.claims.snapshot(), evidence),
                 }
             error = outcome["maintenance_error"]
+            # A failed Claim refresh cannot supply a closing pass, but the review
+            # can still use the current contract and recorded file changes.
             if error and error != "partial_delta":
-                return {
-                    "outcome": "review_incomplete",
-                    "advisory_only": True,
-                    "maintenance_error": error,
-                    "reminder": "Brief maintenance did not commit a fresh Brief; the saved Brief may be outdated. "
-                    "Retry maintenance or report that final review remains unverified.",
-                }
-            closing, ran = await self._closing_review(session)
-            if ran and "error" not in closing:
-                error = session.maintenance_status().error
+                count = len(session.closing_focus())
+                closing, ran = {"open_before": count, "open_after": count, "error": error}, False
+            else:
+                closing, ran = await self._closing_review(session)
+                if ran and "error" not in closing:
+                    error = session.maintenance_status().error
+            if not self.latest_brief():
+                self.queue_brief(session)
             if session.claims.apply_pending_status_checks():
                 self.queue_brief(session)
-                self.state()[STATE].pop("last_open", None)
-            # Each requirement still marked and without a standing status is assessed from its cited
-            # evidence and the status recorded in the ledger; where it does not hold, the earlier
-            # marker stays. The others keep the status, reason and check the ledger already holds.
-            # A confirmed inspection may reopen its one target once, even on the same snapshot.
-            # A failed assessment call assessed nothing, so this review is no round of the review
-            # loop: it records neither this ledger state as assessed nor what it left open, and it
-            # keeps a confirmed continuation. The next review asks again and is the one compared
-            # with the review before.
+                # Invalidate reuse but keep the last successful gaps for comparison
+                # if reassessment fails and is retried.
+                self.state()[STATE].get("last_open", {}).pop("assessed_at", None)
+            # Cache a successful review of the same snapshot. Inspection alone does not change the work.
             assessment_error = ""
             seen = outcome["latest_evidence_seq"]
             assessed_at = [session.claims.snapshot().state.revision, seen]
-            previous = self.state()[STATE].get("last_open")
+            saved = self.state()[STATE]
+            previous = saved.get("last_open")
             explanations: dict[str, str] = {}
             checks: dict[str, str] = {}
-            resume = self.state()[STATE].get("resume_review")
-            if (
-                resume
-                and previous is not None
-                and previous.get("assessed_at") == assessed_at
-                and resume in session.assessment_focus()
-            ):
-                accepted, explanations, checks = await session.assess_requirements(recheck=frozenset({resume}))
-                assessment_error = session.assessment_error
-                if accepted:
-                    self.queue_brief(session)
-            elif previous is not None and previous.get("assessed_at") == assessed_at:
+            criteria_changed = saved.get("reviews") and saved.get("review_version") != _REVIEW_VERSION
+            if criteria_changed:
+                previous = None
+            # A coverage rule may hide a marker in automatic mode, but only a
+            # current model verdict can satisfy an explicit review.
+            refresh_all = criteria_changed or seen > session.claims.snapshot().state.processed_evidence_seq
+            recheck = frozenset(
+                key
+                for key, _ in requirement_entries(session.goals.snapshot())
+                if refresh_all or session.needs_assessment(key)
+            )
+            if previous is not None and previous.get("assessed_at") == assessed_at:
                 explanations, checks = previous["explanations"], previous["checks"]
-            elif session.assessment_focus():
-                accepted, explanations, checks = await session.assess_requirements()
+            elif recheck or session.assessment_focus():
+                accepted, explanations, checks = await session.assess_requirements(recheck=recheck)
                 assessment_error = session.assessment_error
                 if accepted:
                     self.queue_brief(session)  # the final Brief shows the assessed statuses
@@ -1022,7 +870,8 @@ class BriefGate:
                 and (previous["evidence_seq"] < seen or previous["unchanged"])
             )
             if not assessment_error:
-                self.state()[STATE]["last_open"] = {
+                saved["review_version"] = _REVIEW_VERSION
+                saved["last_open"] = {
                     "open": still_open,
                     "conditions": conditions,
                     "explanations": explanations,
@@ -1045,20 +894,13 @@ class BriefGate:
             requirement_statuses: dict[str, list[str]] = {"met": [], "partial": [], "unverified": [], "by_rule": []}
             for identity, _ in requirement_entries(session.goals.snapshot()):
                 row = coverage.get(identity)
-                requirement_statuses[(row.assessed if row else "") or "by_rule"].append(identity)
+                status = (row.assessed if row else "") or "by_rule"
+                if status == "met" and assessment_error and identity in session.failed_assessment_ids:
+                    status = "unverified"
+                requirement_statuses[status].append(identity)
             assessment = {status: len(ids) for status, ids in requirement_statuses.items()}
             state = session.claims.snapshot().state
             pending_steps = sum(item.sequence > state.processed_evidence_seq for item in session.evidence.snapshot())
-            if (
-                error == "partial_delta"
-                and not pending_steps
-                and not closing.get("error")
-                and await session.claims.resolve_obsolete_deactivations()
-            ):
-                state = session.claims.snapshot().state
-                error = session.maintenance_status().error
-                self.queue_brief(session)
-            saved = self.state()[STATE]
             reviews = saved.get("reviews", [])
             last = reviews[-1] if reviews else {}
             first = not saved.get("guidance_shown")
@@ -1073,7 +915,7 @@ class BriefGate:
                 retry = (
                     "Report the affected IDs as not reassessed and stop retrying this unchanged review."
                     if repeated_failure
-                    else "Call review_brief() once more now, before inspecting or running any tests."
+                    else "Call review_brief() once more with the same input."
                 )
                 notice = f"Requirement assessment call failed ({assessment_error}) for {_listed(failed_ids)}. {retry}"
                 self.queue_brief(session, assessment_notice=notice)
@@ -1084,7 +926,7 @@ class BriefGate:
                 saved.pop("resume_review", None)
                 if last.get("assessment_error"):
                     self.queue_brief(session)
-                open_items = session.open_items(explanations, checks, unchanged=unchanged, repeat=not first)
+                open_items = session.open_items(explanations, checks, unchanged=unchanged)
             latest = self.latest_brief()
             failures = outcome["failure_review"]
             # One row per review call: when it came, and what the closing pass left for the agent.
@@ -1144,6 +986,20 @@ class BriefGate:
                     **({} if repeated_failure else {"next_action": {"tool": "review_brief"}}),
                     "reminder": notice,
                 }
+            plan = await self._verification_plan(session)
+            # Maintenance diagnostics and historical failures do not create work for a finished review.
+            if not still_open:
+                return {
+                    **summary,
+                    **{key: plan[key] for key in ("passed_checks", "reuse") if key in plan},
+                    "outcome": "review_ready",
+                    "priority_checks": [],
+                    "review_items": [],
+                    "review_guidance": REVIEW_GUIDANCE,
+                    "next_check": "No outstanding requirements. Review again only if the work or requirements change.",
+                    "reminder": "Reuse current results. Do not repeat checks on unchanged work.",
+                    "failure_review_guidance": "",
+                }
             priority = list(session.review_checks())
             if failures and len(priority) < 5:
                 refs = ", ".join(item["evidence_id"] for item in failures[:3])
@@ -1155,7 +1011,6 @@ class BriefGate:
             # Avoid a second unbounded list of generic urgent items behind the focus list.
             review_items = [] if priority else list(session.final_review())[:5]
 
-            plan = await self._verification_plan(session)
             if unchanged and self.standalone and plan.get("no_progress"):
                 # Do not rearm the same inspection in either the return or the next injected Brief.
                 if plan.get("next_action", {}).get("refs", [""])[0] in plan["no_progress"]:
@@ -1166,18 +1021,16 @@ class BriefGate:
                     "Otherwise report the unresolved IDs and stop."
                 )
                 priority = []
+            if open_items and open_items["groups"] and not plan.get("no_progress"):
+                first_gap = open_items["groups"][0]
+                plan["next_check"] = f"{_listed(first_gap['items'])}: {first_gap['check']}"
             open_description = (
                 "what the Brief still marks ! or ?"
                 if self.auto_update_requirement_status
                 else "what is still open (! or ?)"
             )
             return {
-                "outcome": "review_incomplete"
-                if error
-                or pending_steps
-                or closing.get("error")
-                or any(not row.get("resolved_revision") for row in state.maintenance_rejections)
-                else "review_ready",
+                "outcome": "review_ready",
                 **summary,
                 "priority_checks": priority,
                 "review_items": review_items,
@@ -1187,37 +1040,10 @@ class BriefGate:
                 if unchanged and self.standalone and plan.get("no_progress")
                 else (
                     (
-                        "Closing review failed. Check closing_maintenance.error before completion. "
-                        if closing.get("error")
-                        else ""
-                    )
-                    + (
-                        "Maintenance is partial; accepted updates were saved, but rejected operations remain unverified. "
-                        if error
-                        else ""
-                    )
-                    + (
-                        f"{pending_steps} evidence observations remain unprocessed; this review is incomplete. "
-                        if pending_steps
-                        else ""
-                    )
-                    + (
                         (
-                            "Start with priority_checks: these are recorded comparison limits, not established defects. "
-                            "Inspect other linked Claims and original Evidence; check each condition if still unverified, "
-                            "or cite the supporting result. "
-                            f"open_items lists {open_description} after a closing maintenance pass, each with why and the check to run; "
-                            "run each check on the final code and call review once more, or name the ID and why its check cannot be run in the final answer; "
-                            "when open_items says the same items were open at your previous review, do not call review again. "
-                            'Use inspect_brief(["contract_review"]) only if you need the full requirement/claim comparison records. '
-                            "Before committing/submitting the patch or reporting completion, inspect the listed IDs "
-                            "against the latest Brief; check concrete failures and unverified public behavior within the remaining budget. "
-                            "Derive expected results from the original requirements and repository contract, not the implementation. "
-                            "Check affected paths after the latest edit; a passing self-written test covers only its exercised case. "
-                            "For each priority check, cite the same-condition Evidence and contract basis or explicitly report it unverified. Receiving this review, committing, or replacing a Claim does not resolve it. Fix confirmed problems or state what remains unresolved. Weak coverage is not proof of a defect, "
-                            "and an empty review list is not proof of completion. This advisory review does not block submission. "
-                            "For an unclear priority check, pass its R-ID and linked C-ID together to inspect_brief; "
-                            "open a linked E-ID if the input or output matters." + " " + INSPECT_IDS
+                            f"open_items lists {open_description}. Read why for the gap and check for the next step. "
+                            "Address unfinished work or explain what remains unclear. Review again only after relevant changes. "
+                            "This advisory review does not block submission. " + INSPECT_IDS
                         )
                         if first
                         else (
@@ -1225,11 +1051,6 @@ class BriefGate:
                             "code, or report them as unverified with the reason. Pass any R, K, C or E ID to "
                             "inspect_brief for its records. This advisory review does not block submission."
                         )
-                    )
-                    + (
-                        ' Use inspect_brief(["maintenance"]) for unresolved rejected updates.'
-                        if error == "partial_delta"
-                        else ""
                     )
                     + (
                         " Checks that failed earlier are in failure_evidence_ids: pass an E-ID to "

@@ -133,7 +133,9 @@ class BriefTurnProvider(ContextProvider):
             self.information.check_origin(self.origin())
             async with asyncio.timeout(240):
                 outcome = await self.information.gate.finish_turn()
-                if outcome and outcome["maintenance_error"]:
+                if outcome and outcome["maintenance_error"] == "partial_delta":
+                    logger.warning("Brief turn-end maintenance rejected some Claim updates")
+                elif outcome and outcome["maintenance_error"]:
                     logger.warning("Brief turn-end maintenance did not commit; pending evidence retained")
         except Exception as exc:
             logger.warning("Brief turn-end maintenance failed (%s)", type(exc).__name__)

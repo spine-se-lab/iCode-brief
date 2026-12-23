@@ -46,17 +46,8 @@ class RecordedModel:
         if title == "RequirementCheck":
             return ModelReply('{"checks":[]}')
         assert title == "BriefRequirementAssessment"
-        # Repeat the old citation even after an edit. The ledger must independently reject it.
-        row = {
-            "id": "R1",
-            "about": "behaviour",
-            "scope_gap": "",
-            "gap_blocks": False,
-            "status": "met",
-            "why": "test_total passed",
-            "check": "",
-            "evidence_refs": ["E-001"],
-        }
+        # Repeat the old citation even after an edit. Only the link should be dropped.
+        row = verdict("R1", "met", ["C-001"])
         return ModelReply(json.dumps({"assessments": [row]}))
 
 
@@ -101,17 +92,15 @@ def with_every_requirement(reply, seen):
     return reply | {"requirement_coverage": [*rows, *extra]}
 
 
-def verdict(requirement, status, evidence, *, check="", about="behaviour"):
+def verdict(requirement, status, refs, *, check="", about="behaviour"):
     """One row of the assessment model's answer."""
     return {
         "id": requirement,
         "about": about,
-        "scope_gap": "",
-        "gap_blocks": False,
         "status": status,
         "why": f"{requirement} is {status}",
         "check": check,
-        "evidence_refs": list(evidence),
+        "refs": list(refs),
     }
 
 

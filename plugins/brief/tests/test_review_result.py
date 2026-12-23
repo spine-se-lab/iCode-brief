@@ -26,8 +26,8 @@ def _model():
     return ScriptedModel(
         [delta(claims=claims, coverage={"R1": ["<new:0>"], "R2": ["<new:1>"], "R3": []})],
         [
-            verdict("R1", "met", ["E-001"]),
-            verdict("R2", "partial", ["E-002"], check=_EMPTY_CHECK),
+            verdict("R1", "met", ["C-001"]),
+            verdict("R2", "partial", ["C-002"], check=_EMPTY_CHECK),
             verdict("R3", "unverified", [], check=_NEGATIVE_CHECK),
         ],
     )
@@ -105,7 +105,7 @@ async def test_review_asks_again_only_for_what_new_evidence_reached(tmp_path):
             coverage={"R2": ["C-002", "<new:0>"]},
         )
     )
-    model.verdicts = [verdict("R2", "met", ["E-003"])]
+    model.verdicts = [verdict("R2", "met", ["C-003"])]
     await gate.update_brief()
     result = await review(gate)
 

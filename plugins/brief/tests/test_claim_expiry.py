@@ -20,7 +20,7 @@ from brief_testing import (
 )
 
 _MET = {"met": ["R1"], "partial": [], "unverified": [], "by_rule": []}
-_LAPSED = {"met": [], "partial": [], "unverified": [], "by_rule": ["R1"]}
+_RECHECKED = {"met": [], "partial": [], "unverified": ["R1"], "by_rule": []}
 _TEST_ONLY = ("test_total.py",)
 _WITH_SOURCE = ("total.py", "test_total.py")
 
@@ -30,7 +30,7 @@ def _row_id(value):
         return value
     if isinstance(value, tuple):
         return "test-scope" if value == _TEST_ONLY else "source-scope"
-    return "met" if value == _MET else "lapsed"
+    return "met" if value == _MET else "rechecked"
 
 
 async def _met_on_a_passing_run(root, scope, *, read_source=True):
@@ -41,7 +41,7 @@ async def _met_on_a_passing_run(root, scope, *, read_source=True):
                 claims=[claim("pytest test_total.py passed.", ["E-001", "E-002"], scope)], coverage={"R1": ["<new:0>"]}
             )
         ],
-        [verdict("R1", "met", ["E-002"])],
+        [verdict("R1", "met", ["C-001"])],
     )
     gate, session = await open_gate(root, model)
     await set_requirements(session, "Return the total.")
@@ -60,6 +60,8 @@ async def _met_on_a_passing_run(root, scope, *, read_source=True):
     await gate.automatic_brief()
     first = await review(gate)
     assert (first["requirement_statuses"], first["maintenance_error"]) == (_MET, "")
+    # A change that invalidates the prior assessment should elicit a fresh verdict.
+    model.verdicts = [verdict("R1", "unverified", [], check="Check the updated implementation.")]
     return gate, session, model
 
 
@@ -72,20 +74,20 @@ def _scope(session):
     ("scope", "edited", "expected"),
     [
         # The Claim names only its test file: any edit but one to another test file ends its support.
-        (_TEST_ONLY, "test_total.py", _LAPSED),
-        (_TEST_ONLY, "total.py", _LAPSED),
-        (_TEST_ONLY, "helpers.py", _LAPSED),
-        (_TEST_ONLY, "README.md", _LAPSED),
+        (_TEST_ONLY, "test_total.py", _RECHECKED),
+        (_TEST_ONLY, "total.py", _RECHECKED),
+        (_TEST_ONLY, "helpers.py", _RECHECKED),
+        (_TEST_ONLY, "README.md", _RECHECKED),
         (_TEST_ONLY, "test_other.py", _MET),
         # The Claim also names its source file: an edit to another source file is outside its scope.
         # The README lists this as a known limitation (changes to indirect dependencies), not as a goal.
-        (_WITH_SOURCE, "test_total.py", _LAPSED),
-        (_WITH_SOURCE, "total.py", _LAPSED),
+        (_WITH_SOURCE, "test_total.py", _RECHECKED),
+        (_WITH_SOURCE, "total.py", _RECHECKED),
         (_WITH_SOURCE, "helpers.py", _MET),
         (_WITH_SOURCE, "test_other.py", _MET),
         # Shared configuration and files that are no source code are in every scope.
-        (_WITH_SOURCE, "conftest.py", _LAPSED),
-        (_WITH_SOURCE, "README.md", _LAPSED),
+        (_WITH_SOURCE, "conftest.py", _RECHECKED),
+        (_WITH_SOURCE, "README.md", _RECHECKED),
     ],
     ids=_row_id,
 )
@@ -107,10 +109,10 @@ async def test_scope_naming_a_file_no_cited_record_shows_is_not_kept(tmp_path):
     await record_edit(session, "helpers.py", step=3)
     await gate.update_brief()
 
-    assert (await review(gate))["requirement_statuses"] == _LAPSED
+    assert (await review(gate))["requirement_statuses"] == _RECHECKED
 
 
-async def test_failed_run_linked_to_the_claim_ends_a_met_status(tmp_path):
+async def test_linked_failure_triggers_review_but_does_not_decide_its_outcome(tmp_path):
     gate, session, model = await _met_on_a_passing_run(tmp_path.resolve(), _TEST_ONLY)
 
     await record_run(session, step=3, passed=False)
@@ -120,14 +122,14 @@ async def test_failed_run_linked_to_the_claim_ends_a_met_status(tmp_path):
             coverage={"R1": ["C-001"]},
         )
     )
+    model.verdicts = [verdict("R1", "met", ["C-001"])]
     await gate.update_brief()
     result = await review(gate)
 
-    # The assessment still answers met on the earlier pass; the later linked failure overrules it.
-    assert result["requirement_statuses"] == _LAPSED
+    assert len(model.asked) == 2
+    assert result["requirement_statuses"] == _MET
     assert result["failure_evidence_ids"] == ["E-003"]
-    (group,) = result["open_items"]["groups"]
-    assert (group["items"], group["marker"]) == (["R1"], "!")
+    assert not result["open_items"]
     assert (result["outcome"], result["maintenance_error"]) == ("review_ready", "")
 
 
@@ -144,7 +146,7 @@ async def test_passing_run_after_the_edit_restores_met(tmp_path):
     gate, session, model = await _met_on_a_passing_run(tmp_path.resolve(), _TEST_ONLY)
     await record_edit(session, "test_total.py", step=3)
     await gate.update_brief()
-    assert (await review(gate))["requirement_statuses"] == _LAPSED
+    assert (await review(gate))["requirement_statuses"] == _RECHECKED
     coverage = session.claims.snapshot().state.requirement_coverage["R1"]
     assert (coverage.claim_ids, coverage.expired_ids) == ((), ("C-001",))
 
@@ -155,7 +157,7 @@ async def test_passing_run_after_the_edit_restores_met(tmp_path):
             coverage={"R1": ["<new:0>"]},
         )
     )
-    model.verdicts = [verdict("R1", "met", ["E-004"])]
+    model.verdicts = [verdict("R1", "met", ["C-002"])]
     await gate.update_brief()
 
     assert (await review(gate))["requirement_statuses"] == _MET
@@ -163,7 +165,7 @@ async def test_passing_run_after_the_edit_restores_met(tmp_path):
     assert (coverage.claim_ids, coverage.expired_ids) == (("C-002",), ())
 
 
-async def test_met_on_the_run_before_the_edit_is_not_accepted(tmp_path):
+async def test_reassessment_discards_the_old_reference_but_keeps_the_verdict(tmp_path):
     gate, session, model = await _met_on_a_passing_run(tmp_path.resolve(), _TEST_ONLY)
     await record_edit(session, "test_total.py", step=3)
     await record_run(session, step=4)
@@ -175,5 +177,7 @@ async def test_met_on_the_run_before_the_edit_is_not_accepted(tmp_path):
     )
     await gate.update_brief()
 
-    # The assessment keeps citing E-002, the run made before the edit: the new Claim does not cite it.
-    assert (await review(gate))["requirement_statuses"] == _LAPSED
+    model.verdicts = [verdict("R1", "met", ["C-001"])]
+    assert (await review(gate))["requirement_statuses"] == _MET
+    assert len(model.asked) == 2
+    assert not session.current_claims().state.requirement_status["R1"].claim_ids

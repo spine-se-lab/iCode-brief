@@ -9,16 +9,16 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from weakref import WeakValueDictionary
 
-from ..context import capture_user_input
-from ..hooks.delivery import BriefDeliveryMiddleware
-from ..model import SelectedModel
-from ...implementation.gate.controller import STATE as STATE
-from ...implementation.gate.controller import BriefGate, GateError
-from ...implementation.provenance import dump
 from chrys.extensions import ToolContext, ToolError
 from chrys.foundation.models.invocations import InvocationOrigin
 from chrys.orchestration.invoker.origin import current_invocation_origin
 
+from ...implementation.gate.controller import STATE as STATE
+from ...implementation.gate.controller import BriefGate, GateError
+from ...implementation.provenance import dump
+from ..context import capture_user_input, lookup_refs
+from ..hooks.delivery import BriefDeliveryMiddleware
+from ..model import SelectedModel
 from .config import load_brief_options
 from .diagnostics import MaintenanceDiagnostics
 from .information import InformationInput
@@ -76,7 +76,7 @@ class ToolBrief:
         self.cwd = Path(cwd)
         self.closed = False
         self.attached = False
-        self.status_invocation: str | None = None
+        self.read_only_invocation: str | None = None
         self.capture: ContextProvider | None = None
         self._previous: ToolBrief | None = None
 
@@ -121,6 +121,11 @@ class ToolBrief:
                 self.gate, self.artifacts, self.model.profile, extension_id=extension_id
             )
             self.gate.bind()
+            # Older shortcuts could save an unprefixed lookup as project input.
+            # Filter only exact shortcut expansions, leaving the chat transcript intact.
+            saved = self.gate.state().get(STATE)
+            if saved and saved.get("user_inputs"):
+                saved["user_inputs"] = [row for row in saved["user_inputs"] if lookup_refs(row["text"]) is None]
         except BaseException:
             self.closed = True
             await self.model.aclose()

@@ -8,7 +8,7 @@ Brief 是一个 iCode 插件，为智能体维护一份**任务简报**，列明
 - **目标漂移**：执行过程逐渐偏离最初的要求，或遗漏部分约束。
 - **细节丢失**：压缩后的摘要可能缺少具体条件和验证结果，导致重复检查或误判进度。
 
-Brief 与上下文压缩是**互补关系**。压缩控制上下文的长度，Brief 维护任务要求、结论和依据，以减少上述问题。Brief 的记录独立于对话历史保存，不受压缩影响。压缩后，智能体仍可获得最新简报，并按编号查询已记录的证据。
+Brief 与上下文压缩是**互补关系**。压缩控制上下文的长度，Brief 维护任务要求、结论和依据，以减少上述问题。Brief 的记录独立于对话历史保存，不受压缩影响。压缩后，智能体仍可获得最新简报，并按编号或用自然语言查询已有记录。
 
 **安装：** 在 iCode 源码根目录执行以下命令，然后重启 iCode，在 `/agents tools` 的“扩展”下勾选 `brief` 并保存。
 
@@ -45,7 +45,7 @@ Copy-Item -Recurse -Force ".\plugins\brief" "$env:APPDATA\chrys\extensions\"
 1. **记录**：从用户原话中提取要求和约束，将读写文件、搜索和 Shell 命令的结果记录为证据。
 2. **整理**：由模型将证据归纳为结论，并关联到对应的要求。代码改动影响依据时，相关结论失效。
 3. **投递**：有新版简报时，在下一次请求模型前加入上下文。
-4. **查询与复核**：智能体按编号查询原始记录，完成前逐项复核要求，补充缺少的检查。
+4. **查询与复核**：智能体按需查询记录，在任务结束前逐项复核要求。
 
 完整流程见[工作原理](docs/how-it-works.md)。
 
@@ -55,18 +55,29 @@ Copy-Item -Recurse -Force ".\plugins\brief" "$env:APPDATA\chrys\extensions\"
 
 | 工具 | 用途 |
 | --- | --- |
-| `inspect_brief` | 查询要求、结论和证据 |
+| `inspect_brief` | 按编号、文件路径或自然语言问题查询记录 |
 | `update_brief_requirements` | 根据用户原话更新要求和约束 |
 | `update_brief` | 整理新证据，更新简报 |
-| `review_brief` | 逐项复核要求，列出未达标的条目和应执行的检查 |
+| `review_brief` | 逐项判断要求是否满足，说明还缺什么、哪些地方无法确认，并建议下一步 |
 
 ## 使用
 
-启用后无需改变任务描述方式，记录和更新自动进行。最后一次改动或检查之后，应由智能体调用 `review_brief()` 完成复核。智能体未主动复核时，可以在消息中提出要求。
+启用 Brief 后，照常描述任务即可。Brief 会自动记录进展。最后一次改动或检查后，可以请智能体调用 `review_brief()` 复核。
+
+复核时，模型对照你的原始要求和后续补充，结合当前代码与已有结论，沿实际调用路径判断每项要求是否满足。对于未完成或无法确认的部分，复核结果会给出原因和下一步建议。
 
 ### 快捷指令
 
-在 iCode 输入栏中使用 `/brief` 指令查看或更新简报：
+安装[快捷指令模板](#安装快捷指令模板)后，在 iCode 输入栏中用 `/brief` 直接提问。
+
+```text
+/brief 哪些需求还没完成？
+/brief 上次改动后，测试过空密码登录吗？
+```
+
+Brief 会先显示整个任务中还有多少要求和约束待确认，再列出与问题相关的记录。查询不会修改任务或发起新的复核。
+
+也可以保留 `check`，例如 `/brief check 哪些需求还没完成？`。
 
 | 指令 | 用途 |
 | --- | --- |
@@ -77,7 +88,9 @@ Copy-Item -Recurse -Force ".\plugins\brief" "$env:APPDATA\chrys\extensions\"
 | `/brief update brief` | 整理新证据并更新简报 |
 | `/brief update goal <变更内容>` | 更新任务要求 |
 
-首次使用前，将指令模板复制到 iCode 配置目录。
+#### 安装快捷指令模板
+
+将模板复制到 iCode 配置目录。升级 Brief 时，记得一并更新模板。
 
 macOS / Linux：
 
@@ -93,7 +106,7 @@ New-Item -ItemType Directory -Force "$env:APPDATA\chrys\shortcuts"
 Copy-Item "$env:APPDATA\chrys\extensions\brief\shortcuts\brief.md" "$env:APPDATA\chrys\shortcuts\"
 ```
 
-输入指令后按 Enter 展开模板，再按一次 Enter 发送。请勿修改模板正文，否则插件无法识别状态查询。
+输入指令后按 Enter 展开模板，再按一次 Enter 发送。请保留模板正文，以便 Brief 识别查询。
 
 ### 交互界面（需要打补丁）
 

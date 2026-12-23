@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""A test run whose command status does not show the tests' result never settles a requirement as met."""
+"""Test result reuse requires a reliable exit status, independently of the model verdict."""
 
 # ruff: noqa: S101 - pytest assertions in the standalone plugin test directory.
 
@@ -45,16 +45,14 @@ async def _review_after(root, command, output, *, exit_code=0, pipefail=False):
 
 @pytest.mark.parametrize("command", ["pytest test_total.py; echo done", "pytest test_total.py || true"])
 @pytest.mark.parametrize("output", ["1 failed", "1 passed"])
-async def test_run_with_masked_status_does_not_settle_met(tmp_path, command, output):
+async def test_masked_status_does_not_override_the_verdict(tmp_path, command, output):
     record, assessed, result = await _review_after(tmp_path.resolve(), command, output)
 
     # Exit code 0 is the shell's: the record is a test attempt, not a passing run.
     assert (record.kind, record.action_class, record.outcome, record.exit_code) == ("test", "other", "ok", 0)
-    assert assessed == ""
-    (group,) = result["open_items"]["groups"]
-    assert group["items"] == ["R1"]
-    assert "exit status" in group["why"]
-    assert "exit status" in group["check"]
+    assert assessed == "met"
+    assert not result["open_items"]
+    assert "passed_checks" not in result
 
 
 @pytest.mark.parametrize(
@@ -78,7 +76,7 @@ async def test_failed_run_is_recorded_as_an_error(tmp_path):
     record, assessed, _ = await _review_after(tmp_path.resolve(), "pytest test_total.py", "1 failed", exit_code=1)
 
     assert record.kind == "error"
-    assert assessed == ""
+    assert assessed == "met"
 
 
 @pytest.mark.parametrize(
@@ -95,14 +93,14 @@ async def test_named_pass_needs_the_test_runners_status(tmp_path, command, pipef
     name = "test_total.py::test_total"
     output = f"{name} PASSED\n1 passed"
     record, assessed, result = await _review_after(tmp_path.resolve(), command, output, pipefail=pipefail)
-    assert (assessed == "met") is reusable
+    assert assessed == "met"
     assert bool(inspection_candidates("test_total", None, [record])) is reusable
     if reusable:
         assert result["passed_checks"] == {"E-001": [name]}
         assert "reuse" in result
     else:
         assert "passed_checks" not in result and "reuse" not in result
-        assert "exit status" in result["open_items"]["groups"][0]["check"]
+        assert not result["open_items"]
 
 
 async def test_masked_mixed_result_is_preserved_but_never_supplies_test_names(tmp_path):
