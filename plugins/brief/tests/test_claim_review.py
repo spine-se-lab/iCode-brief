@@ -150,7 +150,7 @@ def test_review_omits_sensitive_and_out_of_scope_files(tmp_path):
     assert review_changes(str(root), (row,)) == {"E-001": {"old.py": "[deleted]"}}
 
 
-@pytest.mark.parametrize("previous_version", [None, 2, 3])
+@pytest.mark.parametrize("previous_version", [None, 2, 3, 4])
 async def test_existing_session_rechecks_legacy_verdict_once(tmp_path, previous_version):
     root = tmp_path.resolve()
     model = ScriptedModel([delta(coverage={"R1": []})], [verdict("R1", "unverified", [], check="Check the result.")])
@@ -173,13 +173,52 @@ async def test_existing_session_rechecks_legacy_verdict_once(tmp_path, previous_
     assert len(model.asked) == 2
 
 
-async def test_unknown_or_empty_citations_cannot_establish_completion(tmp_path):
+@pytest.mark.parametrize("refs", [[], ["C-999", "E-999"], None, "invalid", [None, 42]])
+async def test_citations_do_not_gate_a_review_or_revive_a_stale_verdict(tmp_path, refs):
+    root = tmp_path.resolve()
+    answer = verdict("R1", "met", [])
+    if refs is None:
+        del answer["refs"]
+    else:
+        answer["refs"] = refs
+    model = ScriptedModel([delta(coverage={"R1": []})], [answer])
+    gate, session = await open_gate(root, model)
+    await set_requirements(session, "Return zero.")
+    path = root / "total.py"
+    path.write_text("total = 0", encoding="utf-8")
+    await record_edit(session, "total.py", step=1)
+    result = await gate.review_brief()
+    assert result["requirement_statuses"]["met"] == ["R1"]
+    assert not result["open_items"] and not result["priority_checks"]
+    row = session.current_claims().state.requirement_status["R1"]
+    assert row.why == "R1 is met"
+    assert not row.claim_ids and not row.evidence_refs
+
+    gate, session = await open_gate(root, model)
+    assert (await gate.review_brief())["assessment"]["met"] == 1
+    assert len(model.asked) == 1
+    path.write_text("total = 1", encoding="utf-8")
+    await record_edit(session, "total.py", step=2)
+    model.verdicts = [verdict("R1", "partial", ["C-999", "E-002", "E-002"], check="Return zero.")]
+    updated = await gate.review_brief()
+    assert len(model.asked) == 2
+    assert updated["requirement_statuses"]["partial"] == ["R1"]
+    assert updated["next_check"] == "R1: Return zero."
+    assert session.current_claims().state.requirement_status["R1"].evidence_refs == ("E-002",)
+
+
+async def test_brief_only_reminds_about_unresolved_items_after_review(tmp_path):
     model = ScriptedModel(
-        [delta(coverage={"R1": [], "R2": []})], [verdict("R1", "met", ["C-999"]), verdict("R2", "met", [])]
+        [delta(coverage={"R1": [], "R2": []})],
+        [verdict("R1", "met", []), verdict("R2", "unverified", ["C-999"], check="Inspect the caller.")],
     )
     gate, session = await open_gate(tmp_path.resolve(), model)
     await set_requirements(session, "Return zero.", "Reject invalid inputs.")
     await record_edit(session, "total.py", step=1)
+    await gate.update_brief()
+    for step in range(2, 15):
+        await record_edit(session, "caller.py", step=step)
     result = await gate.review_brief()
-    assert result["requirement_statuses"]["by_rule"] == ["R1", "R2"]
-    assert result["open_items"]
+    assert result["requirement_statuses"]["unverified"] == ["R2"]
+    assert result["next_check"] == "R2: Inspect the caller."
+    assert "[R2] has weak evidence" in gate.latest_brief()["body"]

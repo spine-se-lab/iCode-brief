@@ -118,6 +118,8 @@ class ClaimRecord:
     dependency_files: tuple[str, ...] = ()
     # After partial invalidation, a historical shared check is usable only for its surviving links.
     current_for: tuple[str, ...] = ()
+    # An explicit replacement covers this batch, without renewing individual test runs.
+    replacement_through: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,12 +149,10 @@ REQUIREMENT_SUBJECTS: Final[tuple[str, ...]] = ("behaviour", "repository_state")
 
 @dataclass(frozen=True, slots=True)
 class RequirementStatus:
-    """A model's assessment of one requirement, validated by the host when it was recorded.
+    """The model's verdict for one requirement on the reviewed snapshot.
 
-    It stands while its cited support remains current and uncontradicted. New links alone
-    do not revoke it. An open check may be assessed again without dropping its old status.
-    A later assessment writes a new record; an expired one is never revived. ``about`` is what the
-    model said the requirement describes. Support may come from current changes or Claims.
+    Optional references support inspection and help identify later changes that
+    warrant reassessment. A later assessment replaces the previous record.
     """
 
     status: str
@@ -514,6 +514,7 @@ def serialize_claim(record: ClaimRecord) -> dict[str, object]:
         "needs_refresh": record.needs_refresh,
         "dependency_files": list(record.dependency_files),
         "current_for": list(record.current_for),
+        "replacement_through": record.replacement_through,
     }
 
 
@@ -549,6 +550,7 @@ def _parse_record(raw: object) -> ClaimRecord | None:
         evidence_refs=evidence_refs,
         dependency_files=_strings(raw.get("dependency_files")),
         current_for=_strings(raw.get("current_for")),
+        replacement_through=_nonnegative_int(raw.get("replacement_through")),
         supporting_claim_ids=supporting,
         conflicts_with=conflicts,
         evidence_digest=_text(raw.get("evidence_digest"))[:MAX_CLAIM_DIGEST_LENGTH],

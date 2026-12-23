@@ -82,7 +82,8 @@ async def test_review_timing(tmp_path, action, automatic):
     assert session.claims.snapshot().state.requirement_status == before
     assert model.calls.count("BriefRequirementAssessment") == 1
     await gate.review_brief()
-    assert assessment_label(session.current_claims(), "R1") == "expired"
+    assert assessment_label(session.current_claims(), "R1") == "met"
+    assert not session.current_claims().state.requirement_status["R1"].claim_ids
     assert model.calls.count("BriefRequirementAssessment") == 2
 
 

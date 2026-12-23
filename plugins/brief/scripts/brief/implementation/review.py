@@ -42,7 +42,8 @@ missing evidence or from behaviour outside the requested scope.
 Return one assessment per item
 - check — Leave empty for met. Otherwise suggest one concrete fix for a known
   gap or one way to resolve the uncertainty.
-- refs — Cite the claim or change IDs used, or [] if none apply.
+- refs (optional) — List relevant claim or change IDs for traceability, or [].
+  Decide the status independently of whether you can cite an ID.
 - about — Use repository_state for repository or process items, otherwise behaviour."""
 
 
@@ -57,7 +58,7 @@ REVIEW_SCHEMA = {
             "items": {
                 "type": "object",
                 "additionalProperties": False,
-                "required": ["id", "about", "why", "status", "check", "refs"],
+                "required": ["id", "about", "why", "status", "check"],
                 "properties": {
                     "id": {"type": "string"},
                     "about": {"type": "string", "enum": ["behaviour", "repository_state"]},
@@ -86,11 +87,10 @@ def parse_assessments(
             continue
         if identity in records:
             raise ValueError("duplicate requirement")
-        if not isinstance(entry["refs"], list) or not all(isinstance(ref, str) for ref in entry["refs"]):
-            raise ValueError("invalid citations")
-        refs = tuple(dict.fromkeys(entry["refs"]))
-        if not all(ref in claims or ref in changes for ref in refs):
-            continue
+        # References are optional pointers into this request. Keep the verdict even
+        # when some pointers are missing, malformed or no longer available.
+        citations = entry.get("refs")
+        refs = dict.fromkeys(ref for ref in citations if isinstance(ref, str)) if isinstance(citations, list) else {}
         status = entry["status"]
         if status not in {"met", "partial", "unverified"} or entry["about"] not in {"behaviour", "repository_state"}:
             raise ValueError("invalid assessment")

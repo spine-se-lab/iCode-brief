@@ -215,7 +215,7 @@ _MAINTENANCE_RESPONSE_SCHEMA: Final[dict[str, Any]] = {
         },
         "deactivate": {
             "type": "array",
-            "description": "Explicit corrections or current-state claims replaced by newer same-condition observations. Use state_changed to replace an outdated result, preserving remaining failure scope.",
+            "description": "For state_changed, identify the replacement and cite evidence for the change. Preserve unresolved scope.",
             "items": {
                 "type": "object",
                 "additionalProperties": False,
@@ -511,17 +511,13 @@ Rules:
 - Routine successful staging/commits, process launches and unchanged polling are kind=activity (or omitted), not
   behavior observations, unless they establish an explicit task requirement. Test results and unresolved failures
   remain observations. Never hide a failed check as activity, or treat a launch as a successful completion.
-- When newer supplied evidence changes the SAME object's state, retain a supported observation of the new state
-  and deactivate the old current-state claim with reason_kind=state_changed, superseded_by=<new:i> (or its active ID),
-  and the newer evidence_refs shared with that replacement. This is history, not a contradiction. Explicitly link the
-  replacement to the same requirements it still addresses. Keep all remaining failure/unknown scope in the replacement:
-  fixing one error while a check still times out does not establish success. An unrelated success cannot replace it.
-  When an agent reverses a previously recorded implementation decision, preserve the reversal and its reason;
-  compare the related executed edit before continuing to describe the earlier guarantee as current. An assertion
-  or documentation change is not evidence that the original required behavior now works.
-  Use a replacement only if its observation still describes the state at the end of this batch. If a later edit
-  invalidates it, let the host expire stale Claims. Keep any useful history scoped to when it was observed.
-  Do not deactivate on age, absence of mention, partial excerpts, or a different input/working directory alone.
+- Decide whether a new finding replaces an earlier one. Compare what each says about the same subject,
+  the conditions it covers and the actual outputs. Read events in order, including intervening edits.
+  Command labels alone cannot tell you what ran or which results still hold.
+- If the earlier finding is outdated and the replacement holds at the end of this batch, deactivate the old ID
+  with reason_kind=state_changed. Set superseded_by to an active ID or <new:i>. Cite evidence for the change.
+  The replacement can cite different evidence for the resulting state. Link it to the requirements it covers
+  and preserve any remaining failures and uncertainties. If unsure, leave the replacement out.
 - If a new claim and an existing claim cannot both be true, record a conflict: the host expires the existing
   (older) claim and keeps the new one, so record it only when the new claim reflects the later state. Two claims
   created in this same response are both kept with the tension.
@@ -610,7 +606,6 @@ Rules:
 - pending_maintenance_operations records rejected proposals, not facts. Correct only with supplied evidence; never invent support just to satisfy validation. Unresolved rows remain visible and do not prevent later evidence processing.
   For a rejected new_claims assertion, resubmit the same statement/kind with corrected E-IDs and digest when
   supplied evidence supports it; a validated correction closes that rejection. C-IDs are Claims, never E-IDs.
-  For state_changed, cite a newer observation shared with the successor, not the old baseline result.
   Historical <new:i> placeholders belong to their original response: use new_claim_bindings for an existing
   successor or a fresh placeholder for THIS response. Do not retire a correctly scoped historical baseline
   merely because the current candidate changed. If no justified repair exists, leave the rejection pending.

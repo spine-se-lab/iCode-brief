@@ -21,7 +21,7 @@ def weak_requirements(snapshot, requirements, *, current_step=None, minimum_age=
     overdue: list[tuple[int, str, str, str]] = []
     for requirement_id, content in requirements:
         coverage = snapshot.state.requirement_coverage.get(requirement_id)
-        if not is_weak_coverage(coverage, active):
+        if (coverage and coverage.assessed == "met") or not is_weak_coverage(coverage, active):
             continue
         # A never-assessed item has no timer in old/empty ledgers. Do not invent
         # a coverage row, or hide it at submission just because its row is absent.

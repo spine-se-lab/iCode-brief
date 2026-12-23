@@ -4,11 +4,19 @@
 
 ## 需求状态更新
 
-调用 `review_brief()` 时，模型会收到原始任务、后续修订、拆分后的需求、当前改动文件的内容片段和可用的 Claim。模型以用户原文为准，保留适用条件和例外，沿实际调用路径核对结果。需求未规定的行为由实现自行选择。预先关联的 Claim 只供参考。只有需求明确要求特定验证时，才把它作为验收条件。
+调用 `review_brief()` 时，模型会收到原始任务、后续修订、拆分后的需求、当前改动文件的内容片段和可用的 Claim。模型以用户原文为准，保留适用条件和例外，沿实际调用路径核对结果。需求未规定的行为由实现自行选择。预先关联的 Claim 只供参考。评审模型决定每项需求是否满足。`refs` 仅供追溯，缺失或无效的引用不会改变结论。只有需求明确要求特定验证时，才把它作为验收条件。
+
+Brief 的维护模型根据实际输出、适用范围和后续改动判断一条 Claim 是否已被另一条取代。引用无效的替换会跳过并记录原因，不会触发额外重试或阻止评审。替换本身不代表需求已满足，也不会让旧测试结果重新有效。
+
+安装或更新 Brief 快捷指令后，直接输入 `/brief 哪些需求还没完成？` 即可查询，也可以保留 `check`。查询会显示当前 Brief 中未关闭的需求和约束数量，以及与问题相关的记录。查询不会修改任务或发起新的评审。
 
 `open_items` 中的 `why` 说明完成了什么、还缺什么或哪里无法确认，`check` 给出一个具体的下一步。需要追溯时可调用 `inspect_brief`。`review_ready` 表示评审已生成。即使维护记录中有 `partial_delta`（部分 Claim 更新被拒绝），也可以直接按评审结果处理。没有待办时，无需为维护警告重复检查。过期且已无活跃依赖的 Claim 不再重试停用，原拒绝原因保留在维护记录中。
 
-When you call `review_brief()`, the model receives the original task and follow-ups alongside the extracted items, current excerpts from changed files and available Claims. It uses your wording to identify conditions and exceptions, then traces the applicable code paths to their outcomes. Unspecified choices remain open. Suggested Claim links are hints. A particular verification step is required only when the requirement calls for it.
+When you call `review_brief()`, the model receives the original task and follow-ups alongside the extracted items, current excerpts from changed files and available Claims. It uses your wording to identify conditions and exceptions, then traces the applicable code paths to their outcomes. Unspecified choices remain open. Suggested Claim links are hints. The model decides each verdict. The `refs` field helps trace the decision. Missing or invalid references do not change it. A particular verification step is required only when the requirement calls for it.
+
+The Brief maintenance model uses actual results, scope and subsequent edits to decide whether one Claim replaces another. Brief logs and skips invalid replacement links without retrying them or delaying review. Replacing a Claim neither marks a requirement as met nor makes an old test result current.
+
+After installing or updating the Brief shortcut, try `/brief Which requirements are still open?`. The `check` prefix is optional. The result shows open counts for the whole Brief and records related to your question. A lookup leaves the task unchanged and does not run a new review.
 
 For each open item, `why` explains what works and what is missing or uncertain. `check` suggests one concrete next step. Use `inspect_brief` for details if needed. `review_ready` means the assessment is available. A separate `partial_delta` warning means some Claim updates were rejected. If no items remain open, the warning alone calls for no further checks. Brief stops retrying the removal of expired Claims with no active dependents and keeps the original reasons for rejection.
 
@@ -41,7 +49,7 @@ Use `inspect_brief(["R1"])` or `/brief status` to see the last assessment and wh
 - 默认按用户设置 `model.profile.active` 查找模型。能解析时，只有模型提供方与模型 ID 均匹配当前回调才发出维护请求。命令行或会话临时切换导致不匹配时，自动选择的配置会拒绝发送。iCode 回调不提供端点或配置 ID，若多个配置共用模型 ID，请显式指定。没有可解析的活动配置时保留 0077 的回调兼容路径，此时仍受宿主回调限制。
 - 如需指定，请在配置目录的 `extension-data/brief/maintenance-profile.txt` 中只写已有 `models/<id>.yaml` 的文件名（去掉扩展名，仅字母、数字、下划线或连字符）。此选择覆盖自动选择，适用于全部长短请求。不要填密钥。重启生效，移走该文件后重启恢复默认。维护可能将需求、代码和工具输出发送给配置所指的服务，直接调用单独计费，不计入宿主回调统计。
 - 模型观察回调只排队和投递。普通工具回调处理前一次已经确认的结果，可能多等一次工具调用。维护超时后保留目标证据序号，后续长回调可以续做。自动维护失败或超时后暂停重试，间隔从 1 分钟起逐次加倍，最长 15 分钟；暂停期间仍记录工具结果，调用 `update_brief` 或 `review_brief` 可立即重试，成功后恢复自动维护。最后一次工具输出仍要等宿主确认，请在最后一项验证后调用 `review_brief`。直接回复且没有后续回调时，最后一批证据留待下回合处理。
-- 0090：如果命令掩盖了测试的退出码（如 `pytest || true`），仍可用 `inspect_brief` 查看原始输出，但该结果不能用于确认需求达标，也不会被推荐复用。需求评估调用失败时，`review_brief()` 返回 `review_incomplete`，优先提示重试一次评审。相同证据和需求连续评估失败时，提示报告未能重新评估的需求编号，避免反复重试。保留 0089 的两种显示模式。
+- 0090：如果命令掩盖了测试的退出码（如 `pytest || true`），仍可用 `inspect_brief` 查看原始输出，但不会把该结果作为已通过的测试推荐复用。评审结论仍由模型判断。需求评估调用失败时，`review_brief()` 返回 `review_incomplete`，优先提示重试一次评审。相同证据和需求连续评估失败时，提示报告未能重新评估的需求编号，避免反复重试。保留 0089 的两种显示模式。
 - 0089：默认模式（仅在评审时更新需求状态）下，Brief 的需求行不再显示状态标记，图例改为状态说明；`review_brief()` 的返回新增 `requirement_statuses`，按状态列出需求编号；Brief 超长缩短时，按最近一次评审的结论和其后的依据变化保留需求行。自动更新模式不变。
 - 0088：维护请求的选项按模型提供方确定；自动维护失败后按递增间隔暂停重试；尚无任务输入的会话中，`update_brief` 返回缺少用户输入的说明，`review_brief` 返回 `skipped`；含 ß 等字符的输出不再使记录检索失败；评测启动器拒绝 iCode 不会读取的 `--config-dir`。
 - 0079：上一版 Brief 显示已满足、这一版不再满足的需求，会在 Brief 开头列出，并按原因合并，例如“R1–R17 之前由 E-028 支持，E-034 改动了某个测试文件后需要重新验证”，同时给出可一次恢复它们的测试文件。原因相同或依赖同一条 Claim 的需求共用一次 `inspect_brief`，不再逐条提示。整套测试命令后面接了 `git add` 等命令时，仍按套件运行处理，测试名可从同一文件此前的单独运行中取回。
@@ -62,7 +70,7 @@ uv run python -I ~/.chrys/extensions/brief/status.py /absolute/path/to/session
 
 ## English
 
-In 0090, a command that masks the test runner's exit status (such as `pytest || true`) remains available for inspection but cannot establish that a requirement is met or be recommended for reuse. If the assessment call fails, `review_brief()` returns `review_incomplete` and recommends retrying review once before running checks. A repeat failure with the same evidence and requirements prompts the agent to report the affected IDs and stop retrying. Both display modes from 0089 are preserved.
+In 0090, a command that masks the test runner's exit status (such as `pytest || true`) remains available for inspection but is never recommended for reuse as a passing check. The model still decides the requirement verdict. If the assessment call fails, `review_brief()` returns `review_incomplete` and recommends retrying review once before running checks. A repeat failure with the same evidence and requirements prompts the agent to report the affected IDs and stop retrying. Both display modes from 0089 are preserved.
 
 In 0089, with statuses updated on review only (the default), the Brief shows no status marker on requirement lines and replaces the marker legend with a note on where statuses come from; the `review_brief()` result adds `requirement_statuses`, the requirement IDs by status; and a shortened Brief keeps the requirement lines the last review left open or whose basis changed since. Automatic mode is unchanged.
 

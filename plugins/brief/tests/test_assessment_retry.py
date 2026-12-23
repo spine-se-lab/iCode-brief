@@ -133,7 +133,7 @@ class PartialModel(FailingModel):
 
 
 async def _masked_run(session, step):
-    """A run whose command status says nothing about the tests: no status holds on it, so R1 stays unassessed."""
+    """A run whose command status says nothing about the tests."""
     await record_observation(
         session.evidence,
         ToolObservation(
@@ -175,18 +175,18 @@ async def test_failed_reassessment_after_change_is_asked_again(tmp_path):
 
 
 async def test_failed_assessment_does_not_count_as_a_review_without_progress(tmp_path):
-    model = FailingModel("timeout", failing_calls=frozenset({2}))
+    model = PartialModel("timeout", failing_calls=frozenset({2}))
     gate, session = await open_gate(tmp_path.resolve(), model)
     await session.goals.replace(GoalState("Fix total", (GoalConclusion("Return the total.", tag="criteria"),)))
     await _masked_run(session, 1)
     await gate.automatic_brief()
     first = await gate.review_brief()
     assert (first["outcome"], first["assessment_error"]) == ("review_ready", "")
-    assert first["requirement_statuses"]["by_rule"] == ["R1"]
+    assert first["requirement_statuses"]["partial"] == ["R1"]
     assert model.calls.count(_ASSESSMENT) == 1
 
-    # The agent runs a check and reviews again; this time the assessment call fails.
-    await _masked_run(session, 2)
+    # A test edit requires reassessment. The assessment call itself fails.
+    await record_edit(session, "test_total.py", step=2)
     failed = await gate.review_brief()
     assert failed["assessment_error"] == "timeout"
     assert "Call review_brief() once more" in failed["reminder"]

@@ -57,18 +57,19 @@ def capture_user_input(
 
 
 @cache
-def _template_prefix() -> str:
-    source = (Path(__file__).parent / "shortcuts" / "brief.md").read_text(encoding="utf-8")
+def _template_prefix(name: str = "brief.md") -> str:
+    source = (Path(__file__).parent / "shortcuts" / name).read_text(encoding="utf-8")
     body = source.split("---", 2)[2].strip()
     return body.removesuffix("$ARGUMENTS")
 
 
 @cache
 def _shortcut_prefixes() -> tuple[str, ...]:
-    """An existing installation may still have the previous shortcut without the status line."""
-    current = _template_prefix()
-    previous = re.sub(r"(?m)^- `status`.*\n", "", current)
-    return current, current.replace(" 或 `check status`", ""), previous
+    """Recognize shipped prompts even when the user upgrades the plugin before the shortcut."""
+    previous_lookup = _template_prefix("legacy.md")
+    legacy = re.sub(r"(?m)^- `check <问题或文件路径>`.*\n", "", previous_lookup)
+    previous = re.sub(r"(?m)^- `status`.*\n", "", legacy)
+    return _template_prefix(), previous_lookup, legacy, legacy.replace(" 或 `check status`", ""), previous
 
 
 def status_requested(text: str) -> bool:
@@ -77,20 +78,34 @@ def status_requested(text: str) -> bool:
     return any(command in {prefix + "status", prefix + "check status"} for prefix in ("/brief ", *_shortcut_prefixes()))
 
 
+def _argument(text: str) -> str | None:
+    """Match only the bundled shortcut. Ordinary chat containing a query stays a task."""
+    prefix = next((item for item in _shortcut_prefixes() if text.startswith(item)), None)
+    return text[len(prefix) :].strip() if prefix else None
+
+
+def lookup_refs(text: str) -> list[str] | None:
+    """Return lookup arguments, or None for status, explicit updates and ordinary chat."""
+    argument = _argument(text)
+    if argument is None or status_requested(text):
+        return None
+    if re.fullmatch(r"update(?:\s+(?:brief|goal(?:\s+.*)?))?", argument, re.DOTALL):
+        return None
+    query = re.sub(r"^check(?:\s+|$)", "", argument, count=1)
+    if not query or query == "brief":
+        return []
+    parts = query.split()
+    if all(re.fullmatch(r"[RK]\d+|[CE]-\d+", part) for part in parts):
+        return parts
+    return [query]
+
+
 def task_input(text: str) -> str | None:
-    """Unknown or edited prompts stay intact; only the exact shipped template is recognized."""
+    """Only update goal can add task text through a shipped shortcut."""
     if status_requested(text):
         return None
-    prefix = next((item for item in _shortcut_prefixes() if text.startswith(item)), None)
-    if prefix is None:
+    argument = _argument(text)
+    if argument is None:
         return text
-    argument = text[len(prefix) :].strip()
-    if re.fullmatch(r"update\s+goal(?:\s+(.*))?", argument, re.DOTALL):
-        parts = argument.split(None, 2)
-        return parts[2] if len(parts) == 3 else None
-    # A check in the exact shortcut template can include a free-form lookup.
-    if not argument or re.fullmatch(
-        r"status|goal|claim(?:\s+C-\d+)?|update(?:\s+brief)?|check(?:\s+.*)?", argument, re.DOTALL
-    ):
-        return None
-    return text
+    change = re.fullmatch(r"update\s+goal\s+(.+)", argument, re.DOTALL)
+    return change.group(1) if change else None

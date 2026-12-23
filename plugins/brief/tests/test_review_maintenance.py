@@ -40,8 +40,13 @@ async def test_rejected_update_does_not_set_the_review_outcome_or_next_step(tmp_
     model = ScriptedModel(verdicts=[verdict("R1", status, ["C-001"], check=check)])
     gate, session = await _setup(tmp_path.resolve(), model)
     await record_run(session, step=2, target="pytest test_other.py", files=("test_other.py",), passed=False)
-    # A live observation cannot be retired without a replacement.
-    model.deltas.append(delta(coverage={"R1": ["C-001"]}) | {"deactivate": [_retire("")]})
+    # The rest of the window can be used despite an invalid augmentation.
+    model.deltas.append(
+        delta(
+            coverage={"R1": ["C-001"]},
+            augment=[{"id": "C-999", "evidence_refs": ["E-002"], "evidence_digest": "unknown"}],
+        )
+    )
 
     result = await gate.review_brief()
 
@@ -61,15 +66,138 @@ async def test_rejected_update_does_not_set_the_review_outcome_or_next_step(tmp_
         assert "No outstanding" in result["next_check"]
 
 
+@pytest.mark.parametrize(("kind", "action"), [("observation", "read"), ("test", "other")])
+async def test_model_can_replace_across_command_labels_and_distinct_citations(tmp_path, kind, action):
+    model = ScriptedModel()
+    gate, session = await _setup(tmp_path.resolve(), model)
+    await record_edit(session, "total.py", step=2)
+    await session.evidence.record(
+        kind=kind,
+        outcome="ok",
+        tool_name="bash",
+        tool_kind="shell",
+        action_class=action,
+        exit_code=0,
+        step=3,
+        target="run checks && show status",
+        summary="2 passed",
+        excerpt="2 passed",
+    )
+    replacement = claim("Both cases passed.", ["E-003"], ["test_total.py"])
+    model.deltas.append(
+        delta(claims=[replacement], coverage={"R1": ["<new:0>"]}) | {"deactivate": [_retire("<new:0>")]}
+    )
+    result = await gate.update_brief()
+    snapshot = session.claims.snapshot()
+    assert not result["maintenance_error"]
+    assert snapshot.state.active_ids == ("C-002",)
+    assert snapshot.claims[0].superseded_by == "C-002"
+    assert snapshot.claims[1].evidence_refs == ("E-003",)
+
+
+async def test_explicit_replacement_survives_its_window_but_does_not_refresh_test_evidence(tmp_path):
+    model = ScriptedModel()
+    gate, session = await _setup(tmp_path.resolve(), model)
+    await record_run(session, step=2)
+    await record_edit(session, "test_total.py", step=3)
+    replacement = claim("The run passed before the test edit.", ["E-002"], ["test_total.py"])
+    model.deltas.append(
+        delta(claims=[replacement], coverage={"R1": ["<new:0>"]}) | {"deactivate": [_retire("<new:0>")]}
+    )
+    result = await gate.update_brief()
+    snapshot = session.claims.snapshot()
+    assert not result["maintenance_error"]
+    assert not snapshot.state.maintenance_rejections
+    assert snapshot.claims[0].superseded_by == "C-002"
+    assert snapshot.state.active_ids == ("C-002",)
+    restored = await session.claims.restore(serialize_claims(snapshot))
+    assert restored.state.active_ids == ("C-002",)
+    current = restored.claims[1]
+    assert not current.needs_refresh and current.evidence_refs == ("E-002",)
+    assert not session.claims.assessment_refs(current, str(tmp_path))
+    await record_edit(session, "test_total.py", step=4)
+    await gate.update_brief()
+    assert not session.claims.snapshot().state.active_ids
+
+
+@pytest.mark.parametrize(
+    ("successor", "ref"), [("", "E-002"), ("C-001", "E-002"), ("C-999", "E-002"), ("<new:0>", "E-999")]
+)
+async def test_invalid_replacement_is_logged_without_retry_or_review_gate(tmp_path, successor, ref):
+    model = ScriptedModel(verdicts=[verdict("R1", "met", ["C-001"])])
+    gate, session = await _setup(tmp_path.resolve(), model)
+    await record_run(session, step=2)
+    proposal = _retire(successor) | {"evidence_refs": [ref]}
+    model.deltas.append(
+        delta(claims=[claim("More results.", ["E-002"], [])], coverage={"R1": ["C-001"]}) | {"deactivate": [proposal]}
+    )
+    before = model.calls.count("ClaimMaintenanceDelta")
+    result = await gate.update_brief()
+    assert not result["maintenance_error"]
+    assert model.calls.count("ClaimMaintenanceDelta") == before + 1
+    snapshot = session.claims.snapshot()
+    assert snapshot.state.maintenance_rejections[0]["resolution"] == "skipped_replacement"
+    assert snapshot.state.active_ids == ("C-001", "C-002")
+    assert not snapshot.claims[0].superseded_by
+    reviewed = await gate.review_brief()
+    assert reviewed["outcome"] == "review_ready"
+    assert reviewed["assessment"]["met"] == 1
+    assert not reviewed["pending_maintenance_items"]
+    calls = model.calls.copy()
+    assert (await gate.review_brief())["outcome"] == "review_ready"
+    assert model.calls == calls
+
+
+async def test_replacement_cycle_is_skipped_without_losing_either_claim(tmp_path):
+    model = ScriptedModel()
+    gate, session = await _setup(tmp_path.resolve(), model)
+    await record_run(session, step=2)
+    model.deltas.append(delta(claims=[claim("An independent result.", ["E-002"], [])], coverage={"R1": ["C-001"]}))
+    await gate.update_brief()
+    await record_run(session, step=3)
+    model.deltas.append(
+        delta(coverage={"R1": ["C-001"]})
+        | {
+            "deactivate": [
+                _retire("C-002") | {"evidence_refs": ["E-003"]},
+                _retire("C-001") | {"id": "C-002", "evidence_refs": ["E-003"]},
+            ]
+        }
+    )
+    result = await gate.update_brief()
+    snapshot = session.claims.snapshot()
+    assert not result["maintenance_error"]
+    assert snapshot.state.active_ids == ("C-001", "C-002")
+    assert len(snapshot.state.maintenance_rejections) == 2
+    assert all(not row.superseded_by for row in snapshot.claims)
+
+
+async def test_maintenance_exception_cannot_block_review_of_recorded_changes(tmp_path, monkeypatch):
+    model = ScriptedModel(verdicts=[verdict("R1", "met", ["C-001"])])
+    gate, session = await _setup(tmp_path.resolve(), model)
+    assert (await gate.review_brief())["assessment"]["met"] == 1
+    await record_edit(session, "test_total.py", step=2)
+    (tmp_path / "test_total.py").write_text("def total(values): return 0", encoding="utf-8")
+    model.verdicts = [verdict("R1", "partial", ["E-002"], check="Sum the input.")]
+
+    async def fail_maintenance(**_):
+        raise RuntimeError("maintenance unavailable")
+
+    monkeypatch.setattr(session, "maintain", fail_maintenance)
+    result = await gate.review_brief()
+    assert result["outcome"] == "review_ready"
+    assert result["maintenance_error"] == "RuntimeError"
+    assert result["assessment"]["partial"] == 1
+    assert result["next_check"] == "R1: Sum the input."
+
+
 async def test_expiry_ends_repair_without_accepting_the_rejected_successor(tmp_path):
     model = ScriptedModel()
     gate, session = await _setup(tmp_path.resolve(), model)
     await record_run(session, step=2)
     await record_edit(session, "test_total.py", step=3)
     replacement = claim("The latest run passed.", ["E-002"], ["test_total.py"])
-    model.deltas.append(
-        delta(claims=[replacement], coverage={"R1": ["<new:0>"]}) | {"deactivate": [_retire("<new:0>")]}
-    )
+    model.deltas.append(delta(claims=[replacement], coverage={"R1": ["<new:0>"]}) | {"deactivate": [_retire("")]})
     before = model.calls.count("ClaimMaintenanceDelta")
     result = await gate.update_brief()
 
@@ -77,7 +205,7 @@ async def test_expiry_ends_repair_without_accepting_the_rejected_successor(tmp_p
     assert model.calls.count("ClaimMaintenanceDelta") == before + 1
     snapshot = session.claims.snapshot()
     (row,) = snapshot.state.maintenance_rejections
-    assert "successor_not_current" in row["reason"]
+    assert "requires a replacement" in row["reason"]
     assert row["resolution"] == "obsolete_after_expiry"
     assert row["resolved_revision"] == snapshot.state.revision
     assert not snapshot.state.active_ids
@@ -145,7 +273,12 @@ async def test_assessment_failure_is_still_incomplete_with_rejected_updates(tmp_
     model = ScriptedModel(verdicts=[{"id": "R1", "refs": "invalid"}])
     gate, session = await _setup(tmp_path.resolve(), model)
     await record_run(session, step=2)
-    model.deltas.append(delta(coverage={"R1": ["C-001"]}) | {"deactivate": [_retire("")]})
+    model.deltas.append(
+        delta(
+            coverage={"R1": ["C-001"]},
+            augment=[{"id": "C-999", "evidence_refs": ["E-002"], "evidence_digest": "unknown"}],
+        )
+    )
 
     result = await gate.review_brief()
 
@@ -162,7 +295,7 @@ async def test_missing_reassessment_cannot_reuse_a_verdict_after_an_unprocessed_
     assert (await gate.review_brief())["assessment"]["met"] == 1
     model.fail = True
     await record_edit(session, "test_total.py", step=2)
-    # The only returned citation now points to an expired Claim.
+    model.verdicts = []  # The new review omitted the requirement entirely.
     result = await gate.review_brief()
 
     assert result["outcome"] == "review_incomplete"

@@ -20,7 +20,7 @@ import pytest
 from brief_testing import claim, delta, verdict, with_every_requirement
 from plugins.brief import ProfileModel
 from plugins.brief.scripts.brief.adapters import model as model_module
-from plugins.brief.scripts.brief.adapters.context import _template_prefix, task_input
+from plugins.brief.scripts.brief.adapters.context import _template_prefix, lookup_refs, status_requested, task_input
 from plugins.brief.scripts.brief.adapters.session import config as config_module
 from plugins.brief.scripts.brief.adapters.session.tool_session import ToolBrief
 from plugins.brief.scripts.brief.implementation.briefing.render import STATUS_ON_REVIEW_NOTE
@@ -82,6 +82,8 @@ class Endpoint:
             answer = _EXTRACTION
         elif title == "ClaimMaintenanceDelta":
             answer = with_every_requirement(self.deltas.pop(0) if self.deltas else delta(), self.requirements)
+        elif title == "BriefRecordSearch":
+            answer = {"matches": []}
         elif title == "RequirementCheck":
             answer = {"checks": []}
         else:
@@ -113,7 +115,7 @@ class Host:
     def __init__(self, home, extension, *, kind="turn"):
         self.home = home
         work = home / "work"
-        work.mkdir()
+        work.mkdir(exist_ok=True)
         folders = Workspace(primary_cwd=str(work), working_dirs=[WorkingDir(path=str(work), is_primary=True)])
         build = ToolBuild(
             tools=ToolsConfig(builtins=[]),
@@ -260,6 +262,8 @@ async def test_turn_reaches_the_brief_and_the_review_through_the_host(home, endp
         assert (result["assessment_error"], result["maintenance_error"]) == ("", "")
         assert result["latest_evidence_seq"] == result["processed_evidence_seq"] == 2
         assert endpoint.calls[-1] == "BriefRequirementAssessment"
+        result = await host.runtime.inspect(["Any unresolved requirements?"])
+        assert "Open requirements: 0/1" in result
 
 
 _EDIT_THEN_TEST = "cp fixed.py total.py\npytest test_total.py"
@@ -361,6 +365,56 @@ def test_installed_plugin_loads_without_this_repository(tmp_path):
 
 def test_brief_lookup_does_not_change_the_task():
     command = _template_prefix()
-    assert task_input(command + "check 前三个claim") is None
-    assert task_input(command + "update goal Return zero.") == "Return zero."
+    old = _template_prefix("legacy.md")
+    previous = re.sub(r"(?m)^- `check <问题或文件路径>`.*\n", "", old)
+    for prefix in (command, old, previous):
+        assert task_input(prefix + "check 前三个claim") is None
+        assert task_input(prefix + "没有关闭的requirements") is None
+        assert lookup_refs(prefix + "check R1 的改动包含哪些文件") == ["R1 的改动包含哪些文件"]
+        assert lookup_refs(prefix + "check R1 C-001") == ["R1", "C-001"]
+        assert lookup_refs(prefix + "check claims") == ["claims"]
+        assert lookup_refs(prefix + "check") == []
+        assert lookup_refs(prefix + "update goal Return zero.") is None
+        assert lookup_refs(prefix + "update brief") is None
+        assert lookup_refs(prefix + "check status") is None
+        assert status_requested(prefix + "check status")
+        assert task_input(prefix + "update goal Return zero.") == "Return zero."
+    assert lookup_refs(command + "check update goal keep this literal") == ["update goal keep this literal"]
     assert task_input("check 前三个claim") == "check 前三个claim"
+    assert lookup_refs("没有关闭的requirements") is None
+    assert task_input("Explain " + command + "question") == "Explain " + command + "question"
+
+
+@pytest.mark.parametrize("prefix", ["", "check "])
+async def test_question_uses_search_and_full_open_counts_without_changing_the_task(home, endpoint, prefix):
+    host = Host(home, loaded_entry.extension)
+    host.select_maintenance_profile()
+    async with host:
+        await host.user_input(_REQUEST)
+        await host.runtime.update_requirements()
+        question = "没有关闭的requirements"
+        prompt = _template_prefix() + prefix + question
+        await host.user_input(prompt)
+        before = len(endpoint.calls)
+        context = host.bound.contexts[0]
+        result = await context.declaration.func(context.turn_context(prompt))
+        assert endpoint.calls[before:] == ["BriefRecordSearch"]
+        assert question in result
+        assert "Open requirements: 1/1 (R1)" in result
+        assert await host.model_request() == []
+        assert [row["text"] for row in host.runtime.gate.state()[STATE]["user_inputs"]] == [_REQUEST]
+
+
+async def test_restore_ignores_old_lookup_but_preserves_project_input(home, endpoint):
+    host = Host(home, loaded_entry.extension)
+    host.select_maintenance_profile()
+    async with host:
+        await host.user_input(_REQUEST)
+        await host.runtime.update_requirements()
+        host.runtime.gate.capture_user_input("old", _template_prefix("legacy.md") + "没有关闭的requirements")
+    resumed = Host(home, loaded_entry.extension)
+    async with resumed:
+        gate = resumed.runtime.gate
+        session = await gate.ready()
+        assert [item["text"] for item in gate.state()[STATE]["user_inputs"]] == [_REQUEST]
+        assert not gate.requirements_outdated(session)

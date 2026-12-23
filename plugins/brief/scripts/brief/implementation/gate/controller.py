@@ -36,7 +36,7 @@ INSPECT_IDS = (
     "linked Claims; a C ID shows the Claim and its Evidence; an E ID shows the recorded command and output."
 )
 _CONTRACT_POLICY_VERSION = 5
-_REVIEW_VERSION = 4
+_REVIEW_VERSION = 5
 # A failed automatic attempt holds off the next one: one minute, doubling to a quarter of an hour.
 _RETRY_BASE_SECONDS = 60
 _RETRY_MAX_SECONDS = 900
@@ -456,6 +456,21 @@ class BriefGate:
             if rest or not sections:
                 sections.append(await session.inspect(rest))
                 searches = session.last_searches
+            if searches:
+                # Ranked matches are a sample. Report open counts from the entire Brief.
+                entries = tuple(requirement_entries(session.goals.snapshot()))
+                if entries:
+                    markers = session.open_markers()
+                    summary = []
+                    for prefix, label in (("R", "requirements"), ("K", "constraints")):
+                        ids = [key for key, _ in entries if key.startswith(prefix)]
+                        if ids:
+                            remaining = [key for key in ids if key in markers]
+                            detail = f" ({_listed(remaining)})" if remaining else ""
+                            summary.append(f"Open {label}: {len(remaining)}/{len(ids)}{detail}")
+                    sections.insert(0, "\n".join(summary))
+                else:
+                    sections.insert(0, "No requirements or constraints recorded yet.")
             result = "\n\n".join(sections)
             for identity, instruction in self._repeat_actions(self._conditions(session)).items():
                 if identity in refs:
@@ -779,13 +794,24 @@ class BriefGate:
             try:
                 outcome = await self._update_brief(session, flush_pending=True)
             except Exception as exc:
-                # Cancellation still propagates. Do not present a saved old Brief as fresh.
-                return {
-                    "outcome": "review_incomplete",
-                    "advisory_only": True,
+                # Only review a current task with all tool results recorded. Claim
+                # maintenance may fail independently of these inputs.
+                if (
+                    self.requirements_missing(session)
+                    or self.requirements_outdated(session)
+                    or self.state()[STATE].get("pending")
+                ):
+                    return {
+                        "outcome": "review_incomplete",
+                        "advisory_only": True,
+                        "maintenance_error": type(exc).__name__,
+                        "reminder": "Current requirements or tool results are unavailable for review.",
+                    }
+                evidence = session.evidence.snapshot()
+                outcome = {
                     "maintenance_error": type(exc).__name__,
-                    "reminder": "Brief maintenance failed; no fresh review was generated. "
-                    "Check maintenance diagnostics and retry, or report that final review remains unverified.",
+                    "latest_evidence_seq": max((item.sequence for item in evidence), default=0),
+                    "failure_review": failed_check_reviews(session.claims.snapshot(), evidence),
                 }
             error = outcome["maintenance_error"]
             # A failed Claim refresh cannot supply a closing pass, but the review
@@ -801,7 +827,9 @@ class BriefGate:
                 self.queue_brief(session)
             if session.claims.apply_pending_status_checks():
                 self.queue_brief(session)
-                self.state()[STATE].pop("last_open", None)
+                # Invalidate reuse but keep the last successful gaps for comparison
+                # if reassessment fails and is retried.
+                self.state()[STATE].get("last_open", {}).pop("assessed_at", None)
             # Cache a successful review of the same snapshot. Inspection alone does not change the work.
             assessment_error = ""
             seen = outcome["latest_evidence_seq"]
@@ -813,10 +841,14 @@ class BriefGate:
             criteria_changed = saved.get("reviews") and saved.get("review_version") != _REVIEW_VERSION
             if criteria_changed:
                 previous = None
-            # Pending edits may invalidate even a previously met requirement.
-            recheck = frozenset()
-            if criteria_changed or seen > session.claims.snapshot().state.processed_evidence_seq:
-                recheck = frozenset(key for key, _ in requirement_entries(session.goals.snapshot()))
+            # A coverage rule may hide a marker in automatic mode, but only a
+            # current model verdict can satisfy an explicit review.
+            refresh_all = criteria_changed or seen > session.claims.snapshot().state.processed_evidence_seq
+            recheck = frozenset(
+                key
+                for key, _ in requirement_entries(session.goals.snapshot())
+                if refresh_all or session.needs_assessment(key)
+            )
             if previous is not None and previous.get("assessed_at") == assessed_at:
                 explanations, checks = previous["explanations"], previous["checks"]
             elif recheck or session.assessment_focus():

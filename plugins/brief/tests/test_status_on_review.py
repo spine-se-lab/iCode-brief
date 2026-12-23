@@ -185,9 +185,9 @@ async def test_brief_shows_no_status_between_reviews(tmp_path):
     await gate.review_brief()
     again = gate.latest_brief()["body"]
     _assert_shows_no_status(again)
-    assert "Evidence changed since the last review for R1. Recheck E-001" in again
+    assert "Recheck E-001" not in again
     assert "were met" not in again
-    assert "Previous support expired for R1." in again
+    assert "Previous support expired for R1." not in again
 
 
 async def test_brief_shows_no_status_before_maintenance_has_run(tmp_path):
@@ -228,21 +228,20 @@ async def test_review_lists_the_status_of_each_requirement(tmp_path, automatic):
     assert met.keys() >= _REVIEW_KEYS
     if automatic:
         assert "requirement_statuses" not in met
-        assert met["assessment"] == {"met": 0, "partial": 0, "unverified": 0, "by_rule": 1}
+        assert met["assessment"] == {"met": 1, "partial": 0, "unverified": 0, "by_rule": 0}
     else:
         assert met["requirement_statuses"] == {"met": ["R1"], "partial": [], "unverified": [], "by_rule": []}
     assert not met["open_items"]
 
     await _edit_test_file(gate, session)
-    lapsed = await gate.review_brief()
-    if lapsed["outcome"] == "needs_inspect":
-        lapsed = await _review(gate)
-    assert [group["items"] for group in lapsed["open_items"]["groups"]] == [["R1"]]
+    reviewed = await _review(gate)
+    assert reviewed["assessment"] == met["assessment"]
+    assert not reviewed["open_items"]
     if automatic:
-        assert "requirement_statuses" not in lapsed
+        assert "requirement_statuses" not in reviewed
         return
-    assert lapsed["requirement_statuses"] == {"met": [], "partial": [], "unverified": [], "by_rule": ["R1"]}
-    for result in (met, lapsed):
+    assert reviewed["requirement_statuses"] == met["requirement_statuses"]
+    for result in (met, reviewed):
         counts = {status: len(ids) for status, ids in result["requirement_statuses"].items()}
         assert counts == result["assessment"]
 

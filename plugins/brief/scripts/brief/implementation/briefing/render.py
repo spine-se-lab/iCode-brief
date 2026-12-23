@@ -601,6 +601,7 @@ def _scope_to_inspect(snapshot, requirements, evidence) -> str:
         c
         for c in snapshot.state.requirement_checks
         if c.requirement_id.startswith("R")
+        and snapshot.state.requirement_coverage.get(c.requirement_id, RequirementCoverage()).assessed != "met"
         and c.requirement_text == requirements.get(c.requirement_id)
         and c.claim_id in claims
         and claims[c.claim_id].statement == c.claim_statement

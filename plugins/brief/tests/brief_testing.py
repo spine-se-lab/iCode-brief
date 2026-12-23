@@ -46,7 +46,7 @@ class RecordedModel:
         if title == "RequirementCheck":
             return ModelReply('{"checks":[]}')
         assert title == "BriefRequirementAssessment"
-        # Repeat the old citation even after an edit. The ledger must independently reject it.
+        # Repeat the old citation even after an edit. Only the link should be dropped.
         row = verdict("R1", "met", ["C-001"])
         return ModelReply(json.dumps({"assessments": [row]}))
 
