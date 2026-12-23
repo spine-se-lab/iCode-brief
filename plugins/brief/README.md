@@ -4,7 +4,31 @@ Brief 为 iCode 记录任务要求、代码变更和验证结果，在任务推�
 
 ## 快速上手
 
-已有 iCode 0.41.0 源码时，在仓库根目录安装 Brief 并绑定 Code Agent。从源码运行时，可将 `icode` 换为 `uv run icode`。
+**当前推荐用 `cp` 手动安装**，安装后可在 iCode 的 TUI 中勾选 Brief。请使用包含 `plugins/brief` 的 iCode 0.41.0 源码，以下两种方式任选一种，避免重复绑定。
+
+### 用 `cp` 手动安装（推荐）
+
+以下命令适用于 macOS 和 Linux。Windows 用户请看 [PowerShell 安装步骤](#手动安装)。
+
+```bash
+# 进入 iCode 源码根目录，请将 /path/to/iCode 换成实际路径
+cd /path/to/iCode
+
+# 创建扩展和快捷指令目录
+mkdir -p ~/.chrys/extensions ~/.chrys/shortcuts
+
+# 复制 Brief 扩展
+cp -R plugins/brief ~/.chrys/extensions/
+
+# 安装 /brief 快捷指令
+cp -i plugins/brief/shortcuts/brief.md ~/.chrys/shortcuts/
+```
+
+重启 iCode，按 **F2**，在 **Code Agent → Tools → Extensions** 中勾选 `brief` 并保存。
+
+### 用 `plugin install` 安装
+
+iCode 0.41.0 的 **F2 → Tools → Extensions** 暂不支持显示通过 `plugin install` 安装的扩展。请用 `plugin configure` 绑定 Code Agent。
 
 ```bash
 # 进入 iCode 源码根目录，请将 /path/to/iCode 换成实际路径
@@ -17,7 +41,11 @@ icode plugin install plugins/brief
 icode plugin configure icode/brief --consumer Code --attach extensions=extension/brief
 ```
 
-两次选择**同一作用域**。要在其他项目中使用，两次都选 **User global**。确认来源和权限后，重启 iCode，用 Code Agent 新建会话，输入 `/runtime`。在“工具”页确认已加载 `inspect_brief`、`update_brief_requirements`、`update_brief` 和 `review_brief`。
+从源码运行时，可将 `icode` 换为 `uv run icode`。安装和绑定时选择**同一作用域**。要在其他项目中使用，两次都选 **User global**。确认来源和权限后，重启 iCode。
+
+### 验证安装
+
+用 Code Agent 新建会话，输入 `/runtime`。在“工具”页确认已加载 `inspect_brief`、`update_brief_requirements`、`update_brief` 和 `review_brief`。
 
 [更多安装方式与更新步骤](#安装与更新)
 
@@ -105,7 +133,7 @@ icode run "修复登录校验，运行相关测试，最后调用 review_brief �
 
 ### 本地安装
 
-按[快速上手](#快速上手)从源码根目录安装并绑定。更新时回到**原安装目录对应的仓库**，先更新源码，再让 iCode 读取新版本。
+使用 `plugin install` 从本地目录安装后，更新时回到**原安装目录对应的仓库**，先更新源码，再让 iCode 读取新版本。
 
 ```bash
 git pull --ff-only
@@ -125,37 +153,19 @@ icode plugin configure icode/brief --consumer Code --attach extensions=extension
 
 ### 手动安装
 
-从源码仓库根目录复制插件。重启 iCode，在 `/agents tools` 的“扩展”下勾选 `brief` 并保存。
-
-macOS / Linux：
-
-```bash
-mkdir -p ~/.chrys/extensions
-cp -R plugins/brief ~/.chrys/extensions/
-```
-
-Windows（PowerShell）：
+macOS 和 Linux 的复制命令见[快速上手](#快速上手)。Windows 用户在源码仓库根目录运行以下 PowerShell 命令。
 
 ```powershell
+# 复制 Brief 扩展
 New-Item -ItemType Directory -Force "$env:APPDATA\chrys\extensions"
 Copy-Item -Recurse -Force ".\plugins\brief" "$env:APPDATA\chrys\extensions\"
-```
 
-如需 `/brief`，再复制快捷指令模板并重启 iCode。
-
-macOS / Linux：
-
-```bash
-mkdir -p ~/.chrys/shortcuts
-cp -i ~/.chrys/extensions/brief/shortcuts/brief.md ~/.chrys/shortcuts/
-```
-
-Windows（PowerShell）：
-
-```powershell
+# 安装 /brief 快捷指令
 New-Item -ItemType Directory -Force "$env:APPDATA\chrys\shortcuts"
 Copy-Item "$env:APPDATA\chrys\extensions\brief\shortcuts\brief.md" "$env:APPDATA\chrys\shortcuts\"
 ```
+
+重启 iCode，在 `/agents tools` 的“扩展”下勾选 `brief` 并保存。
 
 更新时将旧的 `extensions/brief/` 移到扩展目录外，再复制新版本。使用 `/brief` 时也要替换旧模板。停用时取消勾选并保存即可。
 
