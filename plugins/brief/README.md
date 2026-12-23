@@ -7,8 +7,13 @@ Brief 为 iCode 记录任务要求、代码变更和验证结果，在任务推�
 已有 iCode 0.41.0 源码时，在仓库根目录安装 Brief 并绑定 Code Agent。从源码运行时，可将 `icode` 换为 `uv run icode`。
 
 ```bash
+# 进入 iCode 源码根目录，请将 /path/to/iCode 换成实际路径
 cd /path/to/iCode
+
+# 从本地目录安装 Brief 插件
 icode plugin install plugins/brief
+
+# 将 Brief 扩展绑定到 Code Agent，让它能生成简报、查询进度和复核需求
 icode plugin configure icode/brief --consumer Code --attach extensions=extension/brief
 ```
 
@@ -80,9 +85,9 @@ Brief 会先显示整个任务中还有多少要求和约束待确认，再列�
 
 发送 `/brief status` 可以查看要求、结论、证据和历史简报。标准安装无需修改 iCode，指令会作为一条消息发给智能体。
 
-![Brief 状态弹窗的要求页，列出各项要求、上次复核结论和关联的结论编号](docs/images/status-dialog.png)
-
 仅在手动安装且从源码运行 iCode 0.41.0 时，可使用[可选补丁](docs/tui-dialog.md#可选补丁)在本地直接打开弹窗，免发消息和模型请求。
+
+![Brief 状态弹窗的要求页，列出各项要求、上次复核结论和关联的结论编号](docs/images/status-dialog.png)
 
 ### 无界面模式
 
