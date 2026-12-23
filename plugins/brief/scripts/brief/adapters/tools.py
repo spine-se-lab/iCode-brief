@@ -87,15 +87,14 @@ async def update_brief(ctx: ToolContext) -> str:
 async def review_brief(ctx: ToolContext) -> str:
     """Review with the Brief before committing/submitting a patch or reporting task completion.
 
-    Use after final tests when a Brief exists; otherwise this tool returns skipped without
-    creating a Goal or Brief. It first runs the same pending-evidence maintenance as update_brief(),
-    then one closing maintenance pass over requirements still open, and returns soft reminders plus
-    open_items (what stays weak, why, and the check to run) and queues the updated Brief for the next model request.
-    In review-only mode, requirement_statuses lists requirement and constraint IDs by assessment: met, partial,
-    unverified, or by_rule if no assessment stands. Check open_items before treating an item as settled.
-    No separate update call is needed immediately before review. Run each open item's check on the final code, then
-    call review once more; state an item's ID and reason in the final answer only if its check cannot be run; this tool does not certify completion or block submission.
-    On review_incomplete with assessment_error, follow next_check first. Retry review_brief() once without new tests.
+    Compare the current code and Claims with each requirement. Suggested links are hints.
+    This tool refreshes the Brief first. Without a Brief or pending work it returns skipped.
+    In review-only mode requirement_statuses groups IDs by met, partial, unverified or by_rule.
+    review_ready means the assessment is available. Maintenance diagnostics alone require no further review.
+    For open_items, why explains the gap and check suggests a concrete next step.
+    Address missing work or report what remains uncertain. Review again only after relevant changes.
+    This advisory review does not certify completion or block submission.
+    On review_incomplete with assessment_error, follow next_check first. Retry review_brief() once with the same input.
     If assessment fails again, report failed_assessment_ids as not reassessed. Reuse a successful unchanged review.
     """
     runtime = tool_session(ctx)

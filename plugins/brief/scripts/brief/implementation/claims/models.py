@@ -152,8 +152,7 @@ class RequirementStatus:
     It stands while its cited support remains current and uncontradicted. New links alone
     do not revoke it. An open check may be assessed again without dropping its old status.
     A later assessment writes a new record; an expired one is never revived. ``about`` is what the
-    model said the requirement describes: code behaviour, which only a passing test run settles,
-    or the state of the repository (a branch, a commit, a file), which a command inspecting it settles.
+    model said the requirement describes. Support may come from current changes or Claims.
     """
 
     status: str

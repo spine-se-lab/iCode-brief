@@ -519,6 +519,8 @@ Rules:
   When an agent reverses a previously recorded implementation decision, preserve the reversal and its reason;
   compare the related executed edit before continuing to describe the earlier guarantee as current. An assertion
   or documentation change is not evidence that the original required behavior now works.
+  Use a replacement only if its observation still describes the state at the end of this batch. If a later edit
+  invalidates it, let the host expire stale Claims. Keep any useful history scoped to when it was observed.
   Do not deactivate on age, absence of mention, partial excerpts, or a different input/working directory alone.
 - If a new claim and an existing claim cannot both be true, record a conflict: the host expires the existing
   (older) claim and keeps the new one, so record it only when the new claim reflects the later state. Two claims

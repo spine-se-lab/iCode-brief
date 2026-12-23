@@ -25,35 +25,15 @@ async def brief_tools(ctx: TurnContext) -> str | None:
     if is_non_main_invocation():
         return None
     return (
-        "This session keeps a record alongside your work, so that a long task does not lose track "
-        "of what was asked and what has actually been checked. It holds three things: the task contract taken from "
-        "the user's own words (a Goal, Requirements R1.., Constraints K1..); Evidence (E-...), the tool calls and "
-        "results recorded as you work; and Claims (C-...), short conclusions drawn from that evidence and linked to "
-        "the requirements they bear on. The Brief is a short summary of this record, delivered to you before a model "
-        "request; a ! or ? on a requirement, in the Brief or in a review_brief() result, means the recorded evidence "
-        "does not yet fully support it.\n"
-        "What it is for: it reminds you of the requirements and of what is already established, so that you can "
-        "avoid repeating checks, notice a requirement no recorded check covers, and see when a later edit made an "
-        "earlier check out of date. It is a memory aid and a prompt for review, not a judge: it never decides that "
-        "the task is complete or correct, and it never blocks your work.\n"
-        "How to use its tools: "
-        "use inspect_brief(refs) to look up what this session already recorded: pass Goal, Requirement, Constraint, "
-        "Claim or Evidence IDs, a file path, or a question in plain words; "
-        "when deciding what to test next, or before editing code that a recorded check covers, "
-        "look up the relevant R-ID and linked C-ID together or ask in a sentence instead of repeating a check. "
-        "For coding tasks, call update_brief_requirements() when Goal/Requirements/Constraints are missing, "
-        "when the user adds or changes requirements, or when new repository findings could change them; "
-        "do not repeat it without new relevant input or merely because editing has started or continued. "
-        "Call update_brief() after new evidence; when a Brief exists, call review_brief() "
-        "after final tests and before committing/submitting a patch or reporting completion; review first refreshes "
-        "pending evidence itself, so no separate update call is needed just before it, and it skips if no Brief exists; "
-        "on assessment_error follow next_check before inspecting or testing, otherwise inspect unresolved IDs "
-        "and compare final code and tests with the original requirements, "
-        "run the check named in each open_items entry on the final code and then call review_brief() once more, "
-        "leaving an entry (with its ID and reason in the final answer) only if its check cannot be run, "
-        "accounting for each failure_review Evidence ID in the final answer with same-condition retest evidence or an explicit unverified result, and justifying changed assertions against the original contract; "
-        "it processes all pending evidence and refreshes outdated requirements from captured user text, "
-        "ordinary tool results also trigger maintenance when due, and the Brief is delivered before the next model request within the configured character budget; inspect IDs for full records."
+        "Brief tracks the user's requirements (R), constraints (K), tool results (E) and Claims (C). "
+        "It refreshes as you work. Use inspect_brief(refs) to look up an ID, file or question when useful.\n"
+        "Call update_brief_requirements() when the task is missing or changes. Use update_brief() to "
+        "refresh the summary after new work.\n"
+        "Before committing, submitting or reporting completion, call review_brief(). It refreshes pending "
+        "work and compares each requirement with the current code and Claims. Suggested links are hints.\n"
+        "Read open_items for remaining gaps. Each why explains the gap and check suggests a next step. "
+        "Address missing work and report any unresolved items by ID and reason. Review again only after "
+        "relevant changes. On assessment_error, follow next_check. This review is advisory."
     )
 
 
@@ -108,14 +88,9 @@ def task_input(text: str) -> str | None:
     if re.fullmatch(r"update\s+goal(?:\s+(.*))?", argument, re.DOTALL):
         parts = argument.split(None, 2)
         return parts[2] if len(parts) == 3 else None
-    # This is only a task-input guard, not a command executor. The Markdown
-    # prompt and agent handle the operation; ambiguous user text is preserved.
+    # A check in the exact shortcut template can include a free-form lookup.
     if not argument or re.fullmatch(
-        r"status|goal|claim(?:\s+C-\d+)?|update(?:\s+brief)?|"
-        r"check(?:\s+(?:(?:requirement|constraint|claim)\s+)?"
-        r"(?:goal|brief|claims|claim|[RK]-?\d+|[CE]-\d+)"
-        r"(?:\s+(?:goal|[RK]-?\d+|[CE]-\d+))*)?",
-        argument,
+        r"status|goal|claim(?:\s+C-\d+)?|update(?:\s+brief)?|check(?:\s+.*)?", argument, re.DOTALL
     ):
         return None
     return text

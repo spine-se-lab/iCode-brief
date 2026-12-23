@@ -20,12 +20,13 @@ import pytest
 from brief_testing import claim, delta, verdict, with_every_requirement
 from plugins.brief import ProfileModel
 from plugins.brief.scripts.brief.adapters import model as model_module
+from plugins.brief.scripts.brief.adapters.context import _template_prefix, task_input
 from plugins.brief.scripts.brief.adapters.session import config as config_module
 from plugins.brief.scripts.brief.adapters.session.tool_session import ToolBrief
 from plugins.brief.scripts.brief.implementation.briefing.render import STATUS_ON_REVIEW_NOTE
 from plugins.brief.scripts.brief.implementation.gate.controller import STATE
 
-from chrys.extensions import ToolResult
+from chrys.extensions import ContextView, ToolResult
 from chrys.foundation import platform as platform_module
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.models.invocations import InvocationOrigin, current_invocation_origin
@@ -85,7 +86,7 @@ class Endpoint:
             answer = {"checks": []}
         else:
             assert title == "BriefRequirementAssessment"
-            answer = {"assessments": [verdict("R1", "met", ["E-001"])]}
+            answer = {"assessments": [verdict("R1", "met", ["C-001"])]}
         return SimpleNamespace(text=json.dumps(answer), finish_reason="stop", usage_details=None)
 
 
@@ -160,7 +161,10 @@ class Host:
     async def model_request(self):
         """The context updates the plugin hands to the next model request."""
         states = {self.bound.runtime.extension_id: ()}
-        return [update for _, update in await self.scope.events.request((), False, states) if update is not None]
+        updates = await self.scope.events.request(
+            (), False, states, visible_context=ContextView(incomplete_reason=None)
+        )
+        return [update for _, update in updates if update is not None]
 
     async def model_reply(self, text):
         await self.scope.events.reply(ChatResponse(messages=[Message("assistant", [Content.from_text(text)])]))
@@ -353,3 +357,10 @@ def test_installed_plugin_loads_without_this_repository(tmp_path):
     assert loaded["tools"] == [tool.name for tool in loaded_entry.extension.tools]
     # The entry and everything it imports came from the installed folder.
     assert loaded["repository_copy"] is False
+
+
+def test_brief_lookup_does_not_change_the_task():
+    command = _template_prefix()
+    assert task_input(command + "check 前三个claim") is None
+    assert task_input(command + "update goal Return zero.") == "Return zero."
+    assert task_input("check 前三个claim") == "check 前三个claim"

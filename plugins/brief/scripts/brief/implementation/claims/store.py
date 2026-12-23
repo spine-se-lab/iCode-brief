@@ -497,7 +497,7 @@ class ClaimStore:
                     ),
                 ),
             )
-            self._install(snapshot)
+            self._install(replace(snapshot, state=_retire_expired_deactivations(snapshot.state, records)))
             if not self.review_only:
                 self.apply_pending_status_checks()
             restored_audit = await asyncio.to_thread(self._read_audit_lines)
@@ -1196,6 +1196,15 @@ class ClaimStore:
                     statuses[key] = replace(statuses[key], expired=True)
             # A new check can fill an open gap without invalidating the prior partial result.
             # A new contradiction or failing test must never leave a green verdict in place.
+            last_edit = max(
+                (
+                    row.sequence
+                    for ref in evidence_delta_ids
+                    if (row := self._evidence_lookup(ref)) and row.kind == "change" and row.outcome == "ok"
+                ),
+                default=0,
+            )
+            unlinked = active_set.intersection(new_ids).difference(*coverage_ids.values())
             previous_notes = set(self._snapshot.conflict_notes)
             for identity, status in statuses.items():
                 if status.expired:
@@ -1226,9 +1235,12 @@ class ClaimStore:
                 latest = max((parse_evidence_id(ref) or 0 for ref in status.evidence_refs), default=0)
                 fresh = [item for ref in additions if (item := self._evidence_lookup(ref)) and item.sequence > latest]
                 failed = any(_failed_check(item) for item in fresh)
-                if conflict or failed:
+                direct_change = any(
+                    (row := self._evidence_lookup(ref)) and row.kind == "change" for ref in status.evidence_refs
+                )
+                if conflict or failed or (direct_change and last_edit > latest):
                     statuses[identity] = replace(status, expired=True)
-                elif status.status != "met" and (fresh or set(linked) - set(previous)):
+                elif status.status != "met" and (last_edit or unlinked or fresh or set(linked) - set(previous)):
                     statuses[identity] = replace(status, needs_assessment=True)
             coverage = _project_coverage(
                 coverage_ids, records, active_set, tuple(notes), expired=expired_links, statuses=statuses
@@ -1320,6 +1332,7 @@ class ClaimStore:
                 requirement_checks=checks,
                 requirement_status=statuses,
             )
+            state = _retire_expired_deactivations(state, records)
             ordered = tuple(sorted(records.values(), key=lambda record: parse_claim_id(record.id) or 0))
             snapshot = ClaimSnapshot(
                 state=state,
@@ -1396,144 +1409,69 @@ class ClaimStore:
                 raise
             return self._snapshot
 
-    async def resolve_obsolete_deactivations(self) -> bool:
-        """Retire impossible requests after reassessment, without accepting the rejected replacement."""
-        async with self._lock:
-            previous = self._snapshot
-            state = previous.state
-            if state.last_maintenance_error != "partial_delta":
-                return False
-            rows = list(state.maintenance_rejections)
-            for index, row in enumerate(rows):
-                if row.get("resolved_revision") or row.get("operation") != "deactivate":
-                    continue
-                if successor := self._verified_successor(row):
-                    rows[index] = dict(
-                        row, resolution="obsolete_after_expiry", resolved_revision=state.revision, resolved_by=successor
-                    )
-            if tuple(rows) == state.maintenance_rejections:
-                return False
-            pending = any(not row.get("resolved_revision") for row in rows)
-            updated = replace(
-                state,
-                maintenance_rejections=tuple(rows),
-                last_maintenance_ok=not pending,
-                last_maintenance_error="partial_delta" if pending else "",
-            )
-            self._snapshot = replace(previous, state=updated)
-            try:
-                await self._persist_audit()
-            except OSError:
-                self._snapshot = previous
-                raise
-            return True
-
-    def _verified_successor(self, row: dict) -> str:
-        """Only an independently superseded proposal can close a stale repository retirement."""
-        state = self._snapshot.state
-        payload = row.get("payload")
-        if (
-            not isinstance(payload, dict)
-            or payload.get("reason_kind") != "state_changed"
-            or "no_eligible_newer_observation;" not in row.get("reason", "")
-            or not 0 < row.get("revision", 0) < state.revision
-        ):
-            return ""
-        old = self._claims_by_id.get(payload.get("id"))
-        if not old or not old.needs_refresh or old.id in state.active_ids or old.kind != "observation":
-            return ""
-        if any(old.id in claim.supporting_claim_ids for claim in self.active_claims()):
-            return ""
-        target = payload.get("superseded_by")
-        proposed = self._claims_by_id.get(row.get("new_claim_bindings", {}).get(target, target))
-        current = self._claims_by_id.get(proposed.superseded_by) if proposed else None
-        if (
-            not current
-            or current.id not in state.active_ids
-            or current.kind != "observation"
-            or current.needs_refresh
-            or current.conflicts_with
-            or current.assumes_external_provision
-        ):
-            return ""
-        # Require every lost link to have a standing assessment on the same later observation.
-        affected = [key for key, links in state.requirement_coverage.items() if old.id in links.expired_ids]
-        if not affected:
-            return ""
-        shared = set(current.evidence_refs)
-        for key in affected:
-            status = state.requirement_status.get(key)
-            if (
-                state.requirement_coverage[key].assessed != "met"
-                or not status
-                or status.about != "repository_state"
-                or current.id not in status.claim_ids
-            ):
-                return ""
-            shared.intersection_update(status.evidence_refs)
-        rejected_refs = payload.get("evidence_refs", ())
-        prior = tuple(item for ref in rejected_refs if (item := self._evidence_lookup(ref)) is not None)
-        cutoff = max((parse_evidence_id(ref) or 0 for ref in (*old.evidence_refs, *rejected_refs)), default=0)
-        for ref in shared:
-            read = self._evidence_lookup(ref)
-            if (
-                read
-                and cutoff < read.sequence <= state.processed_evidence_seq
-                and _confirmed_commit(read, prior, current.statement)
-            ):
-                return current.id
-        return ""
-
     async def record_requirement_status(
-        self, proposed: dict[str, RequirementStatus], *, verified_files: dict[str, tuple[str, ...]] | None = None
+        self, proposed: dict[str, RequirementStatus], *, repo_path: str = ""
     ) -> dict[str, str]:
-        """Record the assessed statuses that hold on the current links; returns those accepted.
-
-        A status must cite Evidence of the requirement's current linked Claims (``met`` a passing
-        test run or, for a repository-state requirement, a successful inspecting command). An accepted one replaces the requirement's earlier record and stands while its
-        cited support remains current. No Claim, link or level changes, and the revision does not advance.
-        """
+        """Bind verdicts to current work, including Claims the original linker overlooked."""
         async with self._lock:
             previous = self._snapshot
-            coverage = previous.state.requirement_coverage
+            coverage = dict(previous.state.requirement_coverage)
             statuses = dict(previous.state.requirement_status)
-            accepted: dict[str, str] = {}
-            for requirement_id, record in proposed.items():
-                linked = coverage.get(requirement_id, RequirementCoverage()).claim_ids
-                allowed = {ref for claim in linked for ref in self._claims_by_id[claim].evidence_refs}
-                if requirement_id in coverage and status_holds(
-                    record.status, record.evidence_refs, allowed, self._evidence_lookup, record.about
-                ):
-                    # Never accept a path merely proposed by the model. Match it to a successful run.
-                    tested = set()
-                    for ref in record.evidence_refs:
-                        item = self._evidence_lookup(ref)
-                        if ref in allowed and item and is_passing_test(item):
-                            tested.update((verified_files or {}).get(ref, ()))
-                            tested.update(path for path in item.files if _TEST_FILE.search(Path(path).name))
-                            tested.update(re.findall(r"(?m)^PASS\s+(\S+\.[jt]sx?)\s*(?:\(.*\))?$", item.excerpt))
-                    if not set(record.test_files) <= tested:
-                        record = replace(record, test_files=())
-                    # Bind the verdict to the findings the model actually cited. Ancillary
-                    # links remain inspectable, but losing one cannot revoke unrelated proof.
-                    support = tuple(
-                        cid
-                        for cid in linked
-                        if set(record.evidence_refs).intersection(self._claims_by_id[cid].evidence_refs)
-                    )
-                    statuses[requirement_id] = replace(
-                        record, claim_ids=support or linked, expired=False, needs_assessment=False
-                    )
-                    accepted[requirement_id] = record.status
+            accepted = {}
+            active = {
+                c.id: c
+                for c in self.active_claims()
+                if not c.needs_refresh and not c.superseded_by and not c.assumes_external_provision
+            }
+            for key, record in proposed.items():
+                linked = coverage.get(key, RequirementCoverage())
+                if any(cid not in active for cid in record.claim_ids):
+                    continue
+                cited = [active[cid] for cid in record.claim_ids]
+                if any(c.current_for and key not in c.current_for for c in cited):
+                    continue
+                refs = _unique(
+                    (*record.evidence_refs, *(ref for c in cited for ref in self.assessment_refs(c, repo_path)))
+                )
+                if record.status == "met":
+                    if any(c.conflicts_with for c in cited) or any(
+                        key in (a, b)
+                        and (a in record.claim_ids or b in record.claim_ids)
+                        and not note.startswith("resolved: ")
+                        for a, b, note in previous.conflict_notes
+                    ):
+                        continue
+                    if not self._current_support(refs):
+                        continue
+                # Keep the model's actual citations distinct from the suggested links.
+                coverage[key] = replace(linked, claim_ids=_unique((*linked.claim_ids, *record.claim_ids)))
+                statuses[key] = replace(record, evidence_refs=refs)
+                accepted[key] = record.status
             if not accepted:
                 return {}
-            self._install(replace(previous, state=replace(previous.state, requirement_status=statuses)))
+            self._install(
+                replace(
+                    previous, state=replace(previous.state, requirement_status=statuses, requirement_coverage=coverage)
+                )
+            )
             try:
                 await self._persist_audit()
             except OSError:
                 self._install(previous)
                 raise
             return accepted
+
+    def _current_support(self, refs: tuple[str, ...]) -> bool:
+        """A change or observation can establish completion. A failed or masked command alone cannot."""
+        rows = [row for ref in refs if (row := self._evidence_lookup(ref))]
+        failed_at = max((row.sequence for row in rows if _failed_check(row)), default=0)
+        return any(
+            row.sequence > failed_at
+            and row.outcome == "ok"
+            and row.kind != "error"
+            and (row.kind != "test" or is_passing_test(row))
+            for row in rows
+        )
 
     def _derive_grounding(
         self,
@@ -1893,6 +1831,39 @@ def _is_repository_test(evidence: EvidenceRecord) -> bool:
     return not evidence.tool_kind and not evidence.action_class and is_test_command(evidence.target)
 
 
+def _retire_expired_deactivations(state: ClaimState, records: dict[str, ClaimRecord]) -> ClaimState:
+    """Expiry is terminal. Stop retrying a removal that can no longer affect any live Claim.
+
+    Keep the rejection for audit. Expiry neither validates the proposed successor
+    nor restores any lost requirement support.
+    """
+    if state.last_maintenance_error != "partial_delta":
+        return state
+    live = set(state.active_ids)
+    for cid in state.active_ids:
+        live.update(records[cid].supporting_claim_ids)
+    rows = list(state.maintenance_rejections)
+    for index, row in enumerate(rows):
+        payload = row.get("payload")
+        if (
+            row.get("resolved_revision")
+            or row.get("operation") != "deactivate"
+            or not isinstance(payload, dict)
+            or payload.get("reason_kind") != "state_changed"
+        ):
+            continue
+        cid = payload.get("id")
+        if isinstance(cid, str) and cid not in live and (old := records.get(cid)) and old.needs_refresh:
+            rows[index] = dict(row, resolution="obsolete_after_expiry", resolved_revision=state.revision)
+    pending = any(not row.get("resolved_revision") for row in rows)
+    return replace(
+        state,
+        maintenance_rejections=tuple(rows),
+        last_maintenance_ok=not pending,
+        last_maintenance_error="partial_delta" if pending else "",
+    )
+
+
 def _without_expired(active_ids: tuple[str, ...], records: dict[str, ClaimRecord]) -> tuple[str, ...]:
     """Active IDs minus stale Claims: a Claim only moves from active to expired."""
     return tuple(value for value in active_ids if value in records and not records[value].needs_refresh)
@@ -1921,36 +1892,6 @@ def _repository_observation(item: EvidenceRecord) -> bool:
         and item.kind == "observation"
         and item.tool_kind == "shell"
         and item.action_class in {"read", "search", "safe"}
-    )
-
-
-def _confirmed_commit(item: EvidenceRecord, prior: tuple[EvidenceRecord, ...], statement: str) -> bool:
-    """Corroborate a later assessed commit with a clean status and log in the same checkout."""
-    if not _repository_observation(item) or not item.working_dir:
-        return False
-    # Use the existing short-status check first. Long status is corroboration only:
-    # it must never authorize the original change or establish a requirement status.
-    if _git_replacement(item, prior, statement):
-        return True
-    command = item.action_input or item.target
-    if not re.search(r"(?:^|[;&])\s*git (?:--no-pager )?log --oneline(?: -\d+)?\s*(?:[;&]|$)", command):
-        return False
-    if not re.search(r"(?:^|[;&])\s*git status\s*$", command):
-        return False
-    status = re.search(r"(?m)^On branch (\S+)\nnothing to commit, working tree clean$", item.excerpt)
-    head = re.search(r"(?m)^([0-9a-f]{7,40})\b", item.excerpt)
-    if not status or not head:
-        return False
-    branch = re.escape(status[1])
-    return bool(
-        re.search(rf"(?<![\w./-]){branch}(?![\w/-])", statement)
-        and re.search(rf"\b{head[1]}[0-9a-f]*\b", statement)
-        and any(
-            _repository_observation(old)
-            and old.working_dir == item.working_dir
-            and re.search(rf"(?m)^On branch {branch}$", old.excerpt)
-            for old in prior
-        )
     )
 
 
@@ -1995,36 +1936,6 @@ def _failed_check(item: EvidenceRecord) -> bool:
             )
         )
     ) and (item.outcome == "error" or item.exit_code not in (0, None))
-
-
-def status_holds(
-    status: str, refs: tuple[str, ...], allowed: set[str], evidence_lookup, about: str = "behaviour"
-) -> bool:
-    """A status stands only on Evidence the requirement's linked Claims cite.
-
-    ``met`` needs a passing test run. A requirement about the state of the repository, which no
-    test exercises, is also met on a successful shell command that only inspects (the read,
-    search and safe classes: git status, git log, ls). Such a command runs no project code and
-    cannot show how code behaves, so it never settles a behaviour requirement.
-
-    A run recorded with class ``other`` is a test attempt whose command status says nothing about
-    the tests (``pytest …; echo done``, ``pytest … || true``): exit code 0 is the shell's, so it is
-    no passing test run, whatever its output shows.
-    """
-    cited = [item for ref in refs if ref in allowed and (item := evidence_lookup(ref)) is not None]
-    if status == "met":
-        # Never re-close on a prior pass while a more recent linked failure is unaddressed.
-        failed_at = max(
-            (row.sequence for ref in allowed if (row := evidence_lookup(ref)) and _failed_check(row)), default=0
-        )
-        return any(
-            item.sequence > failed_at
-            and (is_passing_test(item) or (about == "repository_state" and _repository_observation(item)))
-            for item in cited
-        )
-    if status == "partial":
-        return any(item.kind != "change" for item in cited)
-    return status == "unverified"
 
 
 def _project_coverage(

@@ -41,7 +41,7 @@ async def _met_on_a_passing_run(root, scope, *, read_source=True):
                 claims=[claim("pytest test_total.py passed.", ["E-001", "E-002"], scope)], coverage={"R1": ["<new:0>"]}
             )
         ],
-        [verdict("R1", "met", ["E-002"])],
+        [verdict("R1", "met", ["C-001"])],
     )
     gate, session = await open_gate(root, model)
     await set_requirements(session, "Return the total.")
@@ -155,7 +155,7 @@ async def test_passing_run_after_the_edit_restores_met(tmp_path):
             coverage={"R1": ["<new:0>"]},
         )
     )
-    model.verdicts = [verdict("R1", "met", ["E-004"])]
+    model.verdicts = [verdict("R1", "met", ["C-002"])]
     await gate.update_brief()
 
     assert (await review(gate))["requirement_statuses"] == _MET
@@ -175,5 +175,5 @@ async def test_met_on_the_run_before_the_edit_is_not_accepted(tmp_path):
     )
     await gate.update_brief()
 
-    # The assessment keeps citing E-002, the run made before the edit: the new Claim does not cite it.
+    # The assessment keeps citing C-001, which expired after the edit.
     assert (await review(gate))["requirement_statuses"] == _LAPSED

@@ -68,8 +68,9 @@ async def test_request_bookkeeping_without_saved_state(tmp_path):
     gate, _ = await open_gate(tmp_path.resolve(), RecordedModel())
 
     gate.acknowledge_request(0)
-    assert gate._inspection_action() == {}
-    assert gate._redirect_once(review=True) is None
+    gate.confirm_inspection(["R1"])
+    gate.begin_request()
+    assert gate.pending_brief() is None
     assert STATE not in gate.state()
 
 

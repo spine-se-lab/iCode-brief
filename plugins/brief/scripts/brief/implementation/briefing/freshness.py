@@ -18,7 +18,9 @@ def evidence_status(snapshot: ClaimSnapshot, evidence: tuple[EvidenceRecord, ...
     lines = [f"Recorded through {recorded}; maintained through {maintained}; pending {len(pending)}."]
     if pending:
         lines.append(f"Pending window: {evidence_id(min(pending))}..{evidence_id(max(pending))}.")
-    if not state.last_maintenance_ok:
+    if state.last_maintenance_error == "partial_delta":
+        lines.append("Some Claim updates were rejected. The processed evidence cursor includes the accepted updates.")
+    elif not state.last_maintenance_ok:
         lines.append(
             "Last maintenance failed; pending evidence has not been marked as processed. Use Maintain to retry."
         )

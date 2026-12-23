@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 
 import pytest
-from brief_testing import RecordedModel, open_gate, record_test_run
+from brief_testing import RecordedModel, open_gate, record_edit, record_test_run
 from plugins.brief.scripts.brief.implementation.evidence.observation import ToolObservation, record_observation
 from plugins.brief.scripts.brief.implementation.gate.controller import STATE
 from plugins.brief.scripts.brief.implementation.ports import ModelReply
@@ -147,22 +147,15 @@ async def _masked_run(session, step):
     )
 
 
-async def _inspect(gate, review):
-    """Answer a review that asks for an inspection as the agent and the host do."""
-    assert review["outcome"] == "needs_inspect"
-    refs = review["next_action"]["refs"]
-    await gate.inspect(refs)
-    gate.confirm_inspection(refs)
-    gate.begin_request()
-
-
-async def test_failed_reassessment_after_inspection_is_asked_again(tmp_path):
-    """The one-requirement assessment that follows a confirmed inspection can fail too."""
+async def test_failed_reassessment_after_change_is_asked_again(tmp_path):
+    """An unchanged review needs no inspection. New work can require another assessment."""
     model = PartialModel("timeout", failing_calls=frozenset({2}))
     gate, session, first = await _reviewed(tmp_path.resolve(), model)
     assert first["requirement_statuses"]["partial"] == ["R1"]
     assert not session.needs_assessment("R1")  # a standing status: an ordinary review does not ask again
-    await _inspect(gate, await gate.review_brief())
+    assert (await gate.review_brief())["assessment"]["partial"] == 1
+    assert model.calls.count(_ASSESSMENT) == 1
+    await record_edit(session, "test_other.py", step=2)
 
     resumed = await gate.review_brief()
     assert resumed["outcome"] == "review_incomplete"
@@ -176,7 +169,7 @@ async def test_failed_reassessment_after_inspection_is_asked_again(tmp_path):
     assert again["assessment_error"] == ""
     assert model.calls.count(_ASSESSMENT) == 3
 
-    # Positive control: the continuation is used once it has run.
+    # Positive control: the successful retry is cached.
     await gate.review_brief()
     assert model.calls.count(_ASSESSMENT) == 3
 
@@ -187,7 +180,6 @@ async def test_failed_assessment_does_not_count_as_a_review_without_progress(tmp
     await session.goals.replace(GoalState("Fix total", (GoalConclusion("Return the total.", tag="criteria"),)))
     await _masked_run(session, 1)
     await gate.automatic_brief()
-    await _inspect(gate, await gate.review_brief())
     first = await gate.review_brief()
     assert (first["outcome"], first["assessment_error"]) == ("review_ready", "")
     assert first["requirement_statuses"]["by_rule"] == ["R1"]
