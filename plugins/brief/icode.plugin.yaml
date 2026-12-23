@@ -1,13 +1,14 @@
 plugin_api: 1
 id: spine-se-lab/brief
 # The part after + is the build number the README title and the commit subjects use.
-version: 0.2.15-preview.2+0090
+version: 0.2.15-preview.2+0091
 name: Brief
 description: Requirements, evidence, claims and progressive inspection for coding sessions.
 components:
   # The manifest-driven entry, for a host that implements extension.host_source.v1.
-  # The released iCode does not read this file: its extension loader imports the
-  # plugin root __init__.py (see x-brief-integration.loaded_entry).
+  # iCode 0.41.0 reads this file only for the `icode plugin` commands and does not
+  # offer that feature. Its extension loader imports the plugin root __init__.py
+  # instead (see x-brief-integration.loaded_entry).
   extension/brief:
     path: scripts/brief
     runtime: host

@@ -77,7 +77,7 @@ class CallbackModel(SelectedModel):
 
 
 class ProfileModel(SelectedModel):
-    """Use the 0076 profile transport for every request, including short checks."""
+    """Send every request on the selected profile, including short checks."""
 
     async def complete(self, **request):
         with self.bind(None):

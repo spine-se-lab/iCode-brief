@@ -1,0 +1,78 @@
+# 与 iCode 的集成
+
+本文面向维护 Brief 或适配新版 iCode 的开发者。适用于 iCode 0.41.0。
+
+## 加载方式
+
+iCode 将 `extensions/brief/` 作为 Python 扩展加载，入口为插件根目录的 `__init__.py`。插件不修改 iCode 源码，也不需要额外安装 Python 包。
+
+`icode.plugin.yaml` 是 `icode plugin` 命令使用的插件清单，扩展加载器不读取它。清单要求的 `extension.host_source.v1` 尚未由 iCode 提供，其中 `group/daily` 的绑定格式也不符合 0.41.0 的校验规则，因此 `icode plugin validate` 和 `icode plugin install` 目前不可用。
+
+## 扩展接口
+
+`__init__.py` 使用以下公开接口：
+
+| 接口 | 函数 | 用途 |
+| --- | --- | --- |
+| `@extension.runtime` | `start` | 为主会话创建运行实例，会话关闭时释放 |
+| `@extension.on_user_input` | `capture` | 保存用户原话，识别状态查询 |
+| `@extension.context` | `instructions` | 每回合提供工具说明和阅读说明，处理待整理的证据 |
+| `@extension.after_tool` | `stage` | 暂存工具调用与结果，在时限内整理先前已确认的证据 |
+| `extension.on_tool_result` | `confirm_tool_result` | 核对最终结果，写入证据 |
+| `@extension.before_model` | `offer` | 请求模型前投递新版简报 |
+| `@extension.after_model` | `reply` | 保存智能体的回复，标记回合结束时待处理的证据 |
+
+四个工具按 `tools/brief.yaml` 注册。
+
+除公开接口外，插件还引用了 iCode 的模型客户端、会话与平台工具，以及弹窗使用的终端界面组件。这些内部接口可能随版本变化，集中在 `__init__.py` 和 `scripts/brief/adapters/` 中。升级 iCode 后，请重新运行插件测试，并在实际会话中检查。
+
+### 输入与输出
+
+![Brief 在 iCode 中的输入、处理与输出，实线为公开扩展接口，虚线为 iCode 内部接口](images/host-interfaces.svg)
+
+简报通过 `before_model` 返回的上下文更新投递，不修改工具结果。
+
+子智能体、工作流节点和旁路提问不创建 Brief 运行实例。
+
+## 维护请求
+
+- 维护请求通过 iCode 的模型客户端发送，使用模型配置中的服务地址和密钥。
+- 单次请求的输出上限为 16,384 token。
+- OpenAI 兼容服务默认使用 `temperature=0` 和 JSON 模式。服务明确拒绝其中一项时，改用模型配置自身的选项重试一次，此后沿用。
+- Anthropic 服务不发送 `temperature`、`response_format` 和 `thinking`，由提示词要求返回 JSON。
+- 使用 OpenRouter 和 `deepseek-openai` 时，维护请求关闭推理。
+- 用户设置中没有可用的当前模型时，改用 iCode 在回调中提供的模型，请求受 iCode 的扩展用量限制。
+
+## 目录结构
+
+```text
+plugins/brief/
+├── __init__.py          iCode 加载的入口
+├── icode.plugin.yaml    插件清单
+├── tools/               四个工具的定义
+├── hooks/ contexts/ runtime/ model/ ui/
+│                        其他扩展点的定义，供支持清单加载的宿主使用，加载时会校验
+├── scripts/brief/
+│   ├── adapters/        与 iCode 对接的代码
+│   └── implementation/  要求、证据、结论和复核的核心逻辑
+├── shortcuts/brief.md   `/brief` 快捷指令模板
+├── agents/              评测用智能体配置
+├── status.py            命令行状态查看，不依赖 iCode
+├── patches/             iCode 源码的可选补丁
+├── docs/                插件文档
+└── tests/               插件测试
+```
+
+## 测试
+
+在 iCode 源码根目录执行：
+
+```bash
+uv run pytest plugins/brief/tests
+```
+
+`test_host_flow.py` 通过 iCode 的扩展接口运行插件，覆盖用户输入、工具结果、简报投递和复核。适配新版 iCode 时，先检查该文件的结果。
+
+构建号同时写在 `icode.plugin.yaml` 的 `version` 和 README 标题中，测试会检查两者是否一致。
+
+修改 `shortcuts/brief.md` 时，需同步修改 `scripts/brief/adapters/shortcuts/brief.md`。插件按模板全文识别状态查询，修改后用户需要重新复制模板。
