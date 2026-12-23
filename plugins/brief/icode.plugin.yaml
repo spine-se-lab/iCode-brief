@@ -1,6 +1,6 @@
 plugin_api: 1
 id: spine-se-lab/brief
-# The part after + is the build number the README title and the commit subjects use.
+# The part after + is the build number the newest CHANGELOG.md section and the commit subjects use.
 version: 0.2.15-preview.2+0091
 name: Brief
 description: Requirements, evidence, claims and progressive inspection for coding sessions.

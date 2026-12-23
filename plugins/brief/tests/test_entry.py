@@ -69,10 +69,12 @@ def test_manifest_driven_entry_lacks_the_points_only_the_loaded_entry_registers(
     assert events == {ObservedResult, ModelRequest, ModelReply}
 
 
-def test_manifest_and_readme_carry_the_same_build_number():
+def test_manifest_and_changelog_carry_the_same_build_number():
     version = _manifest()["version"]
-    title = (_ROOT / "README.md").read_text(encoding="utf-8").splitlines()[0]
+    changelog = (_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
 
     build = re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\+(\d{4})", version)
     assert build is not None, version
-    assert title.startswith(f"# Brief {build.group(1)} ")
+    newest = re.search(r"^## (.+)$", changelog, re.MULTILINE)
+    assert newest is not None
+    assert newest.group(1) == build.group(1)

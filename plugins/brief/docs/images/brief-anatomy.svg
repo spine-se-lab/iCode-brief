@@ -28,7 +28,7 @@
 <text x="66" y="230" class="m">Claims (1 total, 1 active, 1 shown):</text>
 <text x="66" y="251" class="m">- C-001 [grounding=repo-test] 原有分页测试全部通过。 (E-003)</text>
 <text x="548" y="230" class="n" style="fill:#0C6F97">结论 C</text>
-<text x="618" y="230" class="s">对进展的判断</text>
+<text x="618" y="230" class="s">后续步骤所依据的事实与决定</text>
 <text x="618" y="251" class="s">方括号内为依据类型，括号内为证据</text>
 <path d="M66 264H866" stroke="#0C6F97" stroke-opacity=".28"/>
 <text x="66" y="286" class="m">Evidence recorded: E-003</text>

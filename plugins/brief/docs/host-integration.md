@@ -73,6 +73,6 @@ uv run pytest plugins/brief/tests
 
 `test_host_flow.py` 通过 iCode 的扩展接口运行插件，覆盖用户输入、工具结果、简报投递和复核。适配新版 iCode 时，先检查该文件的结果。
 
-构建号同时写在 `icode.plugin.yaml` 的 `version` 和 README 标题中，测试会检查两者是否一致。
+构建号同时写在 `icode.plugin.yaml` 的 `version` 和 `CHANGELOG.md` 最新一节的标题中，测试会检查两者是否一致。
 
 修改 `shortcuts/brief.md` 时，需同步修改 `scripts/brief/adapters/shortcuts/brief.md`。插件按模板全文识别状态查询，修改后用户需要重新复制模板。
