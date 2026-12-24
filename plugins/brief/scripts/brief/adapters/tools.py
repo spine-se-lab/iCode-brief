@@ -21,7 +21,7 @@ async def inspect_brief(
     ctx: ToolContext,
     refs: Annotated[
         list[str],
-        "Any mix of: IDs (goal, R1 requirement, K1 constraint, C-001 claim, E-001 evidence); a repository file path, for the recorded evidence that names it; a question in plain words, to search requirements and active Claims; claims for all recorded Claims including inactive history; failure_review for all historical failed checks; contract_review for the full requirement/claim comparison records; [] for full Brief",
+        "Any mix of: IDs (goal, R1 requirement, K1 constraint, C-001 claim, E-001 evidence); a repository file path, for the recorded evidence that names it; a question in plain words, to search requirements, constraints and active Claims; claims for all recorded Claims including inactive history; failure_review for all historical failed checks; contract_review for the full requirement/claim comparison records; [] for full Brief",
     ],
 ) -> str:
     """Look up what this session has already recorded: which checks ran and what they showed, which
@@ -29,7 +29,7 @@ async def inspect_brief(
     Use it whenever that history can save a step: before editing code an earlier check covered, before
     repeating a check, or when a one-line Brief row is not enough to decide what to do next.
     Pass IDs from the Brief, a file path, or a question such as "Which requirements cover login?".
-    Questions search all requirements and active Claims, returning up to five matches.
+    Questions search all requirements, constraints and active Claims, returning up to five matches.
     Look up constraints by K-ID, Evidence by E-ID or file path and inactive Claims by C-ID.
     Use ["claims"] for all recorded Claims with Evidence IDs, ["failure_review"] for historical failures
     or ["contract_review"] for the full comparison records behind a review; they combine with IDs.

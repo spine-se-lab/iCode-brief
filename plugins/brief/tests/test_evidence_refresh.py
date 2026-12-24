@@ -264,11 +264,12 @@ async def test_chinese_questions_fall_back_to_words_and_keep_exact_file_lookup(t
     for question in ("禁止空密码登录", "上次读过src/登录.py吗\uff1f", "检查过src/登录.py", "src/登录.py?"):
         text = await gate.inspect([question])
         assert "matched by keyword" in text and "- R1:" in text
-        assert "requirements and active Claims only" in text and "failure_review" not in text
-    for term in ("saffron", "仅限本地操作"):
-        text = await gate.inspect([term])
-        assert "No requirement or active Claim matched" in text
-        assert "Open constraints" not in text and "K1" not in text and "E-001" not in text
+        assert "requirements, constraints and active Claims only" in text and "failure_review" not in text
+    text = await gate.inspect(["仅限本地操作"])
+    assert "matched by keyword" in text and "- K1: 仅限本地操作" in text
+    assert "Open constraints: 1/1 (K1)" in text
+    text = await gate.inspect(["saffron"])
+    assert "No requirement, constraint or active Claim matched" in text and "E-001" not in text
     assert "仅限本地操作" in await gate.inspect(["K1"])
     assert "E-001" in await gate.inspect(["src/登录.py"])
     assert "matched by" not in await gate.inspect(["missing.py"])
@@ -286,7 +287,7 @@ async def test_question_candidates_exclude_raw_evidence_and_stale_claims_before_
             matches = [
                 {"id": "C-001", "why": "addition"},
                 {"id": "E-001", "why": "forbidden"},
-                {"id": "K1", "why": "forbidden"},
+                {"id": "K1", "why": "deployment restriction"},
             ]
             if len(inputs) == 1:
                 matches.append({"id": "R1", "why": "sum requirement"})
@@ -307,17 +308,18 @@ async def test_question_candidates_exclude_raw_evidence_and_stale_claims_before_
         )
     )
     text = await gate.inspect(["Sum?"])
-    assert inputs[-1] == {"R1": "Return the sum", "C-001": "Sum"}
+    assert inputs[-1] == {"R1": "Return the sum", "K1": "Do not deploy", "C-001": "Sum"}
     assert "- C-001: Sum" in text and "Match: addition" in text
     assert "- R1: Return the sum" in text and "Not yet reviewed" in text
+    assert "- K1: Do not deploy [Not yet reviewed]" in text
     assert "Covered by:" not in text
-    assert all(word not in text for word in ("forbidden", "E-001", "K1", "Evidence", "cat total.py", "private output"))
+    assert all(word not in text for word in ("forbidden", "E-001", "Evidence", "cat total.py", "private output"))
     assert "E-001" in await gate.inspect(["C-001"])
     await record_observation(session.evidence, shell("touch total.py"))
     text = await gate.inspect(["Sum?"])
-    assert set(inputs[-1]) == {"R1"} and "No requirement" in text
-    assert "C-001" not in text and "E-001" not in text and "K1" not in text
-    assert "requirements and active Claims only" in text and "failure_review" not in text
+    assert set(inputs[-1]) == {"R1", "K1"} and "- K1: Do not deploy" in text
+    assert "C-001" not in text and "E-001" not in text
+    assert "requirements, constraints and active Claims only" in text and "failure_review" not in text
     assert "C-001" in await gate.inspect(["claims"])
     assert "private output" in await gate.inspect(["E-001"])
 

@@ -466,20 +466,24 @@ class BriefGate:
                 sections.append(await session.inspect(rest))
                 searches = session.last_searches
             if searches:
-                # Count all requirements, independently of the ranked matches.
-                ids = [key for key, _ in requirement_entries(session.goals.snapshot()) if key.startswith("R")]
+                # Count the full contract independently of the ranked matches.
+                ids = [key for key, _ in requirement_entries(session.goals.snapshot())]
                 if ids:
                     markers = session.open_markers()
-                    remaining = [key for key in ids if key in markers]
-                    detail = f" ({_listed(remaining)})" if remaining else ""
-                    summary = [f"Open requirements: {len(remaining)}/{len(ids)}{detail}"]
+                    summary = []
+                    for prefix, label in (("R", "requirements"), ("K", "constraints")):
+                        group = [key for key in ids if key.startswith(prefix)]
+                        if group:
+                            remaining = [key for key in group if key in markers]
+                            detail = f" ({_listed(remaining)})" if remaining else ""
+                            summary.append(f"Open {label}: {len(remaining)}/{len(group)}{detail}")
                     checks = session.current_claims().state.pending_status_checks
                     pending = [key for key in ids if key in checks]
                     if pending:
                         summary.append(f"Pending review: {_listed(pending)}")
                     sections.insert(0, "\n".join(summary))
                 else:
-                    sections.insert(0, "No requirements recorded yet.")
+                    sections.insert(0, "No requirements or constraints recorded yet.")
             result = "\n\n".join(sections)
             for identity, instruction in self._repeat_actions(self._conditions(session)).items():
                 if identity in refs:
