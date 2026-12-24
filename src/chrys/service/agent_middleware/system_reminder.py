@@ -560,9 +560,11 @@ class SystemReminderMiddleware(ChatMiddleware):
         workspace_section: bool = False,
         tool_names: list[str] | None = None,
         session_root: Path | None = None,
+        session_tmp_dir: str | None = None,
         file_read_available: bool = False,
         spill_quota: SpillQuota | None = None,
         catalog_pointer_enabled: bool = True,
+        catalog_relative_path: Path | None = None,
         skill_catalog_provider: Callable[[], str | None] | None = None,
         todo_state_provider: Callable[[], str | None] | None = None,
         background_tasks_provider: Callable[[], str | None] | None = None,
@@ -594,9 +596,11 @@ class SystemReminderMiddleware(ChatMiddleware):
             file_change_provider=file_change_provider,
             tool_names=tool_names,
             session_root=session_root,
+            session_tmp_dir=session_tmp_dir,
             file_read_available=file_read_available,
             spill_quota=spill_quota,
             catalog_pointer_enabled=catalog_pointer_enabled,
+            catalog_relative_path=catalog_relative_path,
             extension_contexts=extension_contexts,
         )
         sources = self._sources

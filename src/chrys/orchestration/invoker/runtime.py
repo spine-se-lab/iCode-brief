@@ -86,6 +86,8 @@ class ContextInputs(TypedDict):
     skip_local_history_for_service_context: NotRequired[bool]
     service_context_default_options: NotRequired[Mapping[str, Any] | None]
     tool_result_ceiling_tokens: NotRequired[int | None]
+    request_scope: NotRequired[RequestScope | None]
+    on_side_call_usage: NotRequired[Callable[[Mapping[str, Any]], None] | None]
 
 
 class ReminderInputs(TypedDict):
@@ -101,9 +103,11 @@ class ReminderInputs(TypedDict):
     memory_text: NotRequired[str]
     tool_names: NotRequired[list[str] | None]
     session_root: NotRequired[Path | None]
+    session_tmp_dir: NotRequired[str | None]
     file_read_available: NotRequired[bool]
     spill_quota: NotRequired[SpillQuota | None]
     catalog_pointer_enabled: NotRequired[bool]
+    catalog_relative_path: NotRequired[Path | None]
     skill_catalog_provider: NotRequired[Callable[[], str | None] | None]
     todo_state_provider: NotRequired[Callable[[], str | None] | None]
     background_tasks_provider: NotRequired[Callable[[], str | None] | None]
