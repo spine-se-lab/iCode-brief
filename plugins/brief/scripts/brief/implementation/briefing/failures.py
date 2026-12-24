@@ -36,29 +36,9 @@ def failed_check_reviews(snapshot: ClaimSnapshot, evidence: tuple[EvidenceRecord
     Claim text is only a legacy fallback when the stored output is empty.
     Staleness, merges and replacement affect the claim projection, not history.
     Recognized reproduction failures remain reviewable without Claim/requirement
-    links. Other self-script errors still require relevance; grep misses and
+    links. Other self-script errors require a recorded Claim; grep misses and
     unrelated patch errors stay out. A reproduction error is not a defect verdict.
     """
-    records = {item.id: item for item in snapshot.claims}
-    pending = [
-        ref
-        for identity, coverage in snapshot.state.requirement_coverage.items()
-        if identity.startswith("R")
-        for ref in (*coverage.claim_ids, *coverage.expired_ids)
-    ]
-    pending.extend(snapshot.state.historical_requirement_claim_ids)
-    predecessors: dict[str, list[str]] = {}
-    for claim in snapshot.claims:
-        if claim.superseded_by:
-            predecessors.setdefault(claim.superseded_by, []).append(claim.id)
-    related = set()
-    while pending:
-        identity = pending.pop()
-        if identity in related or identity not in records:
-            continue
-        related.add(identity)
-        pending.extend(records[identity].supporting_claim_ids)
-        pending.extend(predecessors.get(identity, ()))
     claims_by_evidence: dict[str, list] = {}
     for claim in sorted(snapshot.claims, key=lambda item: (item.created_step, item.id)):
         if claim.kind == "observation":
@@ -86,7 +66,7 @@ def failed_check_reviews(snapshot: ClaimSnapshot, evidence: tuple[EvidenceRecord
             or reported_failure
             or item.action_class == "reproduce"
             or (item.tool_kind == "shell" and is_verification_attempt(command))
-            or (item.action_class == "self_script" and any(c.id in related for c in claims))
+            or (item.action_class == "self_script" and claims)
         ):
             continue
         reviews.append(

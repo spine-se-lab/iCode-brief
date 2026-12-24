@@ -20,7 +20,7 @@ from ..evidence.actions import (
     extract_files,
     is_read_only_command,
     is_test_command,
-    observes_git_status,
+    observes_clean_tree,
     pipefail_test_stage,
 )
 from ..evidence.models import EvidenceRecord
@@ -2098,7 +2098,6 @@ def _claims_staled_by_changes(
     if not changes:
         return {}
     change_paths = {evidence_ref: _evidence_paths(evidence, repo_path) for evidence_ref, evidence in changes}
-    opaque_change_refs = tuple(evidence_ref for evidence_ref, evidence in changes if evidence.opaque_write)
     stale: dict[str, tuple[str, ...]] = {}
     for claim in claims:
         sources = (claim, *(records[item] for item in claim.supporting_claim_ids if item in records))
@@ -2136,10 +2135,10 @@ def _claims_staled_by_changes(
                 )
             )
         elif any(
-            _repository_observation(item) and observes_git_status(item.action_input or item.target)
+            _repository_observation(item) and observes_clean_tree(item.action_input or item.target, item.excerpt)
             for item in observations
         ):
-            # A repository snapshot can be empty or localized. Its scope does not depend on the output.
+            # Only an observation of a clean repository depends on every tracked path.
             related_changes = _unique(
                 (
                     *related_changes,
@@ -2152,8 +2151,6 @@ def _claims_staled_by_changes(
                     ),
                 )
             )
-        elif opaque_change_refs:
-            related_changes = _unique((*related_changes, *opaque_change_refs))
         related_changes = tuple(ref for ref in related_changes if (parse_evidence_id(ref) or 0) > observed_seq)
         if related_changes:
             stale[claim.id] = related_changes

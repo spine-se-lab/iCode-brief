@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 
 import pytest
-from brief_testing import ScriptedModel, claim, delta, open_gate, record_test_run, review, verdict
+from brief_testing import ScriptedModel, claim, delta, open_gate, record_test_run, review, set_requirements, verdict
 from plugins.brief.scripts.brief.implementation.evidence.models import is_passing_test
 from plugins.brief.scripts.brief.implementation.evidence.observation import ToolObservation, record_observation
 from plugins.brief.scripts.brief.implementation.evidence.semantics import read_coverage
@@ -119,3 +119,35 @@ async def test_a_possible_write_only_questions_reads_of_its_target():
         "app.ts": "unknown",
         "other.ts": "unchanged",
     }
+
+
+@pytest.mark.parametrize(
+    ("suffix", "code", "passed"),
+    [
+        (" && pytest -q", 1, False),
+        (" && pytest -q || true", 0, False),
+        ("; pytest -q", 0, True),
+        (" && pytest -q", 0, True),
+    ],
+)
+async def test_named_write_survives_a_compound_test(suffix, code, passed):
+    edit, check = await record_observation(EvidenceTracker(), shell("cp fixed.py total.py" + suffix, code, "output"))
+    assert edit.may_have_changed_files and edit.files == ("total.py",)
+    assert check.exit_code == code and check.excerpt == "output"
+    assert is_passing_test(check) is passed
+
+
+async def test_failure_without_a_following_check_is_not_a_write():
+    (error,) = await record_observation(EvidenceTracker(), shell("cp missing.py total.py", 1, "missing"))
+    assert error.kind == "error" and not error.may_have_changed_files
+
+
+async def test_opaque_edit_does_not_drop_unrelated_file_observations(tmp_path):
+    model = ScriptedModel([delta(claims=[claim("Notes", ["E-001"], [])], coverage={"R1": ["<new:0>"]})])
+    gate, session = await open_gate(tmp_path, model)
+    await set_requirements(session, "Read the notes")
+    await record_observation(session.evidence, shell("cat notes.txt", 0, "notes"))
+    await gate.update_brief()
+    assert session.current_claims().state.active_ids == ("C-001",)
+    await record_observation(session.evidence, shell("git apply changes.patch && pytest", 1, "failed"))
+    assert session.current_claims().state.active_ids == ("C-001",)

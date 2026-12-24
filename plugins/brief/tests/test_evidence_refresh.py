@@ -7,11 +7,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 
 import pytest
 from brief_testing import ScriptedModel, claim, delta, open_gate, review, set_requirements, verdict
 from plugins.brief.scripts.brief.implementation.briefing.failures import failed_check_reviews
+from plugins.brief.scripts.brief.implementation.claims.inspection import ClaimInspector
 from plugins.brief.scripts.brief.implementation.claims.models import (
     ClaimRecord,
     ClaimSnapshot,
@@ -26,6 +28,8 @@ from plugins.brief.scripts.brief.implementation.evidence.observation import Tool
 from plugins.brief.scripts.brief.implementation.evidence.semantics import read_coverage
 from plugins.brief.scripts.brief.implementation.evidence.tracker import EvidenceTracker
 from plugins.brief.scripts.brief.implementation.model_calls.policy import ModelCallError
+from plugins.brief.scripts.brief.implementation.ports import ModelReply
+from plugins.brief.scripts.brief.implementation.task_contract.models import GoalConclusion, GoalState
 
 
 def shell(command, code=0, output=""):
@@ -33,7 +37,15 @@ def shell(command, code=0, output=""):
 
 
 @pytest.mark.parametrize(
-    "command", ["git status --short", "git status --porcelain=v2", "git status -z", "git -c color.status=no status"]
+    "command",
+    [
+        "git status --short",
+        "git status --porcelain=v2",
+        "git status -z",
+        "git -c color.status=no status",
+        "git status -s",
+        "git status --porcelain",
+    ],
 )
 async def test_empty_repository_snapshot_needs_one_new_review_after_write(tmp_path, command):
     model = ScriptedModel(
@@ -52,6 +64,20 @@ async def test_empty_repository_snapshot_needs_one_new_review_after_write(tmp_pa
     assert (await review(gate))["requirement_statuses"]["met"] == ["R1"]
     await review(gate)
     assert len(model.asked) == 2
+
+
+@pytest.mark.parametrize(
+    ("command", "output"), [("git status --short -- total.py", ""), ("git status -s", " M total.py")]
+)
+async def test_status_of_one_path_or_dirty_tree_does_not_expire_after_unrelated_write(tmp_path, command, output):
+    model = ScriptedModel([delta(claims=[claim("Observed total.py", ["E-001"], [])], coverage={"R1": ["<new:0>"]})])
+    gate, session = await open_gate(tmp_path, model)
+    await set_requirements(session, "Check total.py")
+    await record_observation(session.evidence, shell(command, 0, output))
+    await gate.update_brief()
+    assert session.current_claims().state.active_ids == ("C-001",)
+    await record_observation(session.evidence, shell("touch other.py"))
+    assert session.current_claims().state.active_ids == ("C-001",)
 
 
 @pytest.mark.parametrize("command", ["python verify.py", "node -e 'check()'"])
@@ -74,8 +100,17 @@ async def test_linked_reproduction_failure_reopens_verdict(tmp_path, command):
     assert len(model.asked) == 2
 
 
-@pytest.mark.parametrize("command", ["git restore -s HEAD a.py 'b c.py'", "git checkout HEAD -- 'b c.py' a.py"])
-async def test_restore_records_all_literal_paths(command):
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git restore -s HEAD a.py 'b c.py'",
+        "git checkout v1.2 -- 'b c.py' a.py",
+        "touch a.py 'b c.py'",
+        "sed -i 's/a/b/' a.py 'b c.py'",
+        "sed -i '' -e 's/a/b/' a.py 'b c.py'",
+    ],
+)
+async def test_multi_file_change_records_all_literal_paths(command):
     (edit,) = await record_observation(EvidenceTracker(), shell(command))
     assert set(edit.files) == {"a.py", "b c.py"}
     assert not edit.opaque_write
@@ -104,6 +139,9 @@ async def test_ambiguous_pathspec_is_not_limited_to_last_file():
         ({"offset": 99}, "99|a\n100|b\n", (99, 100)),
         ({}, "1|a\n2|b... [truncated]\n\n[Truncated at line 2, file has 10 lines.]", (1, 1)),
         ({"limit": 2}, "unstructured", None),
+        ({"offset": 99, "limit": 2}, "last two lines", (99, -1)),
+        ({"line_range": [11, 13]}, "region", (11, 13)),
+        ({}, "rows\n[Showing lines 1-2000 of 2500. Use offset=2001 to continue.]", (1, 2000)),
     ],
 )
 async def test_partial_read_uses_only_complete_lines(args, output, expected):
@@ -114,7 +152,7 @@ async def test_partial_read_uses_only_complete_lines(args, output, expected):
 
 
 @pytest.mark.parametrize(
-    ("command", "freshness"), [("rm f.py", "changed"), ("git restore -- .", "unknown"), ("cp a.py f.py", "changed")]
+    ("command", "freshness"), [("rm f.py", "deleted"), ("git restore -- .", "unknown"), ("cp a.py f.py", "changed")]
 )
 async def test_reread_does_not_inherit_earlier_file_version(command, freshness):
     tracker = EvidenceTracker()
@@ -183,9 +221,11 @@ async def test_expired_script_failure_remains_in_history():
     await record_observation(tracker, ToolObservation("write_file", "filesystem.write", {"path": "check.sh"}))
     items = await record_observation(tracker, shell("bash check.sh", 1, "failed"))
     assert items[-1].action_class == "self_script"
+    unlinked = ClaimSnapshot(state=ClaimState(), claims=())
+    assert not failed_check_reviews(unlinked, items)
     state = ClaimState(requirement_coverage={"R1": RequirementCoverage(expired_ids=("C-001",))})
     original = ClaimRecord("C-001", "Failed", "observation", "", 2, evidence_refs=("E-002",), needs_refresh=True)
-    reviews = failed_check_reviews(ClaimSnapshot(state=state, claims=(original,)), items)
+    reviews = failed_check_reviews(ClaimSnapshot(state=ClaimState(), claims=(original,)), items)
     assert [row["evidence_id"] for row in reviews] == ["E-002"]
 
     store = ClaimStore(evidence_lookup=lambda ref: items[int(ref[2:]) - 1])
@@ -205,21 +245,83 @@ async def test_expired_script_failure_remains_in_history():
     assert [row["evidence_id"] for row in failed_check_reviews(restored, items)] == ["E-002"]
 
 
-async def test_question_search_includes_chinese_and_older_matching_output(tmp_path):
+async def test_chinese_questions_fall_back_to_words_and_keep_exact_file_lookup(tmp_path):
     class Offline:
         async def complete(self, **kwargs):
             raise ModelCallError("provider_error")
 
     gate, session = await open_gate(tmp_path, Offline())
-    await set_requirements(session, "禁止空密码登录")
-    await record_observation(session.evidence, shell("cat src/login.py", 0, "saffron"))
-    for i in range(40):
-        await record_observation(session.evidence, shell(f"cat other{i}.py", 0, "unrelated"))
-    assert "R1" in await gate.inspect(["禁止空密码登录"])
-    for question in ("上次读过src/login.py吗\uff1f", "saffron"):
+    await session.goals.replace(
+        GoalState(
+            "Login",
+            (
+                GoalConclusion("禁止空密码登录", tag="criteria"),
+                GoalConclusion("仅限本地操作", tag="constraint"),
+            ),
+        )
+    )
+    await record_observation(session.evidence, shell("cat src/登录.py", 0, "saffron"))
+    for question in ("禁止空密码登录", "上次读过src/登录.py吗\uff1f", "检查过src/登录.py", "src/登录.py?"):
         text = await gate.inspect([question])
-        assert "matched by keyword" in text and "E-001" in text
-    assert "matched by" not in await gate.inspect(["src/login.py"])
+        assert "matched by keyword" in text and "- R1:" in text
+        assert "requirements, constraints and active Claims only" in text and "failure_review" not in text
+    text = await gate.inspect(["仅限本地操作"])
+    assert "matched by keyword" in text and "- K1: 仅限本地操作" in text
+    assert "Open constraints: 1/1 (K1)" in text
+    text = await gate.inspect(["saffron"])
+    assert "No requirement, constraint or active Claim matched" in text and "E-001" not in text
+    assert "仅限本地操作" in await gate.inspect(["K1"])
+    assert "E-001" in await gate.inspect(["src/登录.py"])
+    assert "matched by" not in await gate.inspect(["missing.py"])
+    assert "saffron" in await gate.inspect(["E-001"])
+
+
+async def test_question_candidates_exclude_raw_evidence_and_stale_claims_before_maintenance(tmp_path):
+    inputs = []
+
+    class SearchModel(ScriptedModel):
+        async def complete(self, *, response_schema, user_prompt="", **kwargs):
+            if response_schema["title"] != "BriefRecordSearch":
+                return await super().complete(response_schema=response_schema, user_prompt=user_prompt, **kwargs)
+            inputs.append(json.loads(user_prompt)["candidates"])
+            matches = [
+                {"id": "C-001", "why": "addition"},
+                {"id": "E-001", "why": "forbidden"},
+                {"id": "K1", "why": "deployment restriction"},
+            ]
+            if len(inputs) == 1:
+                matches.append({"id": "R1", "why": "sum requirement"})
+            return ModelReply(json.dumps({"matches": matches}))
+
+    model = SearchModel([delta(claims=[claim("Sum", ["E-001"], ["total.py"])], coverage={"R1": ["<new:0>"]})])
+    gate, session = await open_gate(tmp_path, model)
+    await set_requirements(session, "Return the sum")
+    await record_observation(session.evidence, shell("cat total.py", 0, "private output"))
+    await gate.update_brief()
+    await session.goals.replace(
+        GoalState(
+            "Fix total",
+            (
+                GoalConclusion("Return the sum", tag="criteria"),
+                GoalConclusion("Do not deploy", tag="constraint"),
+            ),
+        )
+    )
+    text = await gate.inspect(["Sum?"])
+    assert inputs[-1] == {"R1": "Return the sum", "K1": "Do not deploy", "C-001": "Sum"}
+    assert "- C-001: Sum" in text and "Match: addition" in text
+    assert "- R1: Return the sum" in text and "Not yet reviewed" in text
+    assert "- K1: Do not deploy [Not yet reviewed]" in text
+    assert "Covered by:" not in text
+    assert all(word not in text for word in ("forbidden", "E-001", "Evidence", "cat total.py", "private output"))
+    assert "E-001" in await gate.inspect(["C-001"])
+    await record_observation(session.evidence, shell("touch total.py"))
+    text = await gate.inspect(["Sum?"])
+    assert set(inputs[-1]) == {"R1", "K1"} and "- K1: Do not deploy" in text
+    assert "C-001" not in text and "E-001" not in text
+    assert "requirements, constraints and active Claims only" in text and "failure_review" not in text
+    assert "C-001" in await gate.inspect(["claims"])
+    assert "private output" in await gate.inspect(["E-001"])
 
 
 @pytest.mark.parametrize("cancel", [True, False])
@@ -256,3 +358,22 @@ async def test_git_probe_reaps_its_child_on_timeout_or_cancellation(tmp_path, mo
             if child.returncode is None:
                 child.kill()
                 await child.wait()
+
+
+async def test_deleted_file_freshness_changes_when_recreated():
+    tracker = EvidenceTracker()
+    await record_observation(tracker, shell("cat f.py"))
+    await record_observation(tracker, shell("rm f.py"))
+    assert read_coverage(tracker.snapshot())[0].freshness == "deleted"
+    await record_observation(tracker, shell("touch f.py"))
+    assert read_coverage(tracker.snapshot())[0].freshness == "changed"
+
+
+async def test_search_has_no_candidate_cutoff_for_current_claims(tmp_path):
+    _, session = await open_gate(tmp_path, ScriptedModel())
+    await set_requirements(session, "Check every group")
+    claims = tuple(ClaimRecord(f"C-{n:03}", f"Group {n}", "observation", "", n) for n in range(1, 46))
+    active = tuple(item.id for item in claims[:-1])
+    snapshot = ClaimSnapshot(state=ClaimState(active_ids=active), claims=claims)
+    inspector = ClaimInspector(session.claims, session.evidence, session.goals, None, snapshot=snapshot)
+    assert set(inspector._search_candidates()) == {"R1", *active}

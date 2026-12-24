@@ -196,12 +196,13 @@ async def test_a_file_named_after_cd_is_read_and_checked_from_the_repository_roo
 
 
 @pytest.mark.parametrize(("cwd", "prefix"), [("sub", ""), ("", "cd sub && "), ("sub", "cd nested && ")])
-async def test_only_runner_targets_in_actual_directory_supply_source(tmp_path, cwd, prefix):
+@pytest.mark.parametrize("passed", [1, 2, 3])
+async def test_only_runner_targets_in_actual_directory_supply_source(tmp_path, cwd, prefix, passed):
     directory = "sub/nested" if "nested" in prefix else "sub"
     shown = await _shown(
         tmp_path.resolve(),
         prefix + "pytest -q test_a.py && cat test_b.py",
-        "1 passed in 0.01s",
+        f"{passed} passed in 0.01s",
         {
             "test_a.py": "def test_wrong(): pass",
             f"{directory}/test_a.py": "def test_real(): pass\nclass Helper:\n    def test_uncollected(self): pass",
@@ -209,6 +210,9 @@ async def test_only_runner_targets_in_actual_directory_supply_source(tmp_path, c
         },
         working_dir=cwd,
     )
-    assert shown["source_files"] == [f"{directory}/test_a.py"]
-    assert shown["source_definitions"] == ["test_real", "test_uncollected"]
+    if passed < 2:
+        assert "source_files" not in shown and "source_definitions" not in shown
+    else:
+        assert shown["source_files"] == [f"{directory}/test_a.py"]
+        assert shown["source_definitions"] == ["test_real", "test_uncollected"]
     assert not shown["tests"] and "verified_test_files" not in shown
