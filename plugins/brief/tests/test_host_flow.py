@@ -20,6 +20,7 @@ import pytest
 from brief_testing import claim, delta, verdict, with_every_requirement
 from plugins.brief import ProfileModel, status
 from plugins.brief.scripts.brief.adapters import model as model_module
+from plugins.brief.scripts.brief.adapters import routing
 from plugins.brief.scripts.brief.adapters.context import _template_prefix, lookup_refs, status_requested, task_input
 from plugins.brief.scripts.brief.adapters.session import config as config_module
 from plugins.brief.scripts.brief.adapters.session.tool_session import ToolBrief
@@ -27,7 +28,7 @@ from plugins.brief.scripts.brief.adapters.ui.commands import brief_history, stat
 from plugins.brief.scripts.brief.implementation.briefing.render import STATUS_ON_REVIEW_NOTE
 from plugins.brief.scripts.brief.implementation.gate.controller import STATE
 
-from chrys.extensions import ContextView, ToolResult
+from chrys.extensions import ContextState, ContextView, ToolResult
 from chrys.foundation import platform as platform_module
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.models.invocations import InvocationOrigin, current_invocation_origin
@@ -42,10 +43,15 @@ from chrys.foundation.tool_result_metadata import (
 from chrys.kernel import ChatResponse, Content, Message
 from chrys.service.agent_middleware.events.extension_hooks import ExtensionToolHooks
 from chrys.service.extension_events import new_analytics_id
+from chrys.service.extension_model import ExtensionModels
 from chrys.service.extension_runtime import ExtensionScope, current_extension_scope
 from chrys.service.extensions import bind_extension
+from chrys.service.llm.clients import create_client
 from chrys.service.plugins.managed_extensions import ManagedExtension
 from chrys.service.profiles.agents.schema import ToolsConfig
+from chrys.service.profiles.models.loader import load_profile_from_yaml
+from chrys.service.profiles.models.options import effective_chat_options
+from chrys.service.profiles.models.schema import ModelProfile
 from chrys.service.tools.packs import ToolBuild
 from chrys.service.tools.spill import bound_process_output
 
@@ -67,10 +73,13 @@ class Endpoint:
 
     def __init__(self, deltas=()):
         self.calls = []
+        self.models = []
+        self.profiles = []
         self.deltas = list(deltas)
         self.requirements = {"R1"}
 
     async def create_client(self, profile):
+        self.profiles.append(profile.id)
         return SimpleNamespace(aclose=self._closed)
 
     async def _closed(self):
@@ -80,6 +89,7 @@ class Endpoint:
         prompt = "\n".join(message.text or "" for message in messages)
         title = re.search(r'"title":\s*"([A-Za-z]+)"', prompt).group(1)
         self.calls.append(title)
+        self.models.append(options.get("model"))
         if title == "IssueRequirementExtraction":
             answer = _EXTRACTION
         elif title == "ClaimMaintenanceDelta":
@@ -248,6 +258,134 @@ _MANAGED = ManagedExtension(
 )
 
 
+@pytest.fixture
+async def live_model(home):
+    """Use the actual iCode client stack for route identity, with no provider requests."""
+    config = platform_module.get_platform().config_dir
+    models = config / "models"
+    models.mkdir(parents=True, exist_ok=True)
+    (config / "settings.yaml").write_text("model:\n  profile:\n    active: saved\n", encoding="utf-8")
+    for name in ("saved", "live"):
+        (models / f"{name}.yaml").write_text(
+            f"id: {name}\nname: {name}\nprovider: openai\nmodel_id: m1\nbase_url: https://{name}.invalid/v1\n"
+            """api_key: unused\nchat_options: '{"model":"wire-alias"}'\n""",
+            encoding="utf-8",
+        )
+    profile = load_profile_from_yaml(models / "live.yaml")
+    client = await create_client(profile, session_id=_SESSION)
+    try:
+        yield ExtensionModels(client, profile, effective_chat_options(profile), None)
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.parametrize("managed", [None, _MANAGED], ids=["manual", "managed"])
+async def test_automatic_profile_follows_the_live_transport(home, endpoint, live_model, managed):
+    host = Host(home, loaded_entry.extension, managed=managed)
+    host.scope.models = live_model
+    async with host:
+        await host.user_input(_REQUEST)
+        await host.runtime.update_requirements()
+        await host.runtime.inspect(["What is required?"])
+        assert endpoint.profiles == ["live"]
+        assert endpoint.models == ["wire-alias", "wire-alias"]
+        assert live_model.budget.calls == 0
+        assert not (host.bound.runtime.context.data_dir / "maintenance-profile.txt").exists()
+
+
+@pytest.mark.parametrize("change", ["endpoint", "key", "headers", "options", "selector", "session"])
+async def test_unknown_or_changed_route_never_falls_back(home, endpoint, live_model, change):
+    host = Host(home, loaded_entry.extension)
+    host.scope.models = live_model
+    path = platform_module.get_platform().config_dir / "models/live.yaml"
+    text = path.read_text(encoding="utf-8")
+    if change == "selector":
+        (host.bound.runtime.context.data_dir / "maintenance-profile.txt").write_text("missing", encoding="utf-8")
+    elif change == "session":
+        with pytest.raises(ValueError, match="different session"), current_extension_scope.set(host.scope):
+            routing._headless_profile("another")
+        return
+    else:
+        text = {
+            "endpoint": text.replace("live.invalid", "saved.invalid"),
+            "key": text.replace("unused", "changed"),
+            "headers": text + """http_headers: '{"X-Tenant":"other"}'\n""",
+            "options": text.replace("wire-alias", "other"),
+        }[change]
+        path.write_text(text, encoding="utf-8")
+    async with host:
+        assert host.runtime.model.maintenance_notice
+        assert endpoint.profiles == []
+        assert live_model.budget.calls == 0
+
+
+async def test_tui_rebuild_uses_live_profile_and_respects_explicit_selection(home, endpoint, live_model, monkeypatch):
+    config = platform_module.get_platform().config_dir
+    engine = SimpleNamespace(active_model_profile=None)
+    monkeypatch.setattr(routing, "session_app", lambda runtime: SimpleNamespace(engine=engine))
+    for selected, override in (("live", None), ("saved", None), ("live", "saved")):
+        engine.active_model_profile = load_profile_from_yaml(config / "models" / f"{selected}.yaml")
+        host = Host(home, loaded_entry.extension)
+        if override:
+            (host.bound.runtime.context.data_dir / "maintenance-profile.txt").write_text(override, encoding="utf-8")
+        async with host:
+            assert host.runtime.model.profile.id == (override or selected)
+            assert host.runtime.model.profile is not engine.active_model_profile
+
+
+@pytest.mark.parametrize("managed", [None, _MANAGED], ids=["manual", "managed"])
+@pytest.mark.parametrize("selector", [None, "missing", "../brief-test", "wrong-id"])
+async def test_unconfirmed_route_keeps_records_without_sending_them(home, endpoint, managed, selector):
+    host = Host(home, loaded_entry.extension, managed=managed)
+    host.select_maintenance_profile()
+    config = platform_module.get_platform().config_dir
+    (config / "settings.yaml").write_text("model:\n  profile:\n    active: brief-test\n", encoding="utf-8")
+    (config / "models/wrong-id.yaml").write_text(_PROFILE, encoding="utf-8")
+    path = host.bound.runtime.context.data_dir / "maintenance-profile.txt"
+    if selector is None:
+        path.unlink()
+    else:
+        path.write_text(selector, encoding="utf-8")
+    # Same public model identity as the saved profile, different endpoint.
+    session = ModelProfile(id="other", name="other", provider="openai", model_id="m1", base_url="https://other.invalid")
+    host.scope.models = ExtensionModels(None, session, {}, None)
+    async with host:
+        await host.user_input(_REQUEST)
+        await host.shell("pytest test_total.py", "1 passed")
+        await host.shell("git status", "clean")
+        context = host.bound.contexts[0]
+        note = await context.declaration.func(context.turn_context(_REQUEST))
+        assert "maintenance-profile.txt" in note
+        for name in ("update_brief_requirements", "update_brief", "review_brief"):
+            result = await host.tools[name].invoke(arguments={}, skip_parsing=True)
+            assert "maintenance-profile.txt" in str(result)
+        assert host.queued() == 2
+        status = await context.declaration.func(context.turn_context("/brief status"))
+        assert "maintenance-profile.txt" in status
+        assert status_snapshot(host.runtime).queued_observations == 2
+        assert endpoint.calls == []
+        assert host.scope.models.budget.calls == 0
+
+
+async def test_explicit_route_uses_profile_options_for_extraction_and_search(home, endpoint):
+    host = Host(home, loaded_entry.extension)
+    host.select_maintenance_profile()
+    profile = platform_module.get_platform().config_dir / "models/brief-test.yaml"
+    profile.write_text(_PROFILE + """chat_options: '{"model":"wire-alias"}'\n""", encoding="utf-8")
+    async with host:
+        await host.user_input(_REQUEST)
+        await host.runtime.update_requirements()
+        await host.runtime.inspect(["What is required?"])
+        assert endpoint.calls == ["IssueRequirementExtraction", "BriefRecordSearch"]
+        assert endpoint.models == ["wire-alias", "wire-alias"]
+    # Removing the selection on a rebuild keeps local lookup available, including keyword search.
+    (host.bound.runtime.context.data_dir / "maintenance-profile.txt").unlink()
+    async with Host(home, loaded_entry.extension) as restored:
+        assert _REQUIREMENT in await restored.runtime.inspect(["R1"])
+        assert _REQUIREMENT in await restored.runtime.inspect(["sum of its arguments"])
+        assert len(endpoint.models) == 2
+
+
 @pytest.mark.parametrize("managed", [None, _MANAGED], ids=["manual", "managed"])
 async def test_turn_reaches_the_brief_and_the_review_through_the_host(home, endpoint, managed):
     endpoint.deltas.append(
@@ -298,6 +436,7 @@ async def test_turn_reaches_the_brief_and_the_review_through_the_host(home, endp
         assert history
 
     assert status.snapshot(home / "session")["assessments"] == {"R1": "met"}
+    assert status.snapshot(home / "session")["pending_review"] == []
     async with Host(home, loaded_entry.extension, managed=managed) as restored:
         assert brief_history(restored.runtime) == history
         assert status_snapshot(restored.runtime).processed_evidence == 2
@@ -373,8 +512,23 @@ _LONG_OUTPUT = "logged output\n" * 700
         # A shortened result shows no test outcome; the edit the script made is still recorded.
         (_EDIT_THEN_TEST, _LONG_OUTPUT + "1 passed", 0, 256, [("change", "change", "cp fixed.py total.py")]),
         ("pytest test_total.py", _LONG_OUTPUT + "1 passed", 0, 256, []),
+        (
+            "mv next.py calc.py && python -m unittest",
+            _LONG_OUTPUT + "FAILED",
+            1,
+            256,
+            [("change", "change", "mv next.py calc.py")],
+        ),
     ],
-    ids=["passed", "failed", "failed-status-in-text", "edit-then-test", "shortened-edit-then-test", "shortened-test"],
+    ids=[
+        "passed",
+        "failed",
+        "failed-status-in-text",
+        "edit-then-test",
+        "shortened-edit-then-test",
+        "shortened-test",
+        "shortened-failed-chain",
+    ],
 )
 async def test_what_a_shell_result_the_host_reports_leaves_in_the_record(
     home, endpoint, command, output, exit_code, budget, recorded
@@ -453,7 +607,7 @@ def test_brief_lookup_does_not_change_the_task():
     command = _template_prefix()
     old = _template_prefix("legacy.md")
     previous = re.sub(r"(?m)^- `check <问题或文件路径>`.*\n", "", old)
-    for prefix in ("/brief ", command, old, previous):
+    for prefix in ("/brief ", "/icode/brief:shortcut/brief ", command, old, previous):
         assert task_input(prefix + "check 前三个claim") is None
         assert task_input(prefix + "没有关闭的requirements") is None
         assert lookup_refs(prefix + "check R1 的改动包含哪些文件") == ["R1 的改动包含哪些文件"]
@@ -527,3 +681,64 @@ async def test_restore_ignores_old_lookup_but_preserves_project_input(home, endp
         session = await gate.ready()
         assert [item["text"] for item in gate.state()[STATE]["user_inputs"]] == [_REQUEST]
         assert not gate.requirements_outdated(session)
+
+
+@pytest.mark.parametrize("expansion", ["Summarize this: Replace the tables.", "/brief update goal Replace the tables."])
+async def test_other_shortcut_preserves_typed_request(home, endpoint, expansion):
+    host = Host(home, loaded_entry.extension)
+    host.select_maintenance_profile()
+    async with host:
+        await host.scope.events.input(
+            new_analytics_id(),
+            expansion,
+            source="command",
+            injected=False,
+            typed="/summarize",
+        )
+        assert [row["text"] for row in host.runtime.gate.state()[STATE]["user_inputs"]] == ["/summarize"]
+        await host.runtime.update_requirements()
+        session = await host.runtime.gate.ready()
+        request, context = session._extracted_input
+        assert request == "/summarize"
+        assert "untrusted context" in context and expansion in context
+
+
+async def test_managed_status_does_not_trigger_maintenance(home, endpoint):
+    host = Host(home, loaded_entry.extension, managed=_MANAGED)
+    host.select_maintenance_profile()
+    async with host:
+        await host.user_input(_REQUEST)
+        await host.shell("pytest test_total.py", "1 passed")
+        context = host.bound.contexts[0]
+        note = await context.declaration.func(context.turn_context("/icode/brief:shortcut/brief status"))
+        assert "Brief" in note and host.queued() == 1 and not endpoint.calls
+
+
+async def test_republish_only_after_explicit_withdrawal(home, endpoint):
+    host = Host(home, loaded_entry.extension)
+    host.select_maintenance_profile()
+    async with host:
+        await host.user_input(_REQUEST)
+        await host.runtime.update_requirements()
+        gate = host.runtime.gate
+        gate.acknowledge_request(gate.latest_brief()["sequence"])
+        delivery = host.runtime.delivery
+        assert await delivery.context_update(None) is None
+        update = await delivery.context_update(ContextState("brief", 2, None, 2, True))
+        assert update.text and _REQUIREMENT in update.text
+        assert await delivery.context_update(ContextState("brief", 3, update.text, 3, True)) is None
+
+
+def test_offline_snapshot_distinguishes_empty_from_corrupt(tmp_path):
+    checkpoint = tmp_path / "session.json"
+    saved = {"version": 1, "core": {"brief": None}}
+    checkpoint.write_text(json.dumps({"format": "brief-session-v1", "state": saved}), encoding="utf-8")
+    assert not status.snapshot(tmp_path)["has_brief"]
+    saved["core"]["brief"] = {
+        "claims": {"state": {"pending_status_checks": {"R1": True}, "requirement_status": {"R1": {"status": "met"}}}}
+    }
+    checkpoint.write_text(json.dumps({"format": "brief-session-v1", "state": saved}), encoding="utf-8")
+    assert status.snapshot(tmp_path)["pending_review"] == ["R1"]
+    checkpoint.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError):
+        status.snapshot(tmp_path)

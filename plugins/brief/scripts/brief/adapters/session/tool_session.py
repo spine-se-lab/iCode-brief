@@ -155,19 +155,26 @@ class ToolBrief:
         except GateError as exc:
             raise ToolError(str(exc)) from exc
 
+    def _require_maintenance(self) -> None:
+        if self.model.maintenance_notice:
+            raise ToolError(self.model.maintenance_notice)
+
     async def update_requirements(self) -> str:
+        self._require_maintenance()
         try:
             return await self.gate.update_requirements()
         except GateError as exc:
             raise ToolError(str(exc)) from exc
 
     async def update_brief(self) -> str:
+        self._require_maintenance()
         try:
             return dump(await self.gate.update_brief())
         except GateError as exc:
             raise ToolError(str(exc)) from exc
 
     async def review_brief(self) -> str:
+        self._require_maintenance()
         return dump(await self.gate.review_brief())
 
     async def aclose(self) -> None:

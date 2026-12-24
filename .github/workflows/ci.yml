@@ -70,6 +70,11 @@ jobs:
           uv python install 3.9
           echo "CHRYS_PY39_INTERPRETER=$(uv python find 3.9)" >> "$GITHUB_ENV"
       - run: uv sync
+      - name: Validate and test Brief
+        if: matrix.artifact == 'linux'
+        run: |
+          uv run icode plugin validate plugins/brief
+          uv run pytest -q -n 0 -m "not integration and not gc_calibration" plugins/brief/tests
       # Compile application code in parallel. Pytest writes separate
       # assertion-rewritten caches, so collect its own modules below.
       - name: Prewarm src bytecode

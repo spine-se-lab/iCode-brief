@@ -20,6 +20,7 @@ from ..evidence.actions import (
     extract_files,
     is_read_only_command,
     is_test_command,
+    observes_git_status,
     pipefail_test_stage,
 )
 from ..evidence.models import EvidenceRecord
@@ -40,6 +41,7 @@ from .models import (
     RequirementCoverage,
     RequirementStatus,
     claim_id,
+    evidence_id,
     parse_claim_id,
     parse_claims,
     parse_evidence_id,
@@ -363,6 +365,18 @@ class ClaimStore:
         state = replace(state, requirement_status=statuses, pending_status_checks={})
         self._install(replace(self._snapshot, state=state))
         return True
+
+    @classmethod
+    def saved_review(cls, snapshot, evidence, *, repo_path: str, review_only: bool) -> ClaimSnapshot:
+        """Apply the same pending evidence projection before the live session is loaded."""
+        records = {evidence_id(item.sequence): item for item in evidence}
+        store = cls(evidence_lookup=records.get)
+        store.review_only = review_only
+        store._install(snapshot)
+        pending = frozenset(
+            key for key, item in records.items() if item.sequence > snapshot.state.processed_evidence_seq
+        )
+        return store.snapshot_for_review(pending, repo_path=repo_path)
 
     def snapshot_for_review(self, pending_evidence_ids: frozenset[str], *, repo_path: str = "") -> ClaimSnapshot:
         """Apply recorded pending mutations read-only, without advancing maintenance.
@@ -1156,7 +1170,7 @@ class ClaimStore:
                 (
                     row.sequence
                     for ref in evidence_delta_ids
-                    if (row := self._evidence_lookup(ref)) and row.kind == "change" and row.outcome == "ok"
+                    if (row := self._evidence_lookup(ref)) and row.may_have_changed_files
                 ),
                 default=0,
             )
@@ -1190,14 +1204,14 @@ class ClaimStore:
                 )
                 latest = max((parse_evidence_id(ref) or 0 for ref in status.evidence_refs), default=0)
                 fresh = [item for ref in additions if (item := self._evidence_lookup(ref)) and item.sequence > latest]
-                failed = any(_failed_check(item) for item in fresh)
                 direct_change = any(
                     (row := self._evidence_lookup(ref)) and row.kind == "change" for ref in status.evidence_refs
                 )
                 # Without a narrower dependency, a verdict covers the reviewed snapshot.
-                if conflict or failed or ((direct_change or not status.evidence_refs) and last_edit > latest):
+                if conflict or ((direct_change or not status.evidence_refs) and last_edit > latest):
                     statuses[identity] = replace(status, expired=True)
-                elif status.status != "met" and (last_edit or unlinked or fresh or set(linked) - set(previous)):
+                # Updated support can confirm or contradict any verdict. Only the reviewer decides which.
+                elif fresh or set(linked) - set(previous) or (status.status != "met" and (last_edit or unlinked)):
                     statuses[identity] = replace(status, needs_assessment=True)
             coverage = _project_coverage(
                 coverage_ids, records, active_set, tuple(notes), expired=expired_links, statuses=statuses
@@ -1266,7 +1280,17 @@ class ClaimStore:
                 -MAX_CLAIMS:
             ]
 
+            # Expired links disappear when stronger evidence arrives. Keep their
+            # identities independently for historical queries, including after restore.
+            prior = previous_snapshot.state
+            linked_before = (
+                cid
+                for key, row in prior.requirement_coverage.items()
+                if key.startswith("R")
+                for cid in (*row.claim_ids, *row.expired_ids)
+            )
             state = ClaimState(
+                historical_requirement_claim_ids=_unique((*prior.historical_requirement_claim_ids, *linked_before)),
                 revision=self._snapshot.state.revision + 1,
                 active_ids=tuple(active),
                 processed_evidence_seq=processed_evidence_seq,
@@ -2066,8 +2090,7 @@ def _claims_staled_by_changes(
                 if parse_evidence_id(evidence_ref) is not None
                 and (evidence := evidence_lookup(evidence_ref)) is not None
                 and evidence.sequence > processed_evidence_seq
-                and evidence.kind == "change"
-                and evidence.outcome == "ok"
+                and evidence.may_have_changed_files
             ),
             key=lambda item: (item[1].sequence, item[0]),
         )
@@ -2113,12 +2136,10 @@ def _claims_staled_by_changes(
                 )
             )
         elif any(
-            _repository_observation(item)
-            and re.search(r"\bgit\s+status\b", item.action_input or item.target)
-            and re.search(r"working tree clean|^## ", item.excerpt, re.MULTILINE)
+            _repository_observation(item) and observes_git_status(item.action_input or item.target)
             for item in observations
         ):
-            # A clean-tree read-back no longer covers a later edit, including a different file.
+            # A repository snapshot can be empty or localized. Its scope does not depend on the output.
             related_changes = _unique(
                 (
                     *related_changes,

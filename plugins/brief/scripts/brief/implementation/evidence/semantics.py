@@ -88,7 +88,7 @@ def _merge_ranges(values: list[tuple[int, int]]) -> list[tuple[int, int]]:
 def stale_sequences(items: tuple[EvidenceRecord, ...]) -> set[int]:
     changed_at: dict[str, int] = {}
     for item in items:
-        if item.kind != "change" or item.outcome != "ok":
+        if not item.may_have_changed_files:
             continue
         for path in _item_files(item):
             changed_at[path] = item.sequence
@@ -123,21 +123,29 @@ def _is_focus_worthy_file(path: str) -> bool:
 def read_coverage(items: tuple[EvidenceRecord, ...]) -> tuple[ReadCoverage, ...]:
     reads: dict[str, list[_ReadState]] = {}
     mutation_clock: dict[str, int] = {}
+    possible_writes: dict[str, int] = {}
     opaque_stamp = 0
 
     for item in items:
         files = _item_files(item)
-        if item.outcome == "ok" and item.kind == "change":
-            deleted = {normalize_path(path) for path in item.deleted_files}
-            for path in files:
-                if path and path not in deleted:
-                    mutation_clock[path] = mutation_clock.get(path, 0) + 1
-        if item.outcome == "ok" and item.opaque_write:
+        if item.kind == "change" and item.outcome == "unknown":
+            possible_writes.update(dict.fromkeys(files, item.sequence))
+        elif item.kind == "change" and item.outcome == "ok":
+            for path in (*files, *item.deleted_files):
+                mutation_clock[normalize_path(path)] = item.sequence
+        if item.opaque_write and (item.outcome == "ok" or item.may_have_changed_files):
             opaque_stamp += 1
         if item.outcome != "ok" or len(files) != 1 or not (item.read_full or item.read_range is not None):
             continue
         path = files[0]
-        reads.setdefault(path, []).append(
+        # Never transfer coverage across a known or possible rewrite.
+        records = reads.setdefault(path, [])
+        if records and (
+            records[-1].opaque_stamp != opaque_stamp
+            or records[-1].sequence < max(mutation_clock.get(path, 0), possible_writes.get(path, 0))
+        ):
+            records.clear()
+        records.append(
             _ReadState(
                 sequence=item.sequence,
                 read_range=item.read_range,
@@ -155,7 +163,7 @@ def read_coverage(items: tuple[EvidenceRecord, ...]) -> tuple[ReadCoverage, ...]
             "changed"
             if current_mutation > latest.mutation_stamp
             else "unchanged"
-            if latest.opaque_stamp == opaque_stamp
+            if latest.opaque_stamp == opaque_stamp and possible_writes.get(path, 0) < latest.sequence
             else "unknown"
         )
         entries.append(

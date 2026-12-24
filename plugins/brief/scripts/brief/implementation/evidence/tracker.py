@@ -8,6 +8,7 @@ import asyncio
 import logging
 from pathlib import Path
 
+from ..ports import MissingArtifactStore, SessionArtifactStore
 from .models import (
     MAX_EVIDENCE_EXCERPT_LENGTH,
     MAX_EVIDENCE_FILE_LENGTH,
@@ -23,7 +24,6 @@ from .models import (
     parse_evidence,
     serialize_evidence,
 )
-from ..ports import MissingArtifactStore, SessionArtifactStore
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +78,7 @@ class EvidenceTracker:
         creation_candidates: tuple[str, ...] = (),
         deleted_files: tuple[str, ...] = (),
         raw_result: str = "",
+        runner_sources: tuple[str, ...] = (),
     ) -> tuple[EvidenceRecord, ...]:
         """Append one observation and assign its session-local sequence."""
         async with self._lock:
@@ -85,6 +86,12 @@ class EvidenceTracker:
             original = raw_result or excerpt
             excerpt = evidence_excerpt(excerpt or raw_result, MAX_EVIDENCE_EXCERPT_LENGTH)
             raw_path = await self._persist_raw(sequence, original, excerpt)
+            if kind == "change":
+                # Losing even one target makes the affected set uncertain.
+                opaque_write |= any(
+                    len(group) > MAX_EVIDENCE_FILES or any(len(path) > MAX_EVIDENCE_FILE_LENGTH for path in group)
+                    for group in (files, creation_candidates, deleted_files)
+                )
             item = EvidenceRecord(
                 sequence=sequence,
                 kind=kind,
@@ -100,6 +107,7 @@ class EvidenceTracker:
                 added_test_case=added_test_case,
                 edited_test=edited_test,
                 action_input=evidence_excerpt(action_input),
+                runner_sources=runner_sources,
                 raw_path=raw_path,
                 step=step,
                 target=target[:MAX_EVIDENCE_TARGET_LENGTH],
@@ -197,7 +205,9 @@ class EvidenceTracker:
 def _bounded_files(files: tuple[str, ...]) -> tuple[str, ...]:
     result: list[str] = []
     for value in files:
-        clean = value.strip()[:MAX_EVIDENCE_FILE_LENGTH]
+        clean = value.strip()
+        if len(clean) > MAX_EVIDENCE_FILE_LENGTH:
+            continue
         if clean and clean not in result:
             result.append(clean)
         if len(result) >= MAX_EVIDENCE_FILES:

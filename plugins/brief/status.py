@@ -48,6 +48,8 @@ def snapshot(session: Path) -> dict:
     delivery = saved.get("delivery", {})
     latest = delivery.get("latest") or {}
     core = (saved.get("core") or {}).get("brief", {})
+    if core is None:
+        core = {}
     state = core.get("claims", {}).get("state", {})
     return {
         "goal": core.get("goal", {}).get("description", ""),
@@ -58,11 +60,13 @@ def snapshot(session: Path) -> dict:
         "pending_delivery": latest.get("sequence", 0) > delivery.get("requested_sequence", 0),
         "retry_through_seq": saved.get("retry_through_seq"),
         "maintenance_error": state.get("last_maintenance_error", ""),
+        "pending_review": list(state.get("pending_status_checks", {})),
         "assessments": {
             key: "expired" if item.get("expired") else item["status"]
             for key, item in state.get("requirement_status", {}).items()
         },
         "brief": latest.get("text", ""),
+        "has_brief": bool(latest.get("text")),
     }
 
 

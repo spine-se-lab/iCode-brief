@@ -71,8 +71,7 @@ def _claims_intro(snapshot: ClaimSnapshot, shown: int, labels=(), *, compact=Fal
 
 
 ASSESSED_NOTE = (
-    "Markers reflect the final review's assessment of each requirement against its cited Evidence; "
-    'inspect_brief(["R1"]) shows the rule-based level.'
+    'Markers reflect the model\'s assessment of each requirement. inspect_brief(["R1"]) shows the rule-based level.'
 )
 
 
@@ -108,11 +107,11 @@ def requirement_legend(levels=(), *, compact=False, review_only=False) -> str:
             "Review again after evidence changes."
         )
     return (
-        "Legend (also used below): ! = no strong evidence recorded; "
-        "? = limited support. "
+        "Legend (also used below): ! = unverified or awaiting review. "
+        "? = partial. "
         "Parenthesized C-IDs link related claims, not necessarily proof of completion. "
         'Use inspect_brief(["R1"]) to inspect a requirement and its linked claims.\n'
-        "Unmarked = current repository-original test backing; these markers do not certify completion."
+        "Unmarked = assessed as met by the model."
     )
 
 
@@ -543,20 +542,8 @@ def _status_on_review(snapshot: ClaimSnapshot) -> bool:
 
 
 def _coverage_marker(coverage: RequirementCoverage) -> str:
-    """No marker, ``?`` or ``!``, from the support of the requirement's active Claims only.
-
-    Support whose Claim expired after a later change counts for nothing: the row shows ``!``.
-    A status the final review assessed from cited evidence takes the place of the rule.
-    """
-    if coverage.assessed:
-        return {"met": "", "partial": "? ", "unverified": "! "}[coverage.assessed]
-    if coverage.review_only:
-        return "! "
-    if coverage.level == "repo_test":
-        return ""
-    if coverage.level in {"repo", "new_test"}:
-        return "? "
-    return "! "
+    """Only the model can mark an item met. Evidence strength is separate."""
+    return {"met": "", "partial": "? "}.get(coverage.assessed, "! ")
 
 
 def _append_requirement_section(

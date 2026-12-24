@@ -29,8 +29,8 @@ async def inspect_brief(
     Use it whenever that history can save a step: before editing code an earlier check covered, before
     repeating a check, or when a one-line Brief row is not enough to decide what to do next.
     Pass IDs from the Brief, a file path, or a question in plain words such as "was the cycle error
-    message checked after the last edit?". A question searches every recorded Claim and Evidence,
-    including ones the Brief no longer shows, and returns the matching records with their IDs.
+    message checked after the last edit?". A question searches requirements, recorded Claims and up to 40 ranked
+    Evidence excerpts, including records the Brief no longer shows, and returns matches with IDs.
     Use ["claims"] for all recorded Claims with Evidence IDs, ["failure_review"] for historical failures
     or ["contract_review"] for the full comparison records behind a review; they combine with IDs.
     Read-only: no extraction or maintenance call. ID and file lookups are instant; a question makes
@@ -89,7 +89,8 @@ async def review_brief(ctx: ToolContext) -> str:
 
     Compare the current code and Claims with each requirement. Suggested links are hints.
     This tool refreshes the Brief first. Without a Brief or pending work it returns skipped.
-    In review-only mode requirement_statuses groups IDs by met, partial, unverified or by_rule.
+    In review-only mode requirement_statuses groups IDs by the model verdict.
+    The legacy by_rule bucket means no current assessment is available.
     review_ready means the assessment is available. Maintenance diagnostics alone require no further review.
     For open_items, why explains the gap and check suggests a concrete next step.
     Address missing work or report what remains uncertain. Review again only after relevant changes.

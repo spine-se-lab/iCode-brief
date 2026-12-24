@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from ...implementation.briefing.render import render_active_brief, review_label
 from ...implementation.claims.models import ClaimSnapshot, parse_claims
+from ...implementation.claims.store import ClaimStore
 from ...implementation.evidence.models import EvidenceRecord, parse_evidence
 from ...implementation.gate.controller import STATE
 from ...implementation.state import STATE_KEY, decode_state
@@ -71,6 +72,7 @@ def status_report(snapshot: BriefStatus) -> str:
     return "\n".join(
         [
             f"Brief status · revision {snapshot.revision}",
+            *([snapshot.reason] if snapshot.phase == "paused" else []),
             status_counts(snapshot),
             f"Active claims {snapshot.active_claims} · pending evidence {snapshot.pending_evidence} · queued observations {snapshot.queued_observations}",
             *items,
@@ -97,6 +99,8 @@ def status_snapshot(runtime: ToolBrief) -> BriefStatus:
         checkpoint = saved.get("core") or (gate.state().get("brief_interactive") or {}).get("core") or {}
         raw_goal, raw_evidence, raw_claims = decode_state(checkpoint.get(STATE_KEY))
         goal, evidence, claims = parse_goal_state(raw_goal), parse_evidence(raw_evidence), parse_claims(raw_claims)
+        if any(item.sequence > claims.state.processed_evidence_seq for item in evidence):
+            claims = ClaimStore.saved_review(claims, evidence, repo_path=str(gate.cwd), review_only=review_only)
         phase, reason, error = "not_loaded", "", claims.state.last_maintenance_error
         brief = (
             render_active_brief(claims, goal, evidence, review_only=review_only)
@@ -104,6 +108,8 @@ def status_snapshot(runtime: ToolBrief) -> BriefStatus:
             else claims.latest_brief
         )
         remaining = 0
+    if runtime.model.maintenance_notice:
+        phase, reason = "paused", runtime.model.maintenance_notice
     return BriefStatus(
         review_only=review_only,
         goal_state=goal,

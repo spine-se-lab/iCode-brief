@@ -18,7 +18,7 @@ from ..claims.models import evidence_id
 logger = logging.getLogger(__name__)
 
 EvidenceKind = Literal["observation", "test", "change", "error"]
-EvidenceOutcome = Literal["ok", "error"]
+EvidenceOutcome = Literal["ok", "error", "unknown"]
 EvidenceActionClass = Literal[
     "read",
     "search",
@@ -108,7 +108,7 @@ class EvidenceRecord:
     """Coarse deterministic classification of the executed action."""
 
     outcome: EvidenceOutcome
-    """Whether the tool completed normally or reported an error."""
+    """Whether this action succeeded, failed, or has no independently established outcome."""
 
     tool_name: str
     """Executed tool name."""
@@ -174,6 +174,14 @@ class EvidenceRecord:
     added_test_case: bool = False
     """A standalone test insertion, identified before truncating tool arguments."""
 
+    runner_sources: tuple[str, ...] = ()
+    """Per-stage provenance of a successful combined run, in execution order."""
+
+    @property
+    def may_have_changed_files(self) -> bool:
+        """A possible write invalidates old support without proving that the write succeeded."""
+        return self.kind == "change" and self.outcome in {"ok", "unknown"}
+
 
 def is_passing_test(record: EvidenceRecord) -> bool:
     """A masked command reports the shell's success, even if its output names passing tests."""
@@ -224,6 +232,7 @@ def parse_evidence(raw: object) -> tuple[EvidenceRecord, ...]:
                 edited_test=entry.get("edited_test") if isinstance(entry.get("edited_test"), str) else "",
                 added_test_case=entry.get("added_test_case") is True,
                 action_input=evidence_excerpt(_text(entry.get("action_input"))),
+                runner_sources=_texts(entry.get("runner_sources")),
                 phase=_text(entry.get("phase")),
                 invocation_id=_text(entry.get("invocation_id")),
                 raw_path=_text(entry.get("raw_path")),
@@ -256,6 +265,7 @@ def serialize_evidence(items: tuple[EvidenceRecord, ...]) -> list[dict[str, obje
             "working_dir": item.working_dir,
             "tool_call_id": item.tool_call_id,
             "action_input": item.action_input,
+            **({"runner_sources": list(item.runner_sources)} if item.runner_sources else {}),
             **({"edited_test": item.edited_test} if item.edited_test else {}),
             **({"added_test_case": True} if item.added_test_case else {}),
             "phase": item.phase,

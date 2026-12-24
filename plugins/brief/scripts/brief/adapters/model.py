@@ -47,9 +47,17 @@ def maintenance_options(profile: ModelProfile, max_output_tokens: int, *, json_m
     instructions alone ask for the JSON object, as on the callback transport.
     """
     options = deepcopy(effective_chat_options(profile) or {})
+    # Provider aliases and extra_body are alternative spellings of the same wire limit.
+    limits = [profile.max_output_tokens, max_output_tokens]
+    for source in (options, options.get("extra_body")):
+        if isinstance(source, dict):
+            for key in ("max_tokens", "max_completion_tokens", "max_output_tokens"):
+                value = source.pop(key, None)
+                if type(value) is int and value > 0:
+                    limits.append(value)
     for key in _DROPPED_OPTIONS:
         options.pop(key, None)
-    options["max_tokens"] = max_output_tokens
+    options["max_tokens"] = min(limits)
     if profile.provider == "anthropic":
         # The SDK merges extra_body into the final payload after normal options.
         extra_body = options.get("extra_body")
@@ -125,6 +133,8 @@ def _host_limit(title: str, instructions: str, prompt: str) -> int | None:
 
 
 class SelectedModel:
+    maintenance_notice = ""
+
     def __init__(
         self,
         profile: ModelProfile,
@@ -260,7 +270,10 @@ class SelectedModel:
         if self.report_usage and response.usage_details:
             self.report_usage(response.usage_details)
         if response.finish_reason == "length":
-            raise ModelCallError("truncated")
+            limited = (
+                options["max_tokens"] < max_output_tokens or options["max_tokens"] >= self.profile.max_output_tokens
+            )
+            raise ModelCallError("truncated", at_limit=limited)
         if response.finish_reason != "stop" or not response.text:
             raise RuntimeError("Brief maintenance response incomplete")
         if options is plain:

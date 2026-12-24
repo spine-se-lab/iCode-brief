@@ -172,17 +172,6 @@ class RequirementStatus:
         """One current instruction for inspection, refresh and review. Never revive expired support."""
         if self.expired or self.status == "met":
             return ""
-        if self.diagnosis in {"conflicting_evidence", "missing_isolation"}:
-            return (
-                f"{self.check} Separate independence from non-repetition. Reuse already-active and "
-                "explicit dependency checks only for those cases. Inspect the production code now. "
-                "Use one discriminating regression: give the actor its own work with NO dependency on "
-                "the protected subject. Activate only the actor. Assert its work ran AND the unrelated "
-                "subject remains at its initial value. If an existing test asserts the opposite, correct "
-                "that expectation against the contract. If this check fails, edit the implementation "
-                "that selects or activates unrelated work, preserve required dependencies, then rerun "
-                "the same check. Do not finish with a test-only change that blesses the observed behavior."
-            )
         return self.check
 
 
@@ -327,6 +316,8 @@ class ClaimState:
     maintenance_rejections: tuple[dict, ...] = ()
     requirement_checks: tuple[RequirementCheck, ...] = ()
     requirement_status: dict[str, RequirementStatus] = field(default_factory=dict)
+    historical_requirement_claim_ids: tuple[str, ...] = ()
+    """Past requirement links for failure history only. Never active support."""
     pending_status_checks: dict[str, bool] = field(default_factory=dict)
     """Pending evidence changes by requirement. True means lost support, False means additional evidence."""
 
@@ -386,6 +377,9 @@ def parse_claims(raw: object) -> ClaimSnapshot:
         if isinstance(state_map.get("maintenance_rejections", []), (list, tuple))
         else (),
         requirement_status=_parse_requirement_status(state_map.get("requirement_status")),
+        historical_requirement_claim_ids=tuple(
+            key for key in _strings(state_map.get("historical_requirement_claim_ids")) if key in known
+        ),
         pending_status_checks={
             key: lost
             for key, lost in state_map["pending_status_checks"].items()
@@ -465,6 +459,7 @@ def serialize_claims(snapshot: ClaimSnapshot) -> dict[str, object]:
             "maintenance_cursor_version": snapshot.state.maintenance_cursor_version,
             "last_maintenance_error": snapshot.state.last_maintenance_error,
             "maintenance_rejections": list(snapshot.state.maintenance_rejections),
+            "historical_requirement_claim_ids": list(snapshot.state.historical_requirement_claim_ids),
             "pending_status_checks": dict(snapshot.state.pending_status_checks),
             "requirement_checks": [asdict(check) for check in snapshot.state.requirement_checks],
             "maintenance_degraded_after_step": snapshot.state.maintenance_degraded_after_step,

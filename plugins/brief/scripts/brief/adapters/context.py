@@ -75,7 +75,7 @@ def _shortcut_prefixes() -> tuple[str, ...]:
 def _argument(text: str) -> str | None:
     """The TUI prepares context with the typed command and records the expanded template later."""
     text = text.strip()
-    if match := re.fullmatch(r"/brief(?:\s+(.*))?", text, re.DOTALL):
+    if match := re.fullmatch(r"/(?:brief|icode/brief:shortcut/brief)(?:\s+(.*))?", text, re.DOTALL):
         return match.group(1) or ""
     for prefix in _shortcut_prefixes():
         if text.startswith(prefix):
@@ -83,6 +83,11 @@ def _argument(text: str) -> str | None:
         if text == prefix.rstrip():
             return ""
     return None
+
+
+def original_input(text: str, typed: str | None) -> str:
+    """Only the typed command can identify an operation when both forms are available."""
+    return text if typed is None else typed
 
 
 def status_requested(text: str) -> bool:

@@ -11,6 +11,7 @@ import json
 
 from ..claims.models import ClaimSnapshot
 from ..evidence.actions import (
+    contains_test_attempt,
     is_test_attempt,
     is_verification_attempt,
     opaque_command_reports_test_failure,
@@ -43,8 +44,9 @@ def failed_check_reviews(snapshot: ClaimSnapshot, evidence: tuple[EvidenceRecord
         ref
         for identity, coverage in snapshot.state.requirement_coverage.items()
         if identity.startswith("R")
-        for ref in coverage.claim_ids
+        for ref in (*coverage.claim_ids, *coverage.expired_ids)
     ]
+    pending.extend(snapshot.state.historical_requirement_claim_ids)
     predecessors: dict[str, list[str]] = {}
     for claim in snapshot.claims:
         if claim.superseded_by:
@@ -80,6 +82,7 @@ def failed_check_reviews(snapshot: ClaimSnapshot, evidence: tuple[EvidenceRecord
         if not (
             item.kind == "test"
             or is_test_attempt(command)
+            or (item.tool_kind == "shell" and contains_test_attempt(command))
             or reported_failure
             or item.action_class == "reproduce"
             or (item.tool_kind == "shell" and is_verification_attempt(command))
