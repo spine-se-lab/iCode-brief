@@ -753,7 +753,9 @@ class BriefSession:
                         files, definitions = await asyncio.to_thread(
                             _summary_tests, root, directory, output, written, changed_after
                         )
-                    if definitions:
+                    # A quiet pytest summary cannot account for more definitions than passed cases.
+                    counts = re.findall(r"(?m)^\s*(\d+) passed\b", output)
+                    if definitions and (not counts or sum(map(int, counts)) >= len(definitions)):
                         entry["source_definitions"] = definitions[:_TESTS_SHOWN]
                         entry["source_files"] = files[:_TEST_FILES_READ]
                 if names:

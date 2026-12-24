@@ -159,7 +159,7 @@ class ToolBrief:
         if self.model.maintenance_notice:
             raise ToolError(self.model.maintenance_notice)
 
-    async def update_requirements(self) -> str:
+    async def update_requirements(self) -> dict[str, str]:
         self._require_maintenance()
         try:
             return await self.gate.update_requirements()

@@ -70,11 +70,6 @@ jobs:
           uv python install 3.9
           echo "CHRYS_PY39_INTERPRETER=$(uv python find 3.9)" >> "$GITHUB_ENV"
       - run: uv sync
-      - name: Validate and test Brief
-        if: matrix.artifact == 'linux'
-        run: |
-          uv run icode plugin validate plugins/brief
-          uv run pytest -q -n 0 -m "not integration and not gc_calibration" plugins/brief/tests
       # Compile application code in parallel. Pytest writes separate
       # assertion-rewritten caches, so collect its own modules below.
       - name: Prewarm src bytecode
@@ -101,6 +96,12 @@ jobs:
         env:
           CHRYS_TEST_STALL_DIAGNOSTICS: "1"
         run: uv run pytest -q --tb=short --durations=20 --dist=worksteal --junitxml=test-results-${{ matrix.artifact }}.xml -n ${{ matrix.workers }} -m "not integration and not gc_calibration" ${{ matrix.pytest_args }}
+      - name: Validate Brief plugin
+        if: matrix.artifact == 'linux'
+        run: uv run icode plugin validate plugins/brief
+      - name: Run Brief tests
+        if: matrix.artifact == 'linux'
+        run: uv run pytest -q --tb=short -n 0 -m "not integration and not gc_calibration" plugins/brief/tests
       - name: Typecheck (ty)
         # Keep test and type diagnostics independent; run once after tests,
         # even if they failed, but stop when the workflow is cancelled.

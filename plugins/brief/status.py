@@ -60,7 +60,10 @@ def snapshot(session: Path) -> dict:
         "pending_delivery": latest.get("sequence", 0) > delivery.get("requested_sequence", 0),
         "retry_through_seq": saved.get("retry_through_seq"),
         "maintenance_error": state.get("last_maintenance_error", ""),
-        "pending_review": list(state.get("pending_status_checks", {})),
+        "pending_review": {
+            key: "support_lost" if lost else "new_evidence"
+            for key, lost in state.get("pending_status_checks", {}).items()
+        },
         "assessments": {
             key: "expired" if item.get("expired") else item["status"]
             for key, item in state.get("requirement_status", {}).items()

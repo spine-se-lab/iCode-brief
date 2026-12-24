@@ -192,6 +192,8 @@ async def test_new_user_input_ends_the_hold(tmp_path):
 async def test_first_failed_extraction_does_not_announce_ready(tmp_path):
     gate, session = await open_gate(tmp_path, DownModel())
     gate.capture_user_input("m1", "Correct the sum.")
-    with pytest.raises(GateError, match="Requirements are missing"):
-        await gate.update_requirements()
+    result = await gate.update_requirements()
+    assert result["outcome"] == "requirements_incomplete"
+    assert "provider_error" in result["reason"]
+    assert gate.pending_brief()
     assert gate.requirements_missing(session)

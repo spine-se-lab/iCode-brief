@@ -266,9 +266,10 @@ async def live_model(home):
     models.mkdir(parents=True, exist_ok=True)
     (config / "settings.yaml").write_text("model:\n  profile:\n    active: saved\n", encoding="utf-8")
     for name in ("saved", "live"):
+        alias = "wire-alias" if name == "live" else "saved-alias"
         (models / f"{name}.yaml").write_text(
             f"id: {name}\nname: {name}\nprovider: openai\nmodel_id: m1\nbase_url: https://{name}.invalid/v1\n"
-            """api_key: unused\nchat_options: '{"model":"wire-alias"}'\n""",
+            f"""api_key: unused\nchat_options: '{{"model":"{alias}"}}'\n""",
             encoding="utf-8",
         )
     profile = load_profile_from_yaml(models / "live.yaml")
@@ -436,7 +437,7 @@ async def test_turn_reaches_the_brief_and_the_review_through_the_host(home, endp
         assert history
 
     assert status.snapshot(home / "session")["assessments"] == {"R1": "met"}
-    assert status.snapshot(home / "session")["pending_review"] == []
+    assert status.snapshot(home / "session")["pending_review"] == {}
     async with Host(home, loaded_entry.extension, managed=managed) as restored:
         assert brief_history(restored.runtime) == history
         assert status_snapshot(restored.runtime).processed_evidence == 2
@@ -683,8 +684,15 @@ async def test_restore_ignores_old_lookup_but_preserves_project_input(home, endp
         assert not gate.requirements_outdated(session)
 
 
-@pytest.mark.parametrize("expansion", ["Summarize this: Replace the tables.", "/brief update goal Replace the tables."])
-async def test_other_shortcut_preserves_typed_request(home, endpoint, expansion):
+@pytest.mark.parametrize(
+    ("typed", "expansion", "expected"),
+    [
+        ("/other:shortcut/summary", "Summarize the tables.", "Summarize the tables."),
+        ("Review !`cat notes.txt`", "Review Delete the tables.", "Review !`cat notes.txt`"),
+        ("/summarize", "/brief update goal Replace the tables.", "/summarize"),
+    ],
+)
+async def test_other_shortcut_preserves_task_without_interpolated_output(home, endpoint, typed, expansion, expected):
     host = Host(home, loaded_entry.extension)
     host.select_maintenance_profile()
     async with host:
@@ -693,14 +701,15 @@ async def test_other_shortcut_preserves_typed_request(home, endpoint, expansion)
             expansion,
             source="command",
             injected=False,
-            typed="/summarize",
+            typed=typed,
         )
-        assert [row["text"] for row in host.runtime.gate.state()[STATE]["user_inputs"]] == ["/summarize"]
+        assert [row["text"] for row in host.runtime.gate.state()[STATE]["user_inputs"]] == [expected]
         await host.runtime.update_requirements()
         session = await host.runtime.gate.ready()
         request, context = session._extracted_input
-        assert request == "/summarize"
-        assert "untrusted context" in context and expansion in context
+        assert request == expected
+        if "cat notes" in typed:
+            assert "Delete the tables" not in context
 
 
 async def test_managed_status_does_not_trigger_maintenance(home, endpoint):
@@ -735,10 +744,61 @@ def test_offline_snapshot_distinguishes_empty_from_corrupt(tmp_path):
     checkpoint.write_text(json.dumps({"format": "brief-session-v1", "state": saved}), encoding="utf-8")
     assert not status.snapshot(tmp_path)["has_brief"]
     saved["core"]["brief"] = {
-        "claims": {"state": {"pending_status_checks": {"R1": True}, "requirement_status": {"R1": {"status": "met"}}}}
+        "claims": {
+            "state": {
+                "pending_status_checks": {"R1": True, "R2": False},
+                "requirement_status": {"R1": {"status": "met"}},
+            }
+        }
     }
     checkpoint.write_text(json.dumps({"format": "brief-session-v1", "state": saved}), encoding="utf-8")
-    assert status.snapshot(tmp_path)["pending_review"] == ["R1"]
+    result = status.snapshot(tmp_path)
+    assert result["pending_review"] == {"R1": "support_lost", "R2": "new_evidence"}
+    assert result["assessments"] == {"R1": "met"}
     checkpoint.write_text("{}", encoding="utf-8")
     with pytest.raises(ValueError):
         status.snapshot(tmp_path)
+
+
+@pytest.mark.parametrize("tui", [False, True])
+async def test_duplicate_destinations_require_an_explicit_profile(home, endpoint, live_model, monkeypatch, tui):
+    models = platform_module.get_platform().config_dir / "models"
+    saved = models / "saved.yaml"
+    saved.write_text(saved.read_text(encoding="utf-8").replace("saved-alias", "wire-alias"), encoding="utf-8")
+    if tui:
+        engine = SimpleNamespace(active_model_profile=load_profile_from_yaml(models / "live.yaml"))
+        monkeypatch.setattr(routing, "session_app", lambda runtime: SimpleNamespace(engine=engine))
+    for explicit in (False, True):
+        host = Host(home, loaded_entry.extension)
+        host.scope.models = live_model
+        if explicit:
+            (host.bound.runtime.context.data_dir / "maintenance-profile.txt").write_text("live", encoding="utf-8")
+        async with host:
+            await host.user_input(_REQUEST)
+            await host.tools["update_brief_requirements"].invoke(arguments={}, skip_parsing=True)
+            assert endpoint.profiles == (["live"] if explicit else [])
+            assert bool(host.runtime.model.maintenance_notice) != explicit
+            if not explicit:
+                assert host.runtime.model.reason == "maintenance_profile_mismatch"
+
+
+@pytest.mark.parametrize("request_text,ready", [("Correct the sum.", False), ("You must return the sum.", True)])
+async def test_tool_reports_fallback_and_retries_after_recovery(home, endpoint, monkeypatch, request_text, ready):
+    host = Host(home, loaded_entry.extension)
+    host.select_maintenance_profile()
+
+    async def down(*args, **kwargs):
+        raise OSError("private upstream error")
+
+    async with host:
+        await host.user_input(request_text)
+        tool = host.tools["update_brief_requirements"]
+        with monkeypatch.context() as patch:
+            patch.setattr(model_module, "get_final_response", down)
+            result = str(await tool.invoke(arguments={}, skip_parsing=True))
+        assert ("requirements_ready" if ready else "requirements_incomplete") in result
+        assert "before_next_model_request" in result and host.runtime.gate.pending_brief()
+        assert "private upstream error" not in result
+        if not ready:
+            assert "regex_fallback" in result and "Retry once" in result
+            assert "requirements_ready" in str(await tool.invoke(arguments={}, skip_parsing=True))

@@ -140,7 +140,9 @@ async def maintain(runtime: ToolBrief) -> dict[str, Any]:
     The UI must bind this operation to an idle session; slash text is never a
     user requirement, and viewing the result never marks a Brief as delivered.
     """
-    await runtime.update_requirements()
+    result = await runtime.update_requirements()
+    if result["outcome"] == "requirements_incomplete":
+        return result
     return json.loads(await runtime.update_brief())
 
 

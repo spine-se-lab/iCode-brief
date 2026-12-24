@@ -31,7 +31,7 @@ from .scripts.brief.adapters.hooks.delivery import before_model
 from .scripts.brief.adapters.hooks.tool_calls import confirm_tool_result, is_brief_call, observe_execution
 from .scripts.brief.adapters.model import SelectedModel
 from .scripts.brief.adapters.prompts import BRIEF_READING_GUIDE
-from .scripts.brief.adapters.routing import maintenance_profile, session_app
+from .scripts.brief.adapters.routing import AmbiguousProfileError, maintenance_profile, session_app
 from .scripts.brief.adapters.session.tool_session import ToolBrief, open_runtime, tool_session
 from .scripts.brief.implementation.gate.controller import STATE
 from .scripts.brief.implementation.model_calls.policy import ModelCallError
@@ -57,8 +57,18 @@ class PausedModel(SelectedModel):
         "in Brief's maintenance-profile.txt and restart iCode."
     )
 
+    reason = "maintenance_profile_required"
+
     async def complete(self, **request):
-        raise ModelCallError("maintenance_profile_required")
+        raise ModelCallError(self.reason)
+
+
+class AmbiguousModel(PausedModel):
+    reason = "maintenance_profile_mismatch"
+    maintenance_notice = (
+        "Brief maintenance paused. Multiple services match the current model. "
+        "Set the intended profile ID in Brief's maintenance-profile.txt and restart iCode."
+    )
 
 
 class ProfileModel(SelectedModel):
@@ -81,7 +91,9 @@ async def start(ctx: ToolContext):
                 type(exc).__name__,
             )
             paused = ModelProfile(id="unconfigured", name="Brief maintenance paused", provider="unavailable")
-            await runtime.attach(paused, model_factory=PausedModel)
+            await runtime.attach(
+                paused, model_factory=AmbiguousModel if isinstance(exc, AmbiguousProfileError) else PausedModel
+            )
         else:
             await runtime.attach(profile, model_factory=ProfileModel)
         # Only native keyed updates have a reliable receipt on the stock host.

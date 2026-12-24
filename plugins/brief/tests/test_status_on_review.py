@@ -356,4 +356,4 @@ async def test_unprocessed_edit_has_one_read_only_view_before_and_after_restore(
     assert calls == gate.model.calls
     gate.model = DownModel()
     summary = await gate.inspect(["What remains?"])
-    assert "Open requirements: 1/1" in summary and "Pending review: R1" in summary
+    assert "Open requirements: 0/1" in summary and "Pending review: R1" in summary

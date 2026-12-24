@@ -123,6 +123,7 @@ def _is_focus_worthy_file(path: str) -> bool:
 def read_coverage(items: tuple[EvidenceRecord, ...]) -> tuple[ReadCoverage, ...]:
     reads: dict[str, list[_ReadState]] = {}
     mutation_clock: dict[str, int] = {}
+    deleted: set[str] = set()
     possible_writes: dict[str, int] = {}
     opaque_stamp = 0
 
@@ -131,8 +132,11 @@ def read_coverage(items: tuple[EvidenceRecord, ...]) -> tuple[ReadCoverage, ...]
         if item.kind == "change" and item.outcome == "unknown":
             possible_writes.update(dict.fromkeys(files, item.sequence))
         elif item.kind == "change" and item.outcome == "ok":
-            for path in (*files, *item.deleted_files):
-                mutation_clock[normalize_path(path)] = item.sequence
+            removed = {normalize_path(path) for path in item.deleted_files}
+            deleted.difference_update(files)
+            deleted.update(removed)
+            for path in (*files, *removed):
+                mutation_clock[path] = item.sequence
         if item.opaque_write and (item.outcome == "ok" or item.may_have_changed_files):
             opaque_stamp += 1
         if item.outcome != "ok" or len(files) != 1 or not (item.read_full or item.read_range is not None):
@@ -160,7 +164,7 @@ def read_coverage(items: tuple[EvidenceRecord, ...]) -> tuple[ReadCoverage, ...]
         latest = max(records, key=lambda record: record.sequence)
         current_mutation = mutation_clock.get(path, 0)
         freshness = (
-            "changed"
+            ("deleted" if path in deleted else "changed")
             if current_mutation > latest.mutation_stamp
             else "unchanged"
             if latest.opaque_stamp == opaque_stamp and possible_writes.get(path, 0) < latest.sequence

@@ -15,6 +15,7 @@ from chrys.service.extension_runtime import current_extension_scope
 from chrys.service.llm import clients
 from chrys.service.profiles.models.loader import load_profile_from_yaml
 from chrys.service.profiles.models.options import effective_chat_options
+from chrys.service.profiles.models.registry import ModelProfileRegistry
 from chrys.service.profiles.models.schema import BoundModelProfile, ModelProfile
 
 if TYPE_CHECKING:
@@ -101,6 +102,33 @@ def _headless_profile(session_id: str) -> ModelProfile:
     return profile
 
 
+def _effective_name(profile: ModelProfile) -> str:
+    options = effective_chat_options(profile) or {}
+    extra = options.get("extra_body")
+    override = extra.get("model") if isinstance(extra, dict) else None
+    return override or options.get("model") or profile.model_id
+
+
+class AmbiguousProfileError(ValueError):
+    """Two destinations share the same effective model identity."""
+
+
+def _unique_destination(profile: ModelProfile) -> ModelProfile:
+    """Auto-selection must never choose between different services under one public model name."""
+    registry = ModelProfileRegistry()
+    registry.load_all()
+    name = _effective_name(profile)
+    url = clients.effective_model_base_url(profile).removesuffix("/")
+    for other in registry.list_profiles():
+        if (
+            other.provider == profile.provider
+            and _effective_name(other) == name
+            and clients.effective_model_base_url(other).removesuffix("/") != url
+        ):
+            raise AmbiguousProfileError("maintenance_profile_mismatch")
+    return profile
+
+
 def maintenance_profile(ctx: ToolContext, runtime: ToolBrief) -> ModelProfile:
     path = ctx.data_dir / "maintenance-profile.txt"
     try:
@@ -115,8 +143,8 @@ def maintenance_profile(ctx: ToolContext, runtime: ToolBrief) -> ModelProfile:
 
     app = session_app(runtime)
     if app is None:
-        return _headless_profile(runtime.session_id)
+        return _unique_destination(_headless_profile(runtime.session_id))
     profile = app.engine.active_model_profile
     if profile is None or isinstance(profile, BoundModelProfile):
         raise ValueError("No local session model profile")
-    return profile
+    return _unique_destination(profile)

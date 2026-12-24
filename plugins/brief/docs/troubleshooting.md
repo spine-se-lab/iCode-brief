@@ -4,12 +4,14 @@
 
 以下改动或行为不会反映到结论和要求状态中，复核可能给出过时的结论。
 
-- **未识别的命令行写入。** 能识别为改动的有：编辑类工具、`sed -i`、`cp`、`mv`、`rm`、重定向到带扩展名的文件、指定文件的 `git checkout` 或 `git restore`，以及 `git apply`。如果恢复目标包含目录或通配符，Brief 会把受影响范围标为未知。整个工作区的 Git 操作（如 `git reset --hard`、`git stash`、`git merge`、`git rebase`）、格式化与代码生成工具（如 `ruff format`、`black`、`prettier --write`），以及 `perl -pi`、`tee`、`dd` 不会记为改动。
+- **未识别的命令行写入。** 能识别为改动的有：编辑类工具、`sed -i`、`touch`、`cp`、`mv`、`rm`、重定向到带扩展名的文件、指定文件的 `git checkout` 或 `git restore`，以及 `git apply`。如果恢复目标包含目录或通配符，Brief 会把受影响范围标为未知。整个工作区的 Git 操作（如 `git reset --hard`、`git stash`、`git merge`、`git rebase`）、格式化与代码生成工具（如 `ruff format`、`black`、`prettier --write`），以及 `perl -pi`、`tee`、`dd` 不会记为改动。
 - **子智能体、MCP 工具与 Skills。** 它们的读取、测试和文件修改不进入记录。Brief 的工具只能在主会话中使用，无需为子智能体启用 `brief`。
 - **间接依赖的改动。** 结论的依赖范围列有源文件时，修改范围之外的源文件不会使该结论失效，即使范围内的文件导入了它。
 - **会话回滚。** 回滚会话后，回滚点之后的记录和已撤销的用户请求仍然保留。回滚后请新建会话。
 
 出现前三种情况时，请在最后一次改动之后重新运行相关测试，再调用 `review_brief()`。
+
+**自然语言查询的范围。** 问句只搜索需求、约束和当前有效的结论。要查看历史结论，请用 `/brief claims` 或结论编号。要查看尚未整理为结论的证据，请用证据编号或文件路径，历史失败可用 `/brief failure_review` 查询。
 
 ## 故障排查
 

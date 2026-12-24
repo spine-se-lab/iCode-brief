@@ -44,11 +44,6 @@ _SED_SINGLE_RE: Final[re.Pattern[str]] = re.compile(r"\bsed\s+-n\s+['\"]?(\d+)p"
 _HEAD_RE: Final[re.Pattern[str]] = re.compile(r"\bhead\s+(?:-n\s*|-)(\d+)")
 _REDIRECT_RE: Final[re.Pattern[str]] = re.compile(r"(?<![0-9>])(?:1)?>>?\s*(\S+\.\w+)")
 _COPY_DEST_RE: Final[re.Pattern[str]] = re.compile(r"\b(?:cp|mv)\s+(?:-\S+\s+)*\S+\s+(\S+\.\w+)")
-_TOUCH_RE: Final[re.Pattern[str]] = re.compile(r"\btouch\s+(\S+\.\w+)")
-_SED_EDIT_RE: Final[re.Pattern[str]] = re.compile(
-    r"\bsed\s+-i\S*\s+(?:'[^']*'|\"[^\"]*\"|\S+)\s+(\S+\.\w+)",
-    re.IGNORECASE,
-)
 _DELETE_RE: Final[re.Pattern[str]] = re.compile(r"(?:^|[\s;&|])rm\s+([^|;&>\n]*)")
 _SHELL_ASSIGNMENT_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
 _HEREDOC_RE: Final[re.Pattern[str]] = re.compile(r"(?<!<)<<(?!<)-?\s*['\"]?(\w+)")
@@ -230,6 +225,53 @@ def observes_git_status(command: str) -> bool:
     return any(args[0] == "status" for args in _git_commands(command))
 
 
+def observes_clean_tree(command: str, output: str) -> bool:
+    """A path-limited or dirty status is not a repository-wide clean-tree observation."""
+    for args in _git_commands(command):
+        if args[0] != "status" or _tail_after_options(args[1:]):
+            continue
+        if re.search(r"working tree clean|^## [^\n]*\s*\Z", output, re.MULTILINE):
+            return True
+        if not output.strip() and (
+            len(args) == 1
+            or any(
+                arg in {"--short", "-z"}
+                or arg.split("=")[0] == "--porcelain"
+                or re.fullmatch(r"-[a-zA-Z]*s[a-zA-Z]*", arg)
+                for arg in args[1:]
+            )
+        ):
+            return True
+    return False
+
+
+def _edit_targets(command: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Separate literal touch operands from the input files of in-place sed."""
+    touched, edited = [], []
+    for stage in _shell_stages(command, allow_pipes=True, attempt_only=True):
+        argv = _unwrap_command_argv(stage, attempt_only=True)
+        if not argv:
+            continue
+        name, args = _command_basename(argv[0]), argv[1:]
+        if name == "touch":
+            paths = _option_positionals(args, value_options=frozenset({"-d", "-r", "-t", "--date", "--reference"}))
+            targets = touched
+        elif name == "sed" and args and args[0].startswith("-i"):
+            args = args[1:]
+            if args and not args[0]:  # BSD sed -i ''
+                args = args[1:]
+            paths = _option_positionals(args, value_options=frozenset({"-e", "-f", "--expression", "--file"}))
+            if not any(arg in {"-e", "-f", "--expression", "--file"} for arg in args):
+                paths = paths[1:]
+            targets = edited
+        else:
+            continue
+        targets.extend(
+            normalize_path(path) for path in paths if Path(path).suffix and not any(c in path for c in "*?[$")
+        )
+    return _dedupe(touched), _dedupe(edited)
+
+
 def _restore_targets(command: str) -> tuple[tuple[str, ...], bool]:
     """Keep literal paths and flag pathspecs whose scope cannot be enumerated."""
     paths = []
@@ -271,7 +313,14 @@ def _file_read(arguments, result: str) -> tuple[tuple[int, int] | None, bool]:
             numbers.append(number)
         if numbers:
             return (numbers[0], numbers[-1]), False
-        return (None if truncated else requested), False
+        if truncated or requested:
+            return (None if truncated else requested), False
+        if footer := re.search(r"(?:^|\n)\[Showing lines (\d+)-(\d+) of \d+[^\n]*\]\s*\Z", result):
+            return _line_range([int(n) for n in footer.groups()]), False
+        offset = arguments.get("offset")
+        if isinstance(offset, int) and offset > 1:
+            return (offset, -1), False
+        return None, False
     return None, True
 
 
@@ -345,11 +394,12 @@ def inspect_action(
         result_files = tuple(normalize_path(item) for item in _RESULT_FILE_RE.findall(result))
         return ActionFacts(files=_dedupe([*command_files, *result_files]))
 
+    touched, edited = _edit_targets(command) if category == "change" else ((), ())
     created = _dedupe(
         [
             *(normalize_path(match) for match in _REDIRECT_RE.findall(_without_program_heredocs(command))),
             *(normalize_path(match) for match in _COPY_DEST_RE.findall(command)),
-            *(normalize_path(match) for match in _TOUCH_RE.findall(command)),
+            *touched,
         ]
     )
     if category == "change":
@@ -357,7 +407,7 @@ def inspect_action(
         deleted = extract_deleted_files(command)
         changed = _dedupe(
             [
-                *(normalize_path(match) for match in _SED_EDIT_RE.findall(command)),
+                *edited,
                 *restored,
                 *created,
             ]
