@@ -466,23 +466,20 @@ class BriefGate:
                 sections.append(await session.inspect(rest))
                 searches = session.last_searches
             if searches:
-                # Ranked matches are a sample. Report open counts from the entire Brief.
-                entries = tuple(requirement_entries(session.goals.snapshot()))
-                if entries:
-                    pending = session.current_claims().state.pending_status_checks
+                # Count all requirements, independently of the ranked matches.
+                ids = [key for key, _ in requirement_entries(session.goals.snapshot()) if key.startswith("R")]
+                if ids:
                     markers = session.open_markers()
-                    summary = []
-                    for prefix, label in (("R", "requirements"), ("K", "constraints")):
-                        ids = [key for key, _ in entries if key.startswith(prefix)]
-                        if ids:
-                            remaining = [key for key in ids if key in markers]
-                            detail = f" ({_listed(remaining)})" if remaining else ""
-                            summary.append(f"Open {label}: {len(remaining)}/{len(ids)}{detail}")
+                    remaining = [key for key in ids if key in markers]
+                    detail = f" ({_listed(remaining)})" if remaining else ""
+                    summary = [f"Open requirements: {len(remaining)}/{len(ids)}{detail}"]
+                    checks = session.current_claims().state.pending_status_checks
+                    pending = [key for key in ids if key in checks]
                     if pending:
-                        summary.append(f"Pending review: {_listed(list(pending))}")
+                        summary.append(f"Pending review: {_listed(pending)}")
                     sections.insert(0, "\n".join(summary))
                 else:
-                    sections.insert(0, "No requirements or constraints recorded yet.")
+                    sections.insert(0, "No requirements recorded yet.")
             result = "\n\n".join(sections)
             for identity, instruction in self._repeat_actions(self._conditions(session)).items():
                 if identity in refs:

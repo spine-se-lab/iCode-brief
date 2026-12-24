@@ -29,6 +29,7 @@ from plugins.brief.scripts.brief.implementation.evidence.semantics import read_c
 from plugins.brief.scripts.brief.implementation.evidence.tracker import EvidenceTracker
 from plugins.brief.scripts.brief.implementation.model_calls.policy import ModelCallError
 from plugins.brief.scripts.brief.implementation.ports import ModelReply
+from plugins.brief.scripts.brief.implementation.task_contract.models import GoalConclusion, GoalState
 
 
 def shell(command, code=0, output=""):
@@ -250,13 +251,25 @@ async def test_chinese_questions_fall_back_to_words_and_keep_exact_file_lookup(t
             raise ModelCallError("provider_error")
 
     gate, session = await open_gate(tmp_path, Offline())
-    await set_requirements(session, "禁止空密码登录")
+    await session.goals.replace(
+        GoalState(
+            "Login",
+            (
+                GoalConclusion("禁止空密码登录", tag="criteria"),
+                GoalConclusion("仅限本地操作", tag="constraint"),
+            ),
+        )
+    )
     await record_observation(session.evidence, shell("cat src/登录.py", 0, "saffron"))
     for question in ("禁止空密码登录", "上次读过src/登录.py吗\uff1f", "检查过src/登录.py", "src/登录.py?"):
         text = await gate.inspect([question])
         assert "matched by keyword" in text and "- R1:" in text
-        assert "active Claims only" in text and "failure_review" in text
-    assert "No requirement" in await gate.inspect(["saffron"])
+        assert "requirements and active Claims only" in text and "failure_review" not in text
+    for term in ("saffron", "仅限本地操作"):
+        text = await gate.inspect([term])
+        assert "No requirement or active Claim matched" in text
+        assert "Open constraints" not in text and "K1" not in text and "E-001" not in text
+    assert "仅限本地操作" in await gate.inspect(["K1"])
     assert "E-001" in await gate.inspect(["src/登录.py"])
     assert "matched by" not in await gate.inspect(["missing.py"])
     assert "saffron" in await gate.inspect(["E-001"])
@@ -270,20 +283,41 @@ async def test_question_candidates_exclude_raw_evidence_and_stale_claims_before_
             if response_schema["title"] != "BriefRecordSearch":
                 return await super().complete(response_schema=response_schema, user_prompt=user_prompt, **kwargs)
             inputs.append(json.loads(user_prompt)["candidates"])
-            return ModelReply('{"matches":[{"id":"C-001","why":"sum"},{"id":"E-001","why":"forbidden"}]}')
+            matches = [
+                {"id": "C-001", "why": "addition"},
+                {"id": "E-001", "why": "forbidden"},
+                {"id": "K1", "why": "forbidden"},
+            ]
+            if len(inputs) == 1:
+                matches.append({"id": "R1", "why": "sum requirement"})
+            return ModelReply(json.dumps({"matches": matches}))
 
     model = SearchModel([delta(claims=[claim("Sum", ["E-001"], ["total.py"])], coverage={"R1": ["<new:0>"]})])
     gate, session = await open_gate(tmp_path, model)
     await set_requirements(session, "Return the sum")
     await record_observation(session.evidence, shell("cat total.py", 0, "private output"))
     await gate.update_brief()
+    await session.goals.replace(
+        GoalState(
+            "Fix total",
+            (
+                GoalConclusion("Return the sum", tag="criteria"),
+                GoalConclusion("Do not deploy", tag="constraint"),
+            ),
+        )
+    )
     text = await gate.inspect(["Sum?"])
-    assert set(inputs[-1]) == {"R1", "C-001"} and "private output" not in str(inputs[-1])
-    assert "- C-001: sum" in text and "forbidden" not in text
+    assert inputs[-1] == {"R1": "Return the sum", "C-001": "Sum"}
+    assert "- C-001: Sum" in text and "Match: addition" in text
+    assert "- R1: Return the sum" in text and "Not yet reviewed" in text
+    assert "Covered by:" not in text
+    assert all(word not in text for word in ("forbidden", "E-001", "K1", "Evidence", "cat total.py", "private output"))
+    assert "E-001" in await gate.inspect(["C-001"])
     await record_observation(session.evidence, shell("touch total.py"))
     text = await gate.inspect(["Sum?"])
     assert set(inputs[-1]) == {"R1"} and "No requirement" in text
-    assert "active Claims only" in text and "failure_review" in text
+    assert "C-001" not in text and "E-001" not in text and "K1" not in text
+    assert "requirements and active Claims only" in text and "failure_review" not in text
     assert "C-001" in await gate.inspect(["claims"])
     assert "private output" in await gate.inspect(["E-001"])
 
