@@ -28,7 +28,7 @@ from plugins.brief.scripts.brief.adapters.ui.commands import brief_history, stat
 from plugins.brief.scripts.brief.implementation.briefing.render import STATUS_ON_REVIEW_NOTE
 from plugins.brief.scripts.brief.implementation.gate.controller import STATE
 
-from chrys.extensions import ContextState, ContextView, ToolResult
+from chrys.extensions import ContextState, ToolResult
 from chrys.foundation import platform as platform_module
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.models.invocations import InvocationOrigin, current_invocation_origin
@@ -54,6 +54,11 @@ from chrys.service.profiles.models.options import effective_chat_options
 from chrys.service.profiles.models.schema import ModelProfile
 from chrys.service.tools.packs import ToolBuild
 from chrys.service.tools.spill import bound_process_output
+
+try:
+    from chrys.extensions import ContextView
+except ImportError:  # The 0.41.0 release predates the visible_context parameter.
+    ContextView = None
 
 _PLUGIN = Path(__file__).resolve().parents[1]
 _SESSION = "s-1"
@@ -175,9 +180,8 @@ class Host:
     async def model_request(self):
         """The context updates the plugin hands to the next model request."""
         states = {self.bound.runtime.extension_id: ()}
-        updates = await self.scope.events.request(
-            (), False, states, visible_context=ContextView(incomplete_reason=None)
-        )
+        options = {} if ContextView is None else {"visible_context": ContextView(incomplete_reason=None)}
+        updates = await self.scope.events.request((), False, states, **options)
         return [update for _, update in updates if update is not None]
 
     async def model_reply(self, text):
