@@ -45,6 +45,10 @@
 - 使用 OpenRouter 和 `deepseek-openai` 时，维护请求关闭推理。
 - [固定维护模型](usage.md#维护模型)优先。未指定时，TUI 从当前会话的引擎读取生效配置，`icode run` 从当前客户端获取配置 ID 并核对服务地址、请求选项和账户信息。无界面模式依赖 iCode 0.41 的客户端内部结构，无法确认时暂停模型请求，不回退到全局默认模型或 `ctx.model`。
 
+无界面模式通过 `ModelProfileRegistry` 按配置 ID 查找唯一的本地文件。注册表无法确定某次请求使用的连接，因此仍需读取 `wire._request_headers` 和 `wire._observer._connection` 核对会话和配置。核对请求头与账户还依赖 `sdk_client._custom_headers` 以及 `clients` 的 `_build_default_headers`、`_provider_sdk_user_agent` 和 `_resolve_profile_api_key`。凭据只在内存中比较。
+
+升级 iCode 或 SDK 后，运行 `plugins/brief/tests/test_host_flow.py`。请确认用 `-m` 临时切换模型时跟随当前配置，同名模型指向不同服务时选对地址，配置与连接不一致时停止请求。
+
 ## 目录结构
 
 ```text

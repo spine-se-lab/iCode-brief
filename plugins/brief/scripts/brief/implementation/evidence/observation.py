@@ -20,6 +20,7 @@ from .actions import (
     printed_test_status,
     split_trailing_check,
     test_runner_stages,
+    write_destinations,
 )
 from .models import EvidenceKind, evidence_excerpt
 
@@ -68,7 +69,10 @@ async def record_observation(tracker, observation: ToolObservation):
             if not split.check_status_known:
                 return await _record(tracker, observation, uncertain_check=True)
             observation = replace(observation, arguments={**args, key: split.check}, action_input="")
-        elif observation.change_only:
+            # Keep possible writes local to this invocation. A green check of
+            # its own fixture is not independent repository evidence.
+            return await _record(tracker, observation, possible_sources=frozenset(write_destinations(split.edit)))
+        if observation.change_only:
             if errored or classify_shell(args[key], working_dir=observation.working_dir) != "change":
                 return tracker.snapshot()
         elif (printed := printed_test_status(args[key], observation.result)) and classify_shell(args[key]) not in {
@@ -82,14 +86,21 @@ async def record_observation(tracker, observation: ToolObservation):
     return await _record(tracker, observation)
 
 
-async def _record(tracker, observation: ToolObservation, *, possible_edit: bool = False, uncertain_check: bool = False):
+async def _record(
+    tracker,
+    observation: ToolObservation,
+    *,
+    possible_edit: bool = False,
+    uncertain_check: bool = False,
+    possible_sources: frozenset[str] = frozenset(),
+):
     args = observation.arguments
     tool_name, tool_kind = observation.tool_name, observation.tool_kind
     result, exit_code = observation.result, observation.exit_code
     errored = observation.failed or exit_code not in (None, 0)
     target = _target(args)
     command = _command(args) if tool_kind == "shell" else ""
-    created_paths = tracker.created_paths()
+    created_paths = tracker.created_paths() | possible_sources
     modified_paths = tracker.changed_paths()
     test_attempt = bool(command) and is_test_attempt(command)
     if test_attempt and observation.working_dir and not uncertain_check:
@@ -244,7 +255,9 @@ async def _git_dirty_paths(cwd: str) -> frozenset[str]:
             if proc.returncode is None:
                 with suppress(ProcessLookupError):
                     proc.kill()
-                await proc.communicate()
+                # A descendant may still own the pipe even after Git exits.
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(proc.communicate(), timeout=0.25)
     except OSError, TimeoutError:
         return frozenset()
     return frozenset(

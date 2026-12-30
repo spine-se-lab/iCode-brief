@@ -40,6 +40,8 @@ def shell(command, code=0, output=""):
     "command",
     [
         "git status --short",
+        "cd .\ngit status --short",
+        "git status --short 2>&1 | cat",
         "git status --porcelain=v2",
         "git status -z",
         "git -c color.status=no status",
@@ -239,9 +241,11 @@ async def test_expired_script_failure_remains_in_history():
         replace_requirement_coverage=True,
         append_brief=False,
     )
-    restored = await store.restore(serialize_claims(result.snapshot))
+    legacy = serialize_claims(result.snapshot)
+    legacy["state"]["historical_requirement_claim_ids"] = ["C-001"]
+    restored = await store.restore(legacy)
     assert not restored.state.requirement_coverage and not restored.state.active_ids
-    assert restored.state.historical_requirement_claim_ids == ("C-001",)
+    assert "historical_requirement_claim_ids" not in serialize_claims(restored)["state"]
     assert [row["evidence_id"] for row in failed_check_reviews(restored, items)] == ["E-002"]
 
 
@@ -272,7 +276,8 @@ async def test_chinese_questions_fall_back_to_words_and_keep_exact_file_lookup(t
     assert "No requirement, constraint or active Claim matched" in text and "E-001" not in text
     assert "仅限本地操作" in await gate.inspect(["K1"])
     assert "E-001" in await gate.inspect(["src/登录.py"])
-    assert "matched by" not in await gate.inspect(["missing.py"])
+    for missing in ("missing.py", "docs/不存在.md", "缺失/文件.py"):
+        assert "not found: no recorded evidence" in await gate.inspect([missing])
     assert "saffron" in await gate.inspect(["E-001"])
 
 
@@ -377,3 +382,41 @@ async def test_search_has_no_candidate_cutoff_for_current_claims(tmp_path):
     snapshot = ClaimSnapshot(state=ClaimState(active_ids=active), claims=claims)
     inspector = ClaimInspector(session.claims, session.evidence, session.goals, None, snapshot=snapshot)
     assert set(inspector._search_candidates()) == {"R1", *active}
+
+
+@pytest.mark.parametrize(("count", "expected"), [(100, None), (2, (1, 2))])
+async def test_limit_uses_the_host_file_header_and_returned_lines(count, expected):
+    output = "File: total.py (100 lines, 500 chars)\n" + "".join(f"{i}|line\n" for i in range(1, count + 1))
+    (read,) = await record_observation(
+        EvidenceTracker(),
+        ToolObservation("read_file", "filesystem.read", {"path": "total.py", "limit": 2000}, result=output),
+    )
+    assert read.read_full is (count == 100)
+    assert read.read_range == expected
+
+
+async def test_cancellation_bounds_cleanup_when_another_process_keeps_stdout_open(monkeypatch):
+    started = asyncio.Event()
+
+    class Child:
+        returncode = None
+
+        def kill(self):
+            self.returncode = -1
+
+        async def communicate(self):
+            started.set()
+            await asyncio.Event().wait()
+
+    child = Child()
+
+    async def spawn(*args, **kwargs):
+        return child
+
+    monkeypatch.setattr(observation.asyncio, "create_subprocess_exec", spawn)
+    task = asyncio.create_task(observation._git_dirty_paths("."))
+    await asyncio.wait_for(started.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 2)
+    assert child.returncode == -1

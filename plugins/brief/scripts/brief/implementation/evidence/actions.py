@@ -21,7 +21,7 @@ from .models import EvidenceActionClass
 ActionClass = EvidenceActionClass
 
 _FILE_PATH_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?<![\w/])([a-zA-Z0-9_./-]+\."
+    r"(?<![\w/])([\w./-]+\."
     r"(?:py|pyx|c|h|cpp|hpp|js|jsx|ts|tsx|md|rst|txt|cfg|toml|yaml|yml|json|sh|ini|csv|html|css|java|go|rs))"
     r"(?![\w/])"
 )
@@ -213,21 +213,21 @@ def phase_name(value: str) -> str:
 
 
 def _git_commands(command: str):
-    for stage in _shell_stages(command, allow_pipes=True, attempt_only=True):
+    for directory, stage in _observation_stages(command):
         argv = _unwrap_command_argv(stage, attempt_only=True)
         if argv and _command_basename(argv[0]) == "git":
             args = _tail_after_options(argv[1:], value_options=frozenset({"-C", "-c", "--git-dir", "--work-tree"}))
             if args:
-                yield args
+                yield directory, args
 
 
 def observes_git_status(command: str) -> bool:
-    return any(args[0] == "status" for args in _git_commands(command))
+    return any(args[0] == "status" for _, args in _git_commands(command))
 
 
 def observes_clean_tree(command: str, output: str) -> bool:
     """A path-limited or dirty status is not a repository-wide clean-tree observation."""
-    for args in _git_commands(command):
+    for _, args in _git_commands(command):
         if args[0] != "status" or _tail_after_options(args[1:]):
             continue
         if re.search(r"working tree clean|^## [^\n]*\s*\Z", output, re.MULTILINE):
@@ -248,7 +248,7 @@ def observes_clean_tree(command: str, output: str) -> bool:
 def _edit_targets(command: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Separate literal touch operands from the input files of in-place sed."""
     touched, edited = [], []
-    for stage in _shell_stages(command, allow_pipes=True, attempt_only=True):
+    for directory, stage in _observation_stages(command):
         argv = _unwrap_command_argv(stage, attempt_only=True)
         if not argv:
             continue
@@ -267,7 +267,9 @@ def _edit_targets(command: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
         else:
             continue
         targets.extend(
-            normalize_path(path) for path in paths if Path(path).suffix and not any(c in path for c in "*?[$")
+            normalize_path(str(directory / path))
+            for path in paths
+            if Path(path).suffix and not any(c in path for c in "*?[$")
         )
     return _dedupe(touched), _dedupe(edited)
 
@@ -276,7 +278,7 @@ def _restore_targets(command: str) -> tuple[tuple[str, ...], bool]:
     """Keep literal paths and flag pathspecs whose scope cannot be enumerated."""
     paths = []
     opaque = False
-    for args in _git_commands(command):
+    for directory, args in _git_commands(command):
         if args[0] not in {"checkout", "restore"}:
             continue
         if "--" in args:
@@ -292,7 +294,7 @@ def _restore_targets(command: str) -> tuple[tuple[str, ...], bool]:
             if path.startswith(":") or any(c in path for c in "*?[$") or not Path(path).suffix:
                 opaque = True
             else:
-                paths.append(normalize_path(path))
+                paths.append(normalize_path(str(directory / path)))
     return _dedupe(paths), opaque
 
 
@@ -303,7 +305,9 @@ def _file_read(arguments, result: str) -> tuple[tuple[int, int] | None, bool]:
     partial = requested or arguments.get("offset", 1) != 1 or "limit" in arguments or "[Showing lines " in result
     if truncated or partial:
         numbers = []
-        for line in result.splitlines():
+        header = re.match(r"File: [^\n]+ \((\d+) lines(?:, \d+ chars)?\)\n", result)
+        body = result[header.end() :] if header else result
+        for line in body.splitlines():
             match = re.match(r"^(\d+)\|", line)
             if not match or line.endswith("... [truncated]"):
                 break
@@ -312,6 +316,8 @@ def _file_read(arguments, result: str) -> tuple[tuple[int, int] | None, bool]:
                 break
             numbers.append(number)
         if numbers:
+            if header and not truncated and numbers[0] == 1 and numbers[-1] == int(header[1]):
+                return None, True
             return (numbers[0], numbers[-1]), False
         if truncated or requested:
             return (None if truncated else requested), False
@@ -395,16 +401,11 @@ def inspect_action(
         return ActionFacts(files=_dedupe([*command_files, *result_files]))
 
     touched, edited = _edit_targets(command) if category == "change" else ((), ())
-    created = _dedupe(
-        [
-            *(normalize_path(match) for match in _REDIRECT_RE.findall(_without_program_heredocs(command))),
-            *(normalize_path(match) for match in _COPY_DEST_RE.findall(command)),
-            *touched,
-        ]
-    )
+    created = _dedupe([*write_destinations(command), *touched])
     if category == "change":
         restored, opaque = _restore_targets(command)
-        deleted = extract_deleted_files(command)
+        opaque |= any(args[0] in {"apply", "am"} for _, args in _git_commands(command))
+        deleted = extract_deleted_files(_shell_headers(command))
         changed = _dedupe(
             [
                 *edited,
@@ -474,13 +475,12 @@ def classify_shell(
         created_paths = created_paths | frozenset(normalize_path(path) for path in temp_written)
     else:
         temp_written = ()
-    # The body of a heredoc fed to an interpreter is program text: an arrow, "cp" or "rm" in it is
-    # not a shell redirection or command. The inline-writer rule below still reads it as code.
+    # Quoted strings and heredoc bodies are data. Inline writers are detected separately.
     if re.search(
         r"\bsed\s+-i\b|\bgit\s+(?:apply|am)\b|\bpatch\s+-p\d?\b|"
         r"(?<![0-9>])(?:1)?>>?\s*\S+\.\w+|\b(?:cp|mv|touch)\b|"
         r"(?:^|[\s;&|])rm\s+",
-        _without_program_heredocs(mutation_command),
+        _shell_headers(mutation_command),
     ) or ("git" in mutation_command and any(_restore_targets(mutation_command))):
         return "change"
     # An inline script that writes files and launches nothing is an edit, not a
@@ -591,21 +591,80 @@ def is_verification_attempt(command: str) -> bool:
     return False
 
 
-def _without_program_heredocs(command: str) -> str:
-    """``command`` without the bodies of heredocs fed to an interpreter (python, node, ruby, perl)."""
-    kept: list[str] = []
-    until = ""
+_SHELL_LITERAL = re.compile(r"""'[^']*'|"(?:\\.|[^"\\])*"|\\.""", re.DOTALL)
+
+
+def _script_blocks(command: str):
+    """Group physical lines before examining commands. Heredoc bodies are data."""
+    blocks: list[list[str]] = []
+    delimiters: list[str] = []
+    pending = ""
     for line in command.split("\n"):
-        if until:
-            if line.strip() == until:
-                until = ""
+        if delimiters:
+            blocks[-1].append(line)
+            if line.lstrip("\t") == delimiters[0]:
+                delimiters.pop(0)
             continue
-        kept.append(line)
-        if (match := _HEREDOC_RE.search(line)) and re.search(
-            r"(?:^|[\s;&|/])(?:python[\d.]*|node|ruby|perl)\b[^|;&\n]*$", line[: match.start()]
-        ):
-            until = match.group(1)
-    return "\n".join(kept)
+        line = pending + line
+        pending = ""
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        visible = _SHELL_LITERAL.sub(lambda m: "x" * len(m[0]), line)
+        if visible.endswith("\\"):
+            pending = line[:-1]
+            continue
+        if "'" in visible or '"' in visible:
+            pending = line + "\n"
+            continue
+        blocks.append([line])
+        delimiters = [m[1] for m in _HEREDOC_RE.finditer(line) if visible.startswith("<<", m.start())]
+    return blocks, not (pending or delimiters)
+
+
+def _shell_headers(command: str) -> str:
+    # Keep quoted operands available to shlex. Hide command-like text inside
+    # quotes from the regexes for copies, deletions and output redirections.
+    def operand(match: re.Match[str]) -> str:
+        value = match[0]
+        if not any(c.isspace() or c in ";&|<>" for c in value):
+            return value
+        return "quoted"
+
+    return "\n".join(_SHELL_LITERAL.sub(operand, header) for header, *_ in _script_blocks(command)[0])
+
+
+def write_destinations(command: str) -> tuple[str, ...]:
+    """Possible file creation by redirection, copy or move, excluding in-place edits."""
+    headers = _shell_headers(command)
+    return _dedupe(
+        normalize_path(name) for pattern in (_REDIRECT_RE, _COPY_DEST_RE) for name in pattern.findall(headers)
+    )
+
+
+def _observation_stages(command: str):
+    """Collect literal operands, without requiring proof of each stage's exit status."""
+    directory = Path()
+    for header, *_ in _script_blocks(command)[0]:
+        # Mask quoted operators while keeping offsets into the original command.
+        visible = _SHELL_LITERAL.sub(lambda m: "x" * len(m[0]), header)
+        start = 0
+        for boundary in re.finditer(r"(?<![<>])&&?|\|\|?|;|(?<!\S)#.*|\Z", visible):
+            segment = header[start : boundary.start()]
+            start = boundary.end()
+            # A descriptor duplication does not name a file or a git pathspec.
+            segment = re.sub(r"(?<!\S)\d*>&\d+(?=\s|$)", "", segment)
+            try:
+                tokens = tuple(shlex.split(segment))
+            except ValueError:
+                continue
+            if len(tokens) == 2 and tokens[0] == "cd":
+                directory /= tokens[1]
+            elif tokens:
+                yield directory, tokens
+
+
+def _script_control(command: str) -> bool:
+    return bool(_SCRIPT_CONTROL_RE.search(_SHELL_LITERAL.sub("x", command)))
 
 
 def printed_test_status(command: str, output: str) -> tuple[str, int] | None:
@@ -695,7 +754,7 @@ def split_trailing_check(command: str, *, succeeded: bool, working_dir: str = ""
     else:
         operators: list[str] = []
         parts = _status_proving_segments(command, allow_pipes=True, attempt_only=True, operators=operators)
-        if len(parts) < 2 or _SCRIPT_CONTROL_RE.search(command):
+        if len(parts) < 2 or _script_control(command):
             return None
         # Only use top-level operators. Text inside quotes is not shell control flow.
         kinds = [classify_shell(part, working_dir=working_dir) for part in parts]
@@ -725,23 +784,13 @@ def _script_statements(command: str) -> list[list[str]]:
     Empty when a line could skip later lines, sit inside a block or an open
     quote: the script's status then says nothing about any single line.
     """
-    statements: list[list[str]] = []
-    until = ""
-    for line in command.strip().split("\n"):
-        if until:
-            statements[-1].append(line)
-            if line.strip() == until:
-                until = ""
-        elif line.strip() and not line.lstrip().startswith("#"):
-            statements.append([line])
-            if match := _HEREDOC_RE.search(line):
-                until = match.group(1)
+    statements, complete = _script_blocks(command)
     headers = [statement[0] for statement in statements]
     try:
         shlex.split("\n".join(headers))
     except ValueError:
         return []
-    if until or len(statements) < 2 or any(_SCRIPT_CONTROL_RE.search(header) for header in headers):
+    if not complete or len(statements) < 2 or any(_script_control(header) for header in headers):
         return []
     return statements
 

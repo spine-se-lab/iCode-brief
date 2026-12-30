@@ -14,7 +14,7 @@ If you use the optional Brief extension, `review_brief()` sends the original tas
 
 When a shell command edits files and runs a check, Brief tracks the write and the check separately. If the command may have changed the code, Brief asks the model to reassess affected requirements. The exit code alone does not determine the verdict.
 
-Brief keeps shortcut expansions separate from your original request. If a file is unavailable, the review model receives the corresponding evidence ID. When a run reports only a count, names found in source files are shown separately. You can still look up failed checks after a Claim is replaced.
+Brief keeps shortcut expansions separate from your original request. If a file is unavailable, the review model receives the corresponding evidence ID. When a run reports only a count, Brief may list the relevant test files. The count alone cannot identify which cases passed. You can still look up failed checks after a Claim is replaced.
 
 By default, Brief updates Claims and skips the separate model call to compare them with requirements. Call `review_brief()` to assess the work. Enabling `auto_update_requirement_status` also enables that comparison during maintenance. In either mode, a passing check alone cannot close a requirement. Brief asks the model to reassess it when relevant evidence changes. A status lookup shows pending reviews alongside the last verdict.
 

@@ -738,7 +738,7 @@ class BriefSession:
                 # by the runner, or explicit node IDs confirmed by a matching pass count.
                 if not names and not selected:
                     ids = list(dict.fromkeys(_PYTEST_ID_RE.findall(command)))
-                    passed = re.findall(r"(?m)^\s*(\d+) passed\b", output)
+                    passed = re.findall(r"(?m)^[ =\t]*(\d+) passed\b", output)
                     if ids and not partial and passed == [str(len(ids))] and not re.search(r"\b\d+ xfailed\b", output):
                         names = ids
                         source = "explicit selections matching the passing count"
@@ -754,7 +754,7 @@ class BriefSession:
                             _summary_tests, root, directory, output, written, changed_after
                         )
                     # A quiet pytest summary cannot account for more definitions than passed cases.
-                    counts = re.findall(r"(?m)^\s*(\d+) passed\b", output)
+                    counts = re.findall(r"(?m)^[ =\t]*(\d+) passed\b", output)
                     if definitions and (not counts or sum(map(int, counts)) >= len(definitions)):
                         entry["source_definitions"] = definitions[:_TESTS_SHOWN]
                         entry["source_files"] = files[:_TEST_FILES_READ]
@@ -876,7 +876,17 @@ class BriefSession:
             and not claim.assumes_external_provision
         }
         evidence = self.evidence.snapshot()
-        change_context = await asyncio.to_thread(review_change_context, self._repo_path(), evidence)
+        expired = {cid for key, _ in requirements for cid in coverage.get(key, RequirementCoverage()).expired_ids}
+        opaque = {evidence_id(row.sequence) for row in evidence if row.may_have_changed_files and row.opaque_write}
+        recheck_reads = frozenset(
+            ref
+            for claim in snapshot.claims
+            if claim.id in expired and opaque.intersection(claim.evidence_refs)
+            for ref in claim.evidence_refs
+        )
+        change_context = await asyncio.to_thread(
+            review_change_context, self._repo_path(), evidence, recheck_reads=recheck_reads
+        )
         requested = dict(requirements)
         original_request = self._extracted_input[0] if self._extracted_input else self._pending_contract
 

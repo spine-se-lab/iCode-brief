@@ -316,8 +316,6 @@ class ClaimState:
     maintenance_rejections: tuple[dict, ...] = ()
     requirement_checks: tuple[RequirementCheck, ...] = ()
     requirement_status: dict[str, RequirementStatus] = field(default_factory=dict)
-    historical_requirement_claim_ids: tuple[str, ...] = ()
-    """Past requirement links for failure history only. Never active support."""
     pending_status_checks: dict[str, bool] = field(default_factory=dict)
     """Pending evidence changes by requirement. True means lost support, False means additional evidence."""
 
@@ -377,9 +375,6 @@ def parse_claims(raw: object) -> ClaimSnapshot:
         if isinstance(state_map.get("maintenance_rejections", []), (list, tuple))
         else (),
         requirement_status=_parse_requirement_status(state_map.get("requirement_status")),
-        historical_requirement_claim_ids=tuple(
-            key for key in _strings(state_map.get("historical_requirement_claim_ids")) if key in known
-        ),
         pending_status_checks={
             key: lost
             for key, lost in state_map["pending_status_checks"].items()
@@ -459,7 +454,6 @@ def serialize_claims(snapshot: ClaimSnapshot) -> dict[str, object]:
             "maintenance_cursor_version": snapshot.state.maintenance_cursor_version,
             "last_maintenance_error": snapshot.state.last_maintenance_error,
             "maintenance_rejections": list(snapshot.state.maintenance_rejections),
-            "historical_requirement_claim_ids": list(snapshot.state.historical_requirement_claim_ids),
             "pending_status_checks": dict(snapshot.state.pending_status_checks),
             "requirement_checks": [asdict(check) for check in snapshot.state.requirement_checks],
             "maintenance_degraded_after_step": snapshot.state.maintenance_degraded_after_step,

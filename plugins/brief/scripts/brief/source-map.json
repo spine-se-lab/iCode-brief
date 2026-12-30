@@ -112,7 +112,7 @@
   "adapters/icode/tools.py": {
     "bundle_path": "adapters/tools.py",
     "source_sha256": "9d64f9b88e818f479a671f75e3e51a6dcfc2a87c071d3c868485a04decd9fd36",
-    "bundle_sha256": "a195362bbc4dc0e174e82d94f588898d129f1b5c3d0935ce00e83d42dfa07cf4"
+    "bundle_sha256": "675e8e4a75a2a1a1add1e0fe28771b4cd9a9c891ff6933b74281a2d9b7c07bd2"
   },
   "adapters/icode/ui/__init__.py": {
     "bundle_path": "adapters/ui/__init__.py",
@@ -212,7 +212,7 @@
   "claims/inspection.py": {
     "bundle_path": "implementation/claims/inspection.py",
     "source_sha256": "1095a98468210f09a614b0b567f2c605352b49b0981f8f47a09428088210cd1e",
-    "bundle_sha256": "5cbba36a4a729265b708a64bdca6e473162888d8d91641ae439d4baf84f10113"
+    "bundle_sha256": "5274e0c68390159c5cf736cf3d1a21d1c0c63bbe7e25359da20207fb4e3da5b0"
   },
   "claims/maintenance.py": {
     "bundle_path": "implementation/claims/maintenance.py",
@@ -222,12 +222,12 @@
   "claims/models.py": {
     "bundle_path": "implementation/claims/models.py",
     "source_sha256": "059fe6d5c050f2c2b80f9819f84e143bfcccd8531b74a9b164d9c1dc79e65670",
-    "bundle_sha256": "c71e98102a7e526c356c9d0195db268c20daaf573f9571d24d651383962557e1"
+    "bundle_sha256": "f07722815fef7c213ca03e944a3433e0e76904b48fdc7ca8c6a6bdded29084a4"
   },
   "claims/store.py": {
     "bundle_path": "implementation/claims/store.py",
     "source_sha256": "e3510e78e6e5c49a7b28c5945de6605c5a07a6e3d05e70b6bdaf1dba1a77aea8",
-    "bundle_sha256": "8d4515b711f579e22c1762f7088061feb9086567e9b3771863ce0cd1dd2a0d90"
+    "bundle_sha256": "e75dc221eb121464295dc1a822c2c0b10e38bb5c939be66fcf421a7e2bde2193"
   },
   "cli.py": {
     "bundle_path": "implementation/cli.py",
@@ -287,7 +287,7 @@
   "evidence/actions.py": {
     "bundle_path": "implementation/evidence/actions.py",
     "source_sha256": "8f6fbce54c54a1a7d5ac3e1a3cddf7570b7fcd48c9a4bafa204064360402c12f",
-    "bundle_sha256": "0d8d67991c58a50d16b2d71cf46d2c3981548819c50a7eab6e09719f738c8955"
+    "bundle_sha256": "9e5964910ef3bfed65d42f9700fbe2b35c28148e6ef31f6f39b28627ecbb5182"
   },
   "evidence/models.py": {
     "bundle_path": "implementation/evidence/models.py",
@@ -297,7 +297,7 @@
   "evidence/observation.py": {
     "bundle_path": "implementation/evidence/observation.py",
     "source_sha256": "a1cac4d8e7e6b4a206625b710ed80b80a53aabaef850baa1ca498aa94942f3ea",
-    "bundle_sha256": "77b2d9bb13a78e60b3da9472418668b5a78f87935cc49069edc17c2a1ec25936"
+    "bundle_sha256": "79d9f965da5211d83da029c7c41dd050a317da3527af33ad3bf00af5aea5c6c3"
   },
   "evidence/semantics.py": {
     "bundle_path": "implementation/evidence/semantics.py",
@@ -317,7 +317,7 @@
   "gate/controller.py": {
     "bundle_path": "implementation/gate/controller.py",
     "source_sha256": "aaea8e8084c233c5e872b46a196babcbd2e796692ecac82473be66853c0b1168",
-    "bundle_sha256": "e1f1b6c7ebdb057daec88c950e6f6b7cb651473fabc7af3629b65078689f1051"
+    "bundle_sha256": "2556c7c1a2afc0fb1f4542c35ee15da85db6ebf3f80cb98b27b8679faac697d6"
   },
   "gate/maintenance.py": {
     "bundle_path": "implementation/gate/maintenance.py",
@@ -367,7 +367,7 @@
   "session.py": {
     "bundle_path": "implementation/session.py",
     "source_sha256": "80a101a36cf3387cad082bbf8fed33abb3a8129516d3fb9505ddbeb1563b463e",
-    "bundle_sha256": "0c69c5cb84edca07139b198fe7a12d93603c7e065d227d6edcbdb1b2a6c2a710"
+    "bundle_sha256": "75091ca0d1d5ac0b3bfec7979af7005060fb099cff71df58ab8002d9d417fdce"
   },
   "state.py": {
     "bundle_path": "implementation/state.py",

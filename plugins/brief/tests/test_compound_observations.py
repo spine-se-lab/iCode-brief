@@ -142,12 +142,123 @@ async def test_failure_without_a_following_check_is_not_a_write():
     assert error.kind == "error" and not error.may_have_changed_files
 
 
-async def test_opaque_edit_does_not_drop_unrelated_file_observations(tmp_path):
+async def test_known_edit_does_not_drop_unrelated_file_observations(tmp_path):
     model = ScriptedModel([delta(claims=[claim("Notes", ["E-001"], [])], coverage={"R1": ["<new:0>"]})])
     gate, session = await open_gate(tmp_path, model)
     await set_requirements(session, "Read the notes")
     await record_observation(session.evidence, shell("cat notes.txt", 0, "notes"))
     await gate.update_brief()
     assert session.current_claims().state.active_ids == ("C-001",)
-    await record_observation(session.evidence, shell("git apply changes.patch && pytest", 1, "failed"))
+    await record_observation(session.evidence, shell("sed -i 's/a/b/' other.py && pytest", 1, "failed"))
     assert session.current_claims().state.active_ids == ("C-001",)
+
+
+@pytest.mark.parametrize(
+    ("command", "status", "opaque"),
+    [
+        ("cd .\nsed -i 's/+/-/' total.py", 0, False),
+        ("sed -i 's/a/b/' other.py\nsed -i 's/+/-/' total.py", 0, False),
+        ("touch other.py\ntouch total.py", 0, False),
+        ("git restore other.py\ngit restore total.py", 0, False),
+        ("sed -i \\\n 's/+/-/' total.py", 0, False),
+        ("sed -i 's/total()/sum()/' total.py && pytest -q", 1, False),
+        ("cp a.py b.py\nsed -i 's/+/-/' total.py\npytest -q", 1, False),
+        ("git apply fix.patch", 0, True),
+        ("git checkout -- .", 0, True),
+        ("git restore .", 0, True),
+        ("git apply changes.patch && pytest", 1, True),
+        ("git apply fix.patch\ntouch other.py", 0, True),
+    ],
+)
+async def test_review_refreshes_an_affected_read_once(tmp_path, command, status, opaque):
+    root = tmp_path.resolve()
+    model = ScriptedModel(
+        [delta(claims=[claim("Returns the sum", ["E-001"], [])], coverage={"R1": ["<new:0>"]})],
+        [verdict("R1", "met", ["C-001"])],
+    )
+    gate, session = await open_gate(root, model)
+    await set_requirements(session, "Return the sum")
+    await record_observation(
+        session.evidence, ToolObservation("read_file", "filesystem.read", {"path": "total.py"}, result="return a + b")
+    )
+    await gate.update_brief()
+    assert (await review(gate))["requirement_statuses"]["met"] == ["R1"]
+    (root / "total.py").write_text("return a - b", encoding="utf-8")
+    await record_observation(session.evidence, shell(command, status, ""))
+    edit = session.evidence.snapshot()[1]
+    assert edit.may_have_changed_files and edit.opaque_write is opaque
+    if not opaque:
+        assert "total.py" in edit.files
+    assert not session.current_claims().state.active_ids
+    await gate.update_brief()
+    model.verdicts = [verdict("R1", "partial", [], check="Check subtraction")]
+    assert (await review(gate))["requirement_statuses"]["partial"] == ["R1"]
+    payload = json.loads(model.asked[-1])
+    assert "C-001" not in payload["claims"]
+    if opaque:
+        assert "E-002" in payload["incomplete_changes"]
+        assert payload["current_reads"]["E-001"] == {"total.py": "return a - b"}
+    else:
+        assert payload["changes"]["E-002"]["total.py"] == "return a - b"
+    await review(gate)
+    assert len(model.asked) == 2
+
+
+async def test_heredoc_body_is_data_and_its_test_is_session_authored():
+    command = "cat > verify_total.py <<'EOF'\nsed -i 's/a/b/' total.py\ncp a.py b.py\nEOF\npytest -q verify_total.py"
+    edit, check = await record_observation(EvidenceTracker(), shell(command, 0, "1 passed"))
+    assert edit.files == ("verify_total.py",)
+    assert edit.outcome == "unknown"
+    assert check.action_class == "new_test"
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("echo 'git apply p; sed -i s/x/y/ other.py'\ntouch real.py", ("real.py",)),
+        ("cd src\nsed -i 's/a;b/c/' 'my file.py'", ("src/my file.py",)),
+        ("cd src && git restore -- total.py", ("src/total.py",)),
+        ("sed -i s/a/b/ total.py; echo $(pwd)", ("total.py",)),
+    ],
+)
+async def test_write_targets_only_use_shell_operands(command, expected):
+    (row,) = await record_observation(EvidenceTracker(), shell(command, 0, ""))
+    assert row.files == expected and not row.opaque_write
+
+
+async def test_restoring_an_existing_script_does_not_make_it_session_authored():
+    _, check = await record_observation(
+        EvidenceTracker(), shell("git restore verify_total.py\npytest verify_total.py", 0, "1 passed")
+    )
+    assert check.action_class == "test"
+
+
+async def test_patch_refreshes_only_the_previously_read_range(tmp_path):
+    root = tmp_path.resolve()
+    model = ScriptedModel(
+        [delta(claims=[claim("Returns the sum", ["E-001"], [])], coverage={"R1": ["<new:0>"]})],
+        [verdict("R1", "met", ["C-001"])],
+    )
+    gate, session = await open_gate(root, model)
+    await set_requirements(session, "Return the sum")
+    read = ToolObservation(
+        "read_file", "filesystem.read", {"path": "total.py", "line_range": [2, 2]}, result="2|return a + b"
+    )
+    await record_observation(session.evidence, read)
+    await gate.update_brief()
+    await review(gate)
+    (root / "total.py").write_text("unrelated\nreturn a - b\nunrelated\n", encoding="utf-8")
+    await record_observation(session.evidence, shell("git apply fix.patch", 0, ""))
+    await gate.update_brief()
+    model.verdicts = [verdict("R1", "partial", [], check="Check subtraction")]
+    await review(gate)
+    assert len(model.asked) == 2
+    assert json.loads(model.asked[-1])["current_reads"]["E-001"] == {"total.py": "[lines 2-2]\nreturn a - b"}
+    assert "unrelated" not in model.asked[-1]
+
+
+async def test_printed_command_is_not_a_write():
+    (row,) = await record_observation(
+        EvidenceTracker(), shell("""python -c 'print("sed -i x total.py")'""", 0, "sed -i x total.py")
+    )
+    assert not row.may_have_changed_files

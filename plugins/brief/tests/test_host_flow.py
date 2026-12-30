@@ -28,7 +28,7 @@ from plugins.brief.scripts.brief.adapters.ui.commands import brief_history, stat
 from plugins.brief.scripts.brief.implementation.briefing.render import STATUS_ON_REVIEW_NOTE
 from plugins.brief.scripts.brief.implementation.gate.controller import STATE
 
-from chrys.extensions import ContextState, ContextView, ToolResult
+from chrys.extensions import ContextState, ToolResult
 from chrys.foundation import platform as platform_module
 from chrys.foundation.config.settings import Settings
 from chrys.foundation.models.invocations import InvocationOrigin, current_invocation_origin
@@ -54,6 +54,11 @@ from chrys.service.profiles.models.options import effective_chat_options
 from chrys.service.profiles.models.schema import ModelProfile
 from chrys.service.tools.packs import ToolBuild
 from chrys.service.tools.spill import bound_process_output
+
+try:
+    from chrys.extensions import ContextView
+except ImportError:  # The 0.41.0 release predates the visible_context parameter.
+    ContextView = None
 
 _PLUGIN = Path(__file__).resolve().parents[1]
 _SESSION = "s-1"
@@ -175,9 +180,8 @@ class Host:
     async def model_request(self):
         """The context updates the plugin hands to the next model request."""
         states = {self.bound.runtime.extension_id: ()}
-        updates = await self.scope.events.request(
-            (), False, states, visible_context=ContextView(incomplete_reason=None)
-        )
+        options = {} if ContextView is None else {"visible_context": ContextView(incomplete_reason=None)}
+        updates = await self.scope.events.request((), False, states, **options)
         return [update for _, update in updates if update is not None]
 
     async def model_reply(self, text):
@@ -761,7 +765,7 @@ def test_offline_snapshot_distinguishes_empty_from_corrupt(tmp_path):
 
 
 @pytest.mark.parametrize("tui", [False, True])
-async def test_duplicate_destinations_require_an_explicit_profile(home, endpoint, live_model, monkeypatch, tui):
+async def test_same_model_name_uses_the_verified_session_destination(home, endpoint, live_model, monkeypatch, tui):
     models = platform_module.get_platform().config_dir / "models"
     saved = models / "saved.yaml"
     saved.write_text(saved.read_text(encoding="utf-8").replace("saved-alias", "wire-alias"), encoding="utf-8")
@@ -776,10 +780,30 @@ async def test_duplicate_destinations_require_an_explicit_profile(home, endpoint
         async with host:
             await host.user_input(_REQUEST)
             await host.tools["update_brief_requirements"].invoke(arguments={}, skip_parsing=True)
-            assert endpoint.profiles == (["live"] if explicit else [])
-            assert bool(host.runtime.model.maintenance_notice) != explicit
-            if not explicit:
-                assert host.runtime.model.reason == "maintenance_profile_mismatch"
+            assert endpoint.profiles == ["live"] * (2 if explicit else 1)
+            assert not host.runtime.model.maintenance_notice
+
+
+async def test_headless_follows_profile_id_in_a_renamed_file(home, endpoint, live_model):
+    models = platform_module.get_platform().config_dir / "models"
+    (models / "live.yaml").rename(models / "renamed.yml")
+    host = Host(home, loaded_entry.extension)
+    host.scope.models = live_model
+    async with host:
+        await host.user_input(_REQUEST)
+        await host.tools["update_brief_requirements"].invoke(arguments={}, skip_parsing=True)
+        assert endpoint.profiles == ["live"]
+
+
+def test_local_profile_requires_a_unique_regular_source(home):
+    models = platform_module.get_platform().config_dir / "models"
+    models.mkdir(parents=True, exist_ok=True)
+    data = "id: my.model\nname: Local\nprovider: openai\nmodel_id: m1\n"
+    (models / "one.yaml").write_text(data, encoding="utf-8")
+    assert routing._local_profile("my.model").id == "my.model"
+    (models / "two.yaml").write_text(data, encoding="utf-8")
+    with pytest.raises(ValueError):
+        routing._local_profile("my.model")
 
 
 @pytest.mark.parametrize("request_text,ready", [("Correct the sum.", False), ("You must return the sum.", True)])
