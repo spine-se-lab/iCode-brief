@@ -231,3 +231,34 @@ async def test_restoring_an_existing_script_does_not_make_it_session_authored():
         EvidenceTracker(), shell("git restore verify_total.py\npytest verify_total.py", 0, "1 passed")
     )
     assert check.action_class == "test"
+
+
+async def test_patch_refreshes_only_the_previously_read_range(tmp_path):
+    root = tmp_path.resolve()
+    model = ScriptedModel(
+        [delta(claims=[claim("Returns the sum", ["E-001"], [])], coverage={"R1": ["<new:0>"]})],
+        [verdict("R1", "met", ["C-001"])],
+    )
+    gate, session = await open_gate(root, model)
+    await set_requirements(session, "Return the sum")
+    read = ToolObservation(
+        "read_file", "filesystem.read", {"path": "total.py", "line_range": [2, 2]}, result="2|return a + b"
+    )
+    await record_observation(session.evidence, read)
+    await gate.update_brief()
+    await review(gate)
+    (root / "total.py").write_text("unrelated\nreturn a - b\nunrelated\n", encoding="utf-8")
+    await record_observation(session.evidence, shell("git apply fix.patch", 0, ""))
+    await gate.update_brief()
+    model.verdicts = [verdict("R1", "partial", [], check="Check subtraction")]
+    await review(gate)
+    assert len(model.asked) == 2
+    assert json.loads(model.asked[-1])["current_reads"]["E-001"] == {"total.py": "[lines 2-2]\nreturn a - b"}
+    assert "unrelated" not in model.asked[-1]
+
+
+async def test_printed_command_is_not_a_write():
+    (row,) = await record_observation(
+        EvidenceTracker(), shell("""python -c 'print("sed -i x total.py")'""", 0, "sed -i x total.py")
+    )
+    assert not row.may_have_changed_files

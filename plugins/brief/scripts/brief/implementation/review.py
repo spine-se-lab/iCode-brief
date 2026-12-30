@@ -154,7 +154,7 @@ def review_change_context(
         if not row.may_have_changed_files and not (
             recheck_reads
             and evidence_id(row.sequence) in recheck_reads
-            and row.read_full
+            and (row.read_full or (row.read_range and 0 < row.read_range[0] <= row.read_range[1]))
             and row.outcome == "ok"
             and len(row.files) == 1
         ):
@@ -201,7 +201,14 @@ def review_change_context(
                 if b"\x00" in data:
                     continue
                 content = data[:256_000].decode("utf-8", errors="replace")
-                if len(data) > 256_000:
+                if not row.may_have_changed_files and not row.read_full and row.read_range:
+                    # A partial read only authorizes revisiting that same range.
+                    start, end = row.read_range
+                    lines = content.splitlines()
+                    if end > len(lines) or (len(data) > 256_000 and end == len(lines)):
+                        continue
+                    content = f"[lines {start}-{end}]\n" + "\n".join(lines[start - 1 : end])
+                elif len(data) > 256_000:
                     content += "\n[remainder omitted]"
             else:
                 continue
