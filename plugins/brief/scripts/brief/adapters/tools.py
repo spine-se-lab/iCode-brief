@@ -33,7 +33,7 @@ async def inspect_brief(
     Look up constraints by K-ID, Evidence by E-ID or file path and inactive Claims by C-ID.
     Use ["claims"] for all recorded Claims with Evidence IDs, ["failure_review"] for historical failures
     or ["contract_review"] for the full comparison records behind a review; they combine with IDs.
-    Read-only: no extraction or maintenance call. ID and file lookups are instant; a question makes
+    Read-only: no extraction or maintenance call. ID and file lookups use local records. A question makes
     one short search call that only selects which records to show.
     """
     runtime = tool_session(ctx)
@@ -53,7 +53,7 @@ async def update_brief_requirements(ctx: ToolContext) -> str:
     implementation and test evidence.
     Repeated calls skip extraction when user text and repository context are
     unchanged. Existing claims and evidence are preserved.
-    On requirements_incomplete retry once. If extraction still fails, continue with the user's task
+    On requirements_incomplete follow next_step and retry at most once. If extraction still fails, continue with the user's task
     and mention that requirements could not be extracted in the final answer.
     """
     runtime = tool_session(ctx)

@@ -131,7 +131,15 @@ class ClaimInspector:
                 sections.append(await self._requirement_text(ref))
             elif not ref.endswith(("?", "\uff1f")) and re.fullmatch(r"\S*(?:/\S*|\.\w{1,5})", ref) is not None:
                 records = self._file_text(ref)
-                if records is None and not ref.isascii():
+                if (
+                    records is None
+                    and not ref.isascii()
+                    and any(
+                        "/" in path and ref.endswith(path) and not ref.endswith("/" + path)
+                        for row in self._evidence.snapshot()
+                        for path in row.files
+                    )
+                ):
                     records = await self._search_text(ref)
                 sections.append(records or f"not found: no recorded evidence names {ref}")
             else:
@@ -209,7 +217,7 @@ class ClaimInspector:
         candidates = dict(requirement_entries(self._goal.snapshot()))
         for item in self._snapshot.claims:
             if item.id in active:
-                candidates[item.id] = item.statement
+                candidates[item.id] = item.statement + (" [stale]" if item.needs_refresh else "")
         return candidates
 
     def _goal_text(self) -> str:

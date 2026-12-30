@@ -66,11 +66,11 @@
 
 TUI 和 `icode run` 默认跟随当前会话的模型，无需额外设置。切换模型或恢复会话后，Brief 会重新确认当前配置，使用独立客户端向该服务发送任务、工具输出和代码片段。
 
-如果同一服务商下的多个配置使用相同的实际模型名，却指向不同的服务地址，Brief 会暂停自动维护。请用下方的文件指定要使用的配置。模型名以请求中实际使用的名称为准，包括配置里的覆盖值。
+多个服务可以使用同一个模型名。只要能确认当前会话选中的配置，Brief 就会跟随它。无界面运行时，如果同一个配置 ID 对应多个文件，或配置与当前连接不一致，Brief 会暂停模型请求。
 
 ### 可选的固定模型
 
-如果希望 Brief 始终使用同一个模型，请在配置目录内的[扩展数据目录](how-it-works.md#数据存储)创建 `maintenance-profile.txt`，写入 `models/` 中模型配置的文件名，不含 `.yaml`。以下以手动安装和 `models/my-model.yaml` 为例。受管安装时将 `brief` 目录换成 `.managed/<分区>`，分区名与当前会话使用的一致。
+如果希望 Brief 始终使用同一个模型，请在配置目录内的[扩展数据目录](how-it-works.md#数据存储)创建 `maintenance-profile.txt`，写入模型配置中的 `id`。以下以手动安装和 `models/my-model.yaml` 为例。受管安装时将 `brief` 目录换成 `.managed/<分区>`，分区名与当前会话使用的一致。
 
 ```bash
 mkdir -p ~/.chrys/extension-data/brief && echo "my-model" > ~/.chrys/extension-data/brief/maintenance-profile.txt
@@ -83,6 +83,6 @@ New-Item -ItemType Directory -Force "$env:APPDATA\chrys\extension-data\brief"
 Set-Content -Encoding ascii "$env:APPDATA\chrys\extension-data\brief\maintenance-profile.txt" "my-model"
 ```
 
-填写模型配置的 `id`，它必须与文件名一致。请勿填写 `model_id`、服务地址或密钥。修改后重启 iCode。会话切换模型后，Brief 仍使用这里指定的配置。
+示例中配置的 `id` 为 `my-model`，可以与文件名不同。请勿填写 `model_id`、服务地址或密钥。修改后重启 iCode。会话切换模型后，Brief 仍使用这里指定的配置。
 
 删除该文件并重启可恢复自动跟随。若无法确认会话模型，或手动指定的配置无效，Brief 会暂停模型请求，不会改用其他服务。此时仍会在本地记录证据，按编号和路径查询可用，自然语言查询会尝试本地关键词匹配。用 `/brief status` 查看状态。修正配置并重启后，可在原会话调用 `update_brief` 处理积压的记录。

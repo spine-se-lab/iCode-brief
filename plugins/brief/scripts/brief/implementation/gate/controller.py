@@ -554,7 +554,7 @@ class BriefGate:
                 repository_context=repository_context,
                 force_reextract=not current_policy,
                 user_messages=task_messages(inputs),
-                require_extraction=revising,
+                require_extraction=revising and not self.requirements_missing(session),
             )
         except ValueError as exc:
             raise GateError(str(exc)) from exc
@@ -567,6 +567,9 @@ class BriefGate:
         async with self.lock:
             session = await self.ready()
             await self.flush_observations(session)
+            inputs = (self.state().get(STATE) or {}).get("user_inputs", [])
+            issue = "\n\n--- User follow-up ---\n\n".join(task_messages(inputs))
+            retry = self.requirements_missing(session) and issue.strip() == session._pending_contract.strip()
             try:
                 await self._extract_requirements(session)
                 self.queue_brief(session)
@@ -578,7 +581,11 @@ class BriefGate:
                     return {
                         "outcome": "requirements_incomplete",
                         "reason": reason,
-                        "next_step": "Retry once. If still incomplete, continue the task and report missing requirements.",
+                        "next_step": (
+                            "Continue the task and report missing requirements."
+                            if retry
+                            else "Retry once. If still incomplete, continue the task and report missing requirements."
+                        ),
                     }
                 return {"outcome": "requirements_ready"}
             finally:

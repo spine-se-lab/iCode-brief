@@ -216,3 +216,13 @@ async def test_only_runner_targets_in_actual_directory_supply_source(tmp_path, c
         assert shown["source_files"] == [f"{directory}/test_a.py"]
         assert shown["source_definitions"] == ["test_real", "test_uncollected"]
     assert not shown["tests"] and "verified_test_files" not in shown
+
+
+async def test_pytest_banner_cannot_claim_more_cases_than_the_reported_count(tmp_path):
+    shown = await _shown(
+        tmp_path.resolve(),
+        "pytest test_a.py",
+        "===== 1 passed in 0.01s =====",
+        {"test_a.py": "def test_one(): pass\ndef test_two(): pass\n"},
+    )
+    assert not shown["tests"] and not shown.get("source_definitions")

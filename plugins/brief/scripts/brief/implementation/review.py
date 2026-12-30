@@ -24,6 +24,8 @@ request makes them mandatory.
 Execution
 Use current code in changes and relevant claims. Prefer code over conflicting
 claims. The suggested_claims links are hints.
+current_reads shows the current contents of previously read files whose
+modification is uncertain. Use it to check earlier observations.
 When present, incomplete_changes lists recent records with missing file
 contents. An omitted file does not mean the file was unchanged.
 For code, trace a qualifying input from the entry point through the actual
@@ -122,6 +124,7 @@ _MAX_FILES = 32
 
 class ReviewChangeContext(TypedDict):
     changes: dict[str, dict[str, str]]
+    current_reads: NotRequired[dict[str, dict[str, str]]]
     incomplete_changes: NotRequired[list[str]]
 
 
@@ -130,7 +133,9 @@ def review_changes(root: str, evidence: tuple[EvidenceRecord, ...]) -> dict[str,
     return review_change_context(root, evidence)["changes"]
 
 
-def review_change_context(root: str, evidence: tuple[EvidenceRecord, ...]) -> ReviewChangeContext:
+def review_change_context(
+    root: str, evidence: tuple[EvidenceRecord, ...], *, recheck_reads: frozenset[str] = frozenset()
+) -> ReviewChangeContext:
     """Show each path at most once. Report skipped files by record ID only."""
     unavailable = set()
     if not root:
@@ -146,7 +151,13 @@ def review_change_context(root: str, evidence: tuple[EvidenceRecord, ...]) -> Re
             observed.setdefault(row.working_dir, set()).update(
                 re.findall(r"(?m)^(?:[ AM][ AM]|\?\?) ([\w./-]+)$", row.excerpt)
             )
-        if not row.may_have_changed_files:
+        if not row.may_have_changed_files and not (
+            recheck_reads
+            and evidence_id(row.sequence) in recheck_reads
+            and row.read_full
+            and row.outcome == "ok"
+            and len(row.files) == 1
+        ):
             continue
         names = [*row.files, *row.creation_candidates, *row.deleted_files]
         if row.opaque_write:
@@ -167,8 +178,10 @@ def review_change_context(root: str, evidence: tuple[EvidenceRecord, ...]) -> Re
             if any(part.startswith(".") for part in relative.parts) or path.suffix.lower() in {".pem", ".key", ".p12"}:
                 unavailable.add(row.sequence)
                 continue
-            latest.setdefault(path, (row, name in row.deleted_files))
+            if path not in latest or (row.may_have_changed_files and not latest[path][0].may_have_changed_files):
+                latest[path] = (row, name in row.deleted_files)
     changes = {}
+    current_reads = {}
     pending = set(latest)
     remaining = _MAX_CHARS
     # Reserve space for implementation files before large docs and fixtures.
@@ -196,11 +209,15 @@ def review_change_context(root: str, evidence: tuple[EvidenceRecord, ...]) -> Re
             continue
         budget = min(16_000, remaining - reserve * (len(paths) - index - 1))
         excerpt = evidence_excerpt(content, budget)
-        changes.setdefault(evidence_id(row.sequence), {})[path.relative_to(base).as_posix()] = excerpt
+        target = changes if row.may_have_changed_files else current_reads
+        target.setdefault(evidence_id(row.sequence), {})[path.relative_to(base).as_posix()] = excerpt
         remaining -= len(excerpt)
         pending.remove(path)
     unavailable.update(latest[path][0].sequence for path in pending)
-    return _change_context(changes, unavailable)
+    context = _change_context(changes, unavailable)
+    if current_reads:
+        context["current_reads"] = current_reads
+    return context
 
 
 def _change_context(changes: dict[str, dict[str, str]], unavailable: set[int]) -> ReviewChangeContext:

@@ -1280,17 +1280,7 @@ class ClaimStore:
                 -MAX_CLAIMS:
             ]
 
-            # Expired links disappear when stronger evidence arrives. Keep their
-            # identities independently for historical queries, including after restore.
-            prior = previous_snapshot.state
-            linked_before = (
-                cid
-                for key, row in prior.requirement_coverage.items()
-                if key.startswith("R")
-                for cid in (*row.claim_ids, *row.expired_ids)
-            )
             state = ClaimState(
-                historical_requirement_claim_ids=_unique((*prior.historical_requirement_claim_ids, *linked_before)),
                 revision=self._snapshot.state.revision + 1,
                 active_ids=tuple(active),
                 processed_evidence_seq=processed_evidence_seq,
@@ -2151,6 +2141,13 @@ def _claims_staled_by_changes(
                     ),
                 )
             )
+        elif any(
+            (item.tool_kind == "filesystem.read" or item.action_class == "read")
+            and any(_is_repo_path(str(path), repo_path) for path in _evidence_paths(item, repo_path))
+            for item in observations
+        ):
+            # A patch without a path list may overlap a previous file read.
+            related_changes = _unique((*related_changes, *(ref for ref, change in changes if change.opaque_write)))
         related_changes = tuple(ref for ref in related_changes if (parse_evidence_id(ref) or 0) > observed_seq)
         if related_changes:
             stale[claim.id] = related_changes
