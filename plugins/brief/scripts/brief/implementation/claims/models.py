@@ -164,6 +164,7 @@ class RequirementStatus:
     about: str = "behaviour"
     diagnosis: str = ""
     needs_assessment: bool = False
+    assessed_seq: int = 0
     test_files: tuple[str, ...] = ()
     test_names: tuple[str, ...] = ()
 
@@ -319,6 +320,19 @@ class ClaimState:
     pending_status_checks: dict[str, bool] = field(default_factory=dict)
     """Pending evidence changes by requirement. True means lost support, False means additional evidence."""
 
+    # Read-only projections from session state and observations, independent of the last verdict.
+    assessment_errors: dict[str, str] = field(default_factory=dict)
+    reruns: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+    @property
+    def pending_review(self) -> dict[str, bool]:
+        pending = dict.fromkeys((*self.assessment_errors, *self.reruns), False)
+        pending.update(self.pending_status_checks)
+        for key, row in self.requirement_status.items():
+            if row.expired or row.needs_assessment:
+                pending[key] = row.expired or pending.get(key, False)
+        return pending
+
 
 @dataclass(frozen=True, slots=True)
 class ClaimSnapshot:
@@ -341,9 +355,11 @@ def parse_claims(raw: object) -> ClaimSnapshot:
     claim_projection_cleaned = False
     raw_claims = raw.get("claims")
     if isinstance(raw_claims, list):
-        for entry in raw_claims[:MAX_CLAIMS]:
+        seen: set[str] = set()
+        for entry in raw_claims:
             record = _parse_record(entry)
-            if record is not None and all(item.id != record.id for item in records):
+            if record is not None and record.id not in seen:
+                seen.add(record.id)
                 records.append(record)
                 if "verdict" in entry or entry.get("grounding") != record.grounding:
                     claim_projection_cleaned = True
@@ -642,6 +658,7 @@ def _parse_requirement_status(raw: object) -> dict[str, RequirementStatus]:
                 claim_ids=_strings(row.get("claim_ids")),
                 expired=row.get("expired") is True,
                 needs_assessment=row.get("needs_assessment") is True,
+                assessed_seq=_nonnegative_int(row.get("assessed_seq")),
                 test_files=_strings(row.get("test_files")),
                 test_names=_strings(row.get("test_names")),
                 diagnosis=_text(row.get("diagnosis"))[:40],

@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from ...implementation.briefing.failures import review_state
 from ...implementation.briefing.render import render_active_brief, review_label
 from ...implementation.claims.models import ClaimSnapshot, parse_claims
 from ...implementation.claims.store import ClaimStore
@@ -44,24 +45,38 @@ class BriefStatus:
 
 def assessment_label(snapshot: ClaimSnapshot, identity: str) -> str:
     """A lapsed verdict never counts as met. Keep missing assessments visible."""
+    if error := snapshot.state.assessment_errors.get(identity):
+        return f"pending review ({error})"
     row = snapshot.state.requirement_status.get(identity)
     coverage = snapshot.state.requirement_coverage.get(identity)
     if (row and row.expired) or (
         coverage and not coverage.review_only and coverage.expired_ids and not coverage.assessed
     ):
         return "expired"
+    if identity in snapshot.state.pending_review and coverage and not coverage.review_only:
+        return "pending review"
     return row.status if row else "unassessed"
 
 
 def status_counts(snapshot: BriefStatus) -> str:
     counts = {}
     for identity, _ in snapshot.contracts:
-        label = assessment_label(snapshot.claim_snapshot, identity)
+        previous = snapshot.claim_snapshot.state.requirement_status.get(identity)
+        label = (
+            previous.status
+            if snapshot.review_only and previous
+            else assessment_label(snapshot.claim_snapshot, identity)
+        )
         counts[label] = counts.get(label, 0) + 1
     summary = " · ".join(f"{key} {value}" for key, value in counts.items()) or "No requirements"
     if snapshot.review_only and counts:
-        changed = sum(key in snapshot.claim_snapshot.state.pending_status_checks for key, _ in snapshot.contracts)
-        return f"Last review · {summary} · Evidence changed: {changed}"
+        pending = snapshot.claim_snapshot.state.pending_review
+        changed = sum(key in pending for key, _ in snapshot.contracts)
+        summary = f"Last review · {summary} · Evidence changed: {changed}"
+        if pending:
+            summary += " · Pending review: " + ", ".join(pending)
+    if snapshot.queued_observations:
+        summary = "New observations queued. Showing previous status. " + summary
     return summary
 
 
@@ -101,6 +116,7 @@ def status_snapshot(runtime: ToolBrief) -> BriefStatus:
         goal, evidence, claims = parse_goal_state(raw_goal), parse_evidence(raw_evidence), parse_claims(raw_claims)
         if any(item.sequence > claims.state.processed_evidence_seq for item in evidence):
             claims = ClaimStore.saved_review(claims, evidence, repo_path=str(gate.cwd), review_only=review_only)
+        claims = review_state(claims, evidence, (checkpoint.get(STATE_KEY) or {}).get("assessment_errors", {}))
         phase, reason, error = "not_loaded", "", claims.state.last_maintenance_error
         brief = (
             render_active_brief(claims, goal, evidence, review_only=review_only)
@@ -148,7 +164,7 @@ async def maintain(runtime: ToolBrief) -> dict[str, Any]:
 
 def brief_history(runtime: ToolBrief) -> tuple[tuple[int, str], ...]:
     """Read this session's immutable archives; an archive is not a delivery receipt."""
-    directory = runtime.directory / "ledger" / "claims" / "briefs"
+    directory = runtime.gate.store.ledger / "claims" / "briefs"
     entries = []
     for path in directory.glob("brief-*.txt"):
         match = re.fullmatch(r"brief-(\d+)\.txt", path.name)

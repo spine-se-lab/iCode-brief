@@ -17,6 +17,7 @@
 | 接口 | 函数 | 用途 |
 | --- | --- | --- |
 | `@extension.runtime` | `start` | 为主会话创建运行实例，会话关闭时释放 |
+| `@extension.on_history_change` | `reconcile` | 移除失效输入，保留已执行工具的记录 |
 | `@extension.on_user_input` | `capture` | 保存用户原话，识别状态查询 |
 | `@extension.context` | `instructions` | 每回合提供工具说明和阅读说明，处理待整理的证据 |
 | `@extension.after_tool` | `stage` | 暂存工具调用与结果，在时限内整理先前已确认的证据 |
@@ -24,7 +25,7 @@
 | `@extension.before_model` | `offer` | 请求模型前投递新版简报 |
 | `@extension.after_model` | `reply` | 保存智能体的回复，标记回合结束时待处理的证据 |
 
-四个工具按 `tools/brief.yaml` 注册。
+四个工具按 `tools/brief.yaml` 注册。正式入口只装配一次扩展，兼容旧宿主的完整注册器在显式访问旧接口时才加载。
 
 除公开接口外，插件还引用了 iCode 的模型客户端、会话与平台工具，以及弹窗使用的终端界面组件。这些内部接口可能随版本变化，集中在 `__init__.py` 和 `scripts/brief/adapters/` 中。升级 iCode 后，请重新运行插件测试，并在实际会话中检查。
 
@@ -39,6 +40,8 @@
 ## 维护请求
 
 - 维护请求通过 iCode 的模型客户端发送，使用模型配置中的服务地址和密钥。
+- Brief 的独立请求每轮默认最多 40 次、合计 655,360 个 token，最多同时进行 2 次。自动维护、普通更新和检索最多使用前 80% 的额度。只有显式复核及其前置整理能使用最后 20%。其中检索本身另限 8 次和 65,536 个 token。这份额度由 Brief 单独管理，不与其他扩展共用。服务返回用量后，插件将其记入 iCode 会话。服务没有返回用量时，成功的请求按收到的文本估算，取消或失败的请求保留预留额度。估算值不计入宿主用量。
+- 发送前预估输入长度，并为输出留出空间。如果模型窗口放不下输入和最小回答，返回 `context_window_exceeded`，不发送该请求。辅助请求不会继承主会话的存储开关或会话续接参数。
 - 首次请求默认最多输出 16,384 个 token，截断后重试的预算最多为 32,768 个 token。两次都受模型配置的输出上限约束。达到上限时，Brief 会报告截断。
 - OpenAI 兼容服务默认使用 `temperature=0` 和 JSON 模式。服务明确拒绝其中一项时，改用模型配置自身的选项重试一次，此后沿用。
 - Anthropic 服务不发送 `temperature`、`response_format` 和 `thinking`，由提示词要求返回 JSON。

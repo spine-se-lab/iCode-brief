@@ -33,8 +33,8 @@ async def inspect_brief(
     Look up constraints by K-ID, Evidence by E-ID or file path and inactive Claims by C-ID.
     Use ["claims"] for all recorded Claims with Evidence IDs, ["failure_review"] for historical failures
     or ["contract_review"] for the full comparison records behind a review; they combine with IDs.
-    Read-only: no extraction or maintenance call. ID and file lookups use local records. A question makes
-    one short search call that only selects which records to show.
+    Read-only: no extraction or maintenance call. ID and file lookups use local records. A single question can make one
+    search call to select records. Questions in a batch use local keyword matching.
     """
     runtime = tool_session(ctx)
     with runtime.model.bind(ctx.model):
@@ -90,6 +90,7 @@ async def review_brief(ctx: ToolContext) -> str:
     """Review with the Brief before committing/submitting a patch or reporting task completion.
 
     Compare the current code and Claims with each requirement. Suggested links are hints.
+    Call this tool separately after edits and checks finish.
     This tool refreshes the Brief first. Without a Brief or pending work it returns skipped.
     In review-only mode requirement_statuses groups IDs by the model verdict.
     The legacy by_rule bucket means no current assessment is available.

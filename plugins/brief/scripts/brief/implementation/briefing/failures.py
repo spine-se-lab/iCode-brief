@@ -8,6 +8,7 @@ fail again. Evidence already supplies durable identity and restore semantics.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 from ..claims.models import ClaimSnapshot
 from ..evidence.actions import (
@@ -28,6 +29,36 @@ COMPLETION_REVIEW = (
     "justifications in the final answer. Historical failures are not automatically current defects, and "
     "claim supersession is not verification."
 )
+
+
+def review_state(snapshot: ClaimSnapshot, evidence: tuple[EvidenceRecord, ...], errors: dict) -> ClaimSnapshot:
+    """A repeated check can contradict an earlier citation even if maintenance added no Claim."""
+    tests = {}
+    latest = {}
+    for item in evidence:
+        if item.action_class not in {"test", "new_test"} or not item.target:
+            continue
+        key = (item.working_dir, item.action_input or item.target)
+        tests[evidence_id(item.sequence)] = key, item.sequence
+        latest[key] = item
+
+    claims = {claim.id: claim for claim in snapshot.claims}
+    state = snapshot.state
+    reruns = {}
+    for identity, row in state.requirement_status.items():
+        refs = set(row.evidence_refs)
+        coverage = state.requirement_coverage.get(identity)
+        for cid in (*row.claim_ids, *(coverage.claim_ids if coverage else ())):
+            if cid in claims:
+                refs.update(claims[cid].evidence_refs)
+        newer = set()
+        for ref in refs.intersection(tests):
+            key, seq = tests[ref]
+            if latest[key].sequence > max(seq, row.assessed_seq):
+                newer.add(latest[key].sequence)
+        if newer:
+            reruns[identity] = tuple(evidence_id(seq) for seq in sorted(newer))
+    return replace(snapshot, state=replace(state, assessment_errors=dict(errors), reruns=reruns))
 
 
 def failed_check_reviews(snapshot: ClaimSnapshot, evidence: tuple[EvidenceRecord, ...]) -> list[dict]:

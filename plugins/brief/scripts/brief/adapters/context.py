@@ -104,11 +104,25 @@ def _argument(text: str) -> str | None:
     return None
 
 
-def original_input(text: str, typed: str | None) -> str:
+def typed_shortcut(text: str) -> bool:
+    parts = text.split(maxsplit=1)
+    return bool(parts and parts[0] in _shortcut_names())
+
+
+def original_input(text: str, typed: str | None) -> str | None:
     """Keep shell output out of tasks, but retain the body of other managed shortcuts."""
     if not typed:
         return text
-    if _argument(typed) is not None or shell_commands(typed):
+    if shell_commands(typed):
+        return None if typed_shortcut(typed) else typed
+    if typed_shortcut(typed) and any(
+        text.strip().startswith(prefix) or text.strip() == prefix.rstrip() for prefix in _shortcut_prefixes()
+    ):
+        # The editor may have replaced every argument since context preparation.
+        return text
+    if typed_shortcut(typed) and text.strip() != typed.strip():
+        return None  # A modified or unrecognized template has no trusted argument boundary.
+    if _argument(typed) is not None:
         return typed
     if _argument(text) is not None:
         # Another shortcut cannot dispatch a Brief operation through its expansion.

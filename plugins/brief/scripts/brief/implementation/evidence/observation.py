@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 
 from .actions import (
     ActionFacts,
@@ -20,6 +22,7 @@ from .actions import (
     printed_test_status,
     split_trailing_check,
     test_runner_stages,
+    unwrap_subshell,
     write_destinations,
 )
 from .models import EvidenceKind, evidence_excerpt
@@ -50,6 +53,8 @@ async def record_observation(tracker, observation: ToolObservation):
     args = observation.arguments
     key = next((name for name in ("cmd", "command", "script") if isinstance(args.get(name), str)), "")
     if observation.tool_kind == "shell" and key:
+        args = {**args, key: unwrap_subshell(args[key])}
+        observation = replace(observation, arguments=args)
         errored = observation.failed or observation.exit_code not in (None, 0)
         split = split_trailing_check(
             args[key], succeeded=not errored and observation.exit_code == 0, working_dir=observation.working_dir
@@ -65,10 +70,16 @@ async def record_observation(tracker, observation: ToolObservation):
             )
             items = await _record(tracker, edit, possible_edit=not split.edit_confirmed)
             if observation.change_only:
+                if errored:
+                    # The failure belongs to the whole invocation. Keep no unavailable text.
+                    return await _record(tracker, replace(observation, result=""), uncertain_check=True)
                 return items
             if not split.check_status_known:
                 return await _record(tracker, observation, uncertain_check=True)
-            observation = replace(observation, arguments={**args, key: split.check}, action_input="")
+            cwd = observation.working_dir
+            if split.check_directory:
+                cwd = str(Path(cwd) / split.check_directory)
+            observation = replace(observation, arguments={**args, key: split.check}, action_input="", working_dir=cwd)
             # Keep possible writes local to this invocation. A green check of
             # its own fixture is not independent repository evidence.
             return await _record(tracker, observation, possible_sources=frozenset(write_destinations(split.edit)))
@@ -84,6 +95,31 @@ async def record_observation(tracker, observation: ToolObservation):
                 observation, arguments={**args, key: printed[0]}, exit_code=printed[1], failed=False, action_input=""
             )
     return await _record(tracker, observation)
+
+
+def _recorded_spelling(tracker, facts: ActionFacts, cwd: str) -> ActionFacts:
+    """Reconcile a case variant only if the volume confirms it is the same file."""
+    if not cwd or not facts.files:
+        return facts
+    by_case = {os.path.normpath(os.path.join(cwd, path)).casefold(): path for path in facts.files}
+    aliases = {}
+    for item in reversed(tracker.snapshot()):
+        for name in item.files:
+            previous = os.path.normpath(os.path.join(item.working_dir, name))
+            path = by_case.get(previous.casefold())
+            if not path or path in aliases or previous == os.path.normpath(os.path.join(cwd, path)):
+                continue
+            with suppress(OSError, ValueError):
+                if os.path.samefile(previous, os.path.join(cwd, path)):
+                    aliases[path] = previous if os.path.isabs(path) else os.path.relpath(previous, cwd)
+    if not aliases:
+        return facts
+    return replace(
+        facts,
+        files=tuple(aliases.get(path, path) for path in facts.files),
+        creation_candidates=tuple(aliases.get(path, path) for path in facts.creation_candidates),
+        deleted_files=tuple(aliases.get(path, path) for path in facts.deleted_files),
+    )
 
 
 async def _record(
@@ -134,6 +170,8 @@ async def _record(
             **paths,
         )
     )
+    if kind == "change":
+        facts = _recorded_spelling(tracker, facts, observation.working_dir)
     runner_sources = ()
     if command and kind == "test" and shell_class in {"test", "new_test"} and exit_code == 0:
         if proven_stage:

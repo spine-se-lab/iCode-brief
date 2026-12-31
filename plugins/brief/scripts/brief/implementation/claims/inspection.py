@@ -129,33 +129,43 @@ class ClaimInspector:
                 sections.append(self._evidence_text(ref))
             elif re.fullmatch(r"[RK]-?\d+", ref, re.IGNORECASE) is not None:
                 sections.append(await self._requirement_text(ref))
-            elif not ref.endswith(("?", "\uff1f")) and re.fullmatch(r"\S*(?:/\S*|\.\w{1,5})", ref) is not None:
-                records = self._file_text(ref)
-                if (
-                    records is None
-                    and not ref.isascii()
-                    and any(
-                        "/" in path and ref.endswith(path) and not ref.endswith("/" + path)
-                        for row in self._evidence.snapshot()
-                        for path in row.files
-                    )
-                ):
-                    records = await self._search_text(ref)
-                sections.append(records or f"not found: no recorded evidence names {ref}")
+            elif (records := self._file_text(ref)) is not None:
+                sections.append(records)
+            elif self._looks_like_path(ref):
+                sections.append(f"not found: no recorded evidence names {ref}")
             else:
-                sections.append(await self._search_text(ref))
+                sections.append(await self._search_text(ref, local=len(refs) > 1))
         return _bounded(refs, sections)
 
+    def _looks_like_path(self, ref: str) -> bool:
+        if ref.endswith(("?", "\uff1f")) or re.search(r"\.[a-zA-Z0-9_]+[\u3400-\u9fff]", ref):
+            return False
+        if not ref.isascii() and any(
+            "/" in path and ref.endswith(path) and not ref.endswith("/" + path)
+            for row in self._evidence.snapshot()
+            for path in row.files
+        ):
+            return False
+        return bool(re.fullmatch(r"\S*(?:/\S*|\.\w+)", ref))
+
     def _file_text(self, ref: str) -> str | None:
-        """Recorded evidence that names a file, newest first; no model call."""
+        """Prefer an exact recorded path. A basename must identify one file."""
         name = ref.removeprefix("./")
-        records = [
-            record
-            for record in self._evidence.snapshot()
-            if name in record.target
-            or any(path == name or path.endswith(f"/{name}") or name.endswith(f"/{path}") for path in record.files)
-        ]
-        if not records:
+        if not name or name in {".", ".."}:
+            return f"not found: no recorded evidence names {ref}"
+        candidates = {}
+        for row in self._evidence.snapshot():
+            for path in row.files:
+                path = path.removeprefix("./")
+                if path == name or path.endswith("/" + name):
+                    candidates.setdefault(path, []).append(row)
+        if name in candidates:
+            records = candidates[name]
+        elif len(candidates) > 1:
+            return f"ambiguous file name: {ref}. Use a recorded path: " + ", ".join(sorted(candidates)[:10])
+        elif candidates:
+            records = next(iter(candidates.values()))
+        else:
             return None
         lines = [f"Evidence naming {ref} ({len(records)} recorded, newest first):"]
         for record in records[: -_FILE_EVIDENCE - 1 : -1]:
@@ -164,12 +174,13 @@ class ClaimInspector:
             lines.append(f"- {ref_id} [{record.kind}/{record.outcome}] {_evidence_summary(record)}; claims: {claims}")
         return "\n".join(lines)
 
-    async def _search_text(self, query: str) -> str:
+    async def _search_text(self, query: str, *, local: bool = False) -> str:
         """Records related to a question: the search picks IDs, the ledger supplies every word shown about them."""
         candidates = self._search_candidates()
         mode = "keyword"
+        fallback = " Batch lookup uses local keywords." if local else ""
         picks: list[tuple[str, str]] = []
-        if self._model is not None and candidates:
+        if not local and self._model is not None and candidates:
             try:
                 picks = await structured_call(
                     self._model,
@@ -185,8 +196,9 @@ class ClaimInspector:
                     ),
                 )
                 mode = "model"
-            except ModelCallError:
-                pass  # the search is an aid: fall back to shared words rather than fail the lookup
+            except ModelCallError as exc:
+                if exc.code in {"budget_exhausted", "context_window_exceeded"}:
+                    fallback = f" Model search unavailable ({exc.code})."
         if mode == "keyword":
             terms = _terms(query)
             scored = sorted(
@@ -200,7 +212,7 @@ class ClaimInspector:
         self.searches.append(mode)
         head = (
             f"Search: {json.dumps(query, ensure_ascii=False)} (matched by {mode}; {len(candidates)} records searched)\n"
-            "Questions search requirements, constraints and active Claims only."
+            f"Questions search requirements, constraints and active Claims only.{fallback}"
         )
         if not picks:
             return f"{head}\nNo requirement, constraint or active Claim matched."
@@ -306,13 +318,14 @@ class ClaimInspector:
         legend = requirement_legend(review_only=self._claims.review_only)
         lines = [normalized, legend, f"{label}: {content}", f"Level: {coverage.level}"]
         status = snapshot.state.requirement_status.get(normalized)
-        if self._claims.review_only and status is None:
+        show_history = self._claims.review_only or normalized in snapshot.state.pending_review
+        if show_history and status is None:
             lines.append(review_label(snapshot, normalized))
         if status is not None:
             # The assessed status and the rule-based level are separate facts: show both.
             cited = f" (cites {', '.join(status.evidence_refs)})" if status.evidence_refs else ""
             basis = " on a repository-state check" if status.about == "repository_state" else ""
-            if self._claims.review_only:
+            if show_history:
                 verdict = review_label(snapshot, normalized)
             else:
                 state = "expired: its linked Claims changed" if status.expired or not coverage.assessed else "standing"
@@ -320,7 +333,7 @@ class ClaimInspector:
             lines.append(f"{verdict}{basis}{cited}. {status.why}".rstrip())
         if coverage.assessed != "met" and (status or coverage.expired_ids or coverage.claim_ids):
             if status and status.check:
-                pending = status.expired or normalized in snapshot.state.pending_status_checks
+                pending = normalized in snapshot.state.pending_review
                 label = "Previous suggestion" if pending else "Next step from review"
                 lines.append(f"{label}: {status.check}")
             candidates = inspection_candidates(content, status, self._evidence.snapshot())

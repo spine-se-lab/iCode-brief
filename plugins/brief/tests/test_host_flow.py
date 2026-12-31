@@ -522,7 +522,20 @@ _LONG_OUTPUT = "logged output\n" * 700
             _LONG_OUTPUT + "FAILED",
             1,
             256,
-            [("change", "change", "mv next.py calc.py")],
+            [
+                ("change", "change", "mv next.py calc.py"),
+                ("error", "other", "mv next.py calc.py && python -m unittest"),
+            ],
+        ),
+        (
+            "cp fixed.py total.py && pytest -q test_total.py || exit 1",
+            _LONG_OUTPUT + "1 failed",
+            1,
+            100,
+            [
+                ("change", "change", "cp fixed.py total.py && pytest -q test_total.py || exit 1"),
+                ("error", "other", "cp fixed.py total.py && pytest -q test_total.py || exit 1"),
+            ],
         ),
     ],
     ids=[
@@ -533,6 +546,7 @@ _LONG_OUTPUT = "logged output\n" * 700
         "shortened-edit-then-test",
         "shortened-test",
         "shortened-failed-chain",
+        "shortened-failed-chain-with-exit",
     ],
 )
 async def test_what_a_shell_result_the_host_reports_leaves_in_the_record(
@@ -654,7 +668,7 @@ async def test_question_uses_search_and_full_open_counts_without_changing_the_ta
         assert [row["text"] for row in host.runtime.gate.state()[STATE]["user_inputs"]] == [_REQUEST]
 
 
-async def test_managed_tui_lookup_precedes_expanded_input_and_skips_deferred_maintenance(home, endpoint):
+async def test_managed_tui_lookup_waits_for_submitted_input_and_skips_deferred_maintenance(home, endpoint):
     host = Host(home, loaded_entry.extension, managed=_MANAGED)
     host.select_maintenance_profile()
     async with host:
@@ -666,10 +680,11 @@ async def test_managed_tui_lookup_precedes_expanded_input_and_skips_deferred_mai
         question = "Which requirements remain open?"
         context = host.bound.contexts[0]
         result = await context.declaration.func(context.turn_context("/brief " + question))
-        await host.user_input(_template_prefix() + question)
-        assert "Open requirements: 1/1 (R1)" in result
+        assert question not in result and "inspect_brief" in result
+        await host.user_input(_template_prefix() + "check E-001")
         assert await host.model_request() == []
-        assert endpoint.calls[before:] == ["BriefRecordSearch"]
+        assert endpoint.calls[before:] == []
+        assert host.queued() == 1
         assert [row["text"] for row in host.runtime.gate.state()[STATE]["user_inputs"]] == [_REQUEST]
 
 
@@ -748,12 +763,15 @@ def test_offline_snapshot_distinguishes_empty_from_corrupt(tmp_path):
     checkpoint.write_text(json.dumps({"format": "brief-session-v1", "state": saved}), encoding="utf-8")
     assert not status.snapshot(tmp_path)["has_brief"]
     saved["core"]["brief"] = {
+        "schema_version": 1,
+        "goal": {},
+        "evidence": [],
         "claims": {
             "state": {
                 "pending_status_checks": {"R1": True, "R2": False},
                 "requirement_status": {"R1": {"status": "met"}},
             }
-        }
+        },
     }
     checkpoint.write_text(json.dumps({"format": "brief-session-v1", "state": saved}), encoding="utf-8")
     result = status.snapshot(tmp_path)
