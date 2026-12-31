@@ -2041,14 +2041,7 @@ def _outside_check(
         return False
     if any(not _is_repo_path(str(path), repo_path) for path in paths):
         return False
-    if (
-        change.added_test_case
-        and change.tool_name == "edit_file"
-        and len(paths) == 1
-        and _TEST_FILE.search(next(iter(paths)).name)
-    ):
-        return True
-    if directly_observed or paths.intersection(scope):
+    if directly_observed or any(path.is_relative_to(dependency) for path in paths for dependency in scope):
         return False
     has_source = any(_SOURCE_FILE.fullmatch(p.name) and not _TEST_FILE.search(p.name) for p in scope)
     return all(
@@ -2060,6 +2053,33 @@ def _outside_check(
         )
         for p in paths
     )
+
+
+def _search_covers(item: EvidenceRecord, paths: frozenset[Path], repo_path: str) -> bool:
+    """Negative grep and glob results still depend on matching paths in the search root."""
+    if item.tool_kind != "search" or item.tool_name not in {"grep", "glob"} or item.outcome != "ok":
+        return False
+    try:
+        args = json.loads(item.action_input)
+    except ValueError:
+        return False
+    if not isinstance(args, dict):
+        return False
+    pattern = args.get("glob" if item.tool_name == "grep" else "pattern")
+    directory = args.get("path") or "."
+    if not isinstance(directory, str):
+        return False
+    root = _normalized_path(directory, item.working_dir or repo_path)
+    for path in paths:
+        if not path.is_relative_to(root):
+            continue
+        relative = path.relative_to(root)
+        if not isinstance(pattern, str) or not pattern:
+            return True
+        target = Path(relative.name) if "/" not in pattern else relative
+        if target.full_match(pattern.removeprefix("./").removeprefix("/")):
+            return True
+    return False
 
 
 def _claims_staled_by_changes(
@@ -2105,7 +2125,10 @@ def _claims_staled_by_changes(
         observed_seq = max(observed_seq, claim.replacement_through)
         evidence_paths = frozenset(path for item in evidence for path in _evidence_paths(item, repo_path))
         related_changes = tuple(
-            evidence_ref for evidence_ref, paths in change_paths.items() if paths.intersection(evidence_paths)
+            evidence_ref
+            for evidence_ref, paths in change_paths.items()
+            if paths.intersection(evidence_paths)
+            or any(_search_covers(item, paths, repo_path) for item in observations)
         )
         test_conclusion = any(item.kind == "test" for item in evidence) or any(
             source.grounding in {"self_check", "new_test", "repo_test"} for source in sources

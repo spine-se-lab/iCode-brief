@@ -83,7 +83,7 @@ async def test_shell_status_cannot_prove_individual_stages(command, code, output
     restored = EvidenceTracker()
     edit, check = await restored.restore(tracker.serialize())
     assert edit.tool_call_id == check.tool_call_id == "run-2"
-    assert edit.may_have_changed_files and edit.files == ("app.ts",)
+    assert edit.may_have_changed_files and set(edit.files) == {"next.ts", "app.ts"}
     assert edit.outcome == "unknown" and edit.exit_code is None
     assert not edit.creation_candidates and not edit.deleted_files
     assert check.exit_code == code and check.excerpt == output

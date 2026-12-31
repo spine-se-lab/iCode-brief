@@ -170,7 +170,7 @@ async def confirm_tool_result(event: ObservedResult) -> None:
             change_only=disposition == "change_only",
             result=text,
             failed=failed,
-            exit_code=code if integrity == "complete" else None,
+            exit_code=code if integrity == "complete" or failed else None,
             shell_pipefail=shell_pipefail,
             working_dir=cwd,
             phase="icode",

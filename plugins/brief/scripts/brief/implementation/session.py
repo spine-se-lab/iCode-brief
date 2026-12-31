@@ -15,6 +15,7 @@ from functools import wraps
 from pathlib import Path
 
 from .briefing.evidence import render_previously_read
+from .briefing.failures import review_state
 from .briefing.freshness import evidence_status
 from .briefing.notifications import BriefNotifications
 from .briefing.policy import DeliveryFacts, should_deliver, weak_requirements
@@ -38,15 +39,16 @@ from .evidence.actions import (
     _unwrap_command_argv,
     extract_files,
     pipefail_test_stage,
+    test_output_is_attributable,
 )
 from .evidence.models import is_passing_test
 from .evidence.observation import ToolObservation, record_observation
 from .evidence.tracker import EvidenceTracker
 from .gate.maintenance import MaintenanceStatus, MaintenanceTriggerConfig, MaintenanceTriggerState
 from .model_calls.policy import CallSettings, ModelCallError, safe_failure, structured_call
-from .review import REVIEW_PROMPT, REVIEW_SCHEMA, parse_assessments, review_change_context
+from .review import REVIEW_PROMPT, REVIEW_SCHEMA, claim_sources, parse_assessments, review_change_context
 from .state import STATE_KEY, decode_state
-from .task_contract.extraction import extract_issue_structure, generate_issue_layer, requirement_entries
+from .task_contract.extraction import extract_issue_structure, generate_issue_layer, requirement_entries, reviewable
 from .task_contract.tracker import GoalTracker
 
 logger = logging.getLogger(__name__)
@@ -345,8 +347,12 @@ class BriefSession:
         detail_entry=CANONICAL_DETAIL_ENTRY,
         detail_renderer=None,
         task_reference_context=lambda task: "",
+        observations_pending=lambda: False,
+        workspace_evidence_pending=lambda session: False,
     ):
         self._task_reference_context = task_reference_context
+        self._observations_pending = observations_pending
+        self._workspace_evidence_pending = workspace_evidence_pending
         self._artifacts = artifacts
         self._tasks = set()
         self._setup_lock = asyncio.Lock()
@@ -357,6 +363,7 @@ class BriefSession:
         self._maintenance_error = ""
         self.assessment_error = ""  # why the latest requirement assessment call failed, if it did
         self.failed_assessment_ids: tuple[str, ...] = ()
+        self._assessment_errors: dict[str, str] = {}
         self._maintenance_config = maintenance_config or MaintenanceTriggerConfig()
         self._maintenance_interval = maintenance_interval
         self._call_settings = call_settings or CallSettings()
@@ -367,6 +374,8 @@ class BriefSession:
         self.notifications = BriefNotifications()
         self._extracted_input = None
         self._pending_contract = ""
+        self._pending_messages = ()
+        self.contract_error = ""
         self._events, self._model, self._session_id = events, model, session_id
         self._directory, self._repo_path = directory, repo_path
         self._brief_budget_chars = brief_budget_chars
@@ -636,7 +645,7 @@ class BriefSession:
                 break
             if item.kind != "test":
                 continue
-            if not is_passing_test(item):
+            if not is_passing_test(item) or not test_output_is_attributable(item.action_input or item.target):
                 break
             output = await self.evidence.recorded_output(item)
             names = _test_names(_PASSED_TEST_RE, output)
@@ -645,23 +654,20 @@ class BriefSession:
             break
         return {}
 
-    def needs_assessment(self, identity: str) -> bool:
-        state = self.claims.snapshot().state
-        status = state.requirement_status.get(identity)
-        return not (state.requirement_coverage.get(identity) or RequirementCoverage()).assessed or bool(
-            status and status.needs_assessment
+    def needs_assessment(self, identity: str, state=None) -> bool:
+        state = state or self._current_claims().state
+        return (
+            identity in state.pending_review
+            or not (state.requirement_coverage.get(identity) or RequirementCoverage()).assessed
         )
 
     def assessment_focus(self) -> frozenset[str]:
         """Include items without a verdict and those whose evidence has changed."""
-        statuses = self._current_claims().state.requirement_status
-        return frozenset(self.open_markers()).union(
-            key for key, row in statuses.items() if row.expired or row.needs_assessment
-        )
+        return frozenset(self.closing_focus())
 
     def closing_focus(self) -> tuple[str, ...]:
         """Requirements and constraints still open (! or ?), and those whose status is due a re-check."""
-        return tuple(dict.fromkeys((*self.open_markers(), *self.claims.snapshot().state.pending_status_checks)))
+        return tuple(dict.fromkeys((*self.open_markers(), *self._current_claims().state.pending_review)))
 
     def closing_due(self, *, seen: int = 0) -> bool:
         """Whether a closing pass has a stale Claim to re-read against a check it has not been shown."""
@@ -709,8 +715,12 @@ class BriefSession:
                 # Keep the raw excerpt for diagnosis without deriving passing names or files from it.
                 entry["tests"] = []
             if is_passing_test(record):
+                # Source definitions identify scope, not a named pass. Mixed stdout cannot prove names.
+                attributable = test_output_is_attributable(record.action_input or record.target)
+                if not attributable:
+                    entry["mixed_output"] = True
                 output = await self.evidence.recorded_output(record)
-                names = _test_names(_PASSED_TEST_RE, output)
+                names = _test_names(_PASSED_TEST_RE, output) if attributable else []
                 source = "its output: these passed"
                 questions = [item for item in items if any(ref in claim["evidence"] for claim in item["claims"])]
                 checks = [item["previous_check"] for item in questions if item.get("previous_check")]
@@ -736,7 +746,7 @@ class BriefSession:
                 filtered = selected or "::" in command
                 # A file or suite count cannot identify cases. Only use names reported
                 # by the runner, or explicit node IDs confirmed by a matching pass count.
-                if not names and not selected:
+                if attributable and not names and not selected:
                     ids = list(dict.fromkeys(_PYTEST_ID_RE.findall(command)))
                     passed = re.findall(r"(?m)^[ =\t]*(\d+) passed\b", output)
                     if ids and not partial and passed == [str(len(ids))] and not re.search(r"\b\d+ xfailed\b", output):
@@ -749,7 +759,7 @@ class BriefSession:
                         files, definitions = await asyncio.to_thread(
                             _go_package_tests, root, directory, raw, output, changed_after
                         )
-                    if not definitions:
+                    if attributable and not definitions:
                         files, definitions = await asyncio.to_thread(
                             _summary_tests, root, directory, output, written, changed_after
                         )
@@ -826,11 +836,14 @@ class BriefSession:
             row
             for row in requirement_entries(self.goals.snapshot())
             if row[0] in open_now
-            and (row[0] in recheck if recheck else self.needs_assessment(row[0]))
+            and (row[0] in recheck if recheck else self.needs_assessment(row[0], snapshot.state))
             and (not linked_only or (coverage.get(row[0]) or RequirementCoverage()).claim_ids)
         ]
 
         def result(accepted):
+            for identity in accepted:
+                self._assessment_errors.pop(identity, None)
+            self._assessment_errors.update(dict.fromkeys(self.failed_assessment_ids, self.assessment_error))
             state = (store.snapshot() if staged else self._current_claims()).state
             records = {
                 identity: record
@@ -844,7 +857,7 @@ class BriefSession:
             )
 
         model = self._model()
-        if not requirements:
+        if not requirements or self._workspace_evidence_pending(self):
             return result({})
         if model is None:
             self.assessment_error = "model_unavailable"
@@ -859,9 +872,13 @@ class BriefSession:
             for key, text in requirements
         ]
         active = set(snapshot.state.active_ids)
+        evidence = self.evidence.snapshot()
+        records = {evidence_id(row.sequence): row for row in evidence}
+        root = Path(self._repo_path()).resolve()
         claims = {
             claim.id: {
                 "statement": claim.statement,
+                "sources": claim_sources(claim.evidence_refs, records, root),
                 "kind": claim.kind,
                 **(
                     {"summary": claim.evidence_digest}
@@ -875,7 +892,6 @@ class BriefSession:
             and not claim.superseded_by
             and not claim.assumes_external_provision
         }
-        evidence = self.evidence.snapshot()
         expired = {cid for key, _ in requirements for cid in coverage.get(key, RequirementCoverage()).expired_ids}
         opaque = {evidence_id(row.sequence) for row in evidence if row.may_have_changed_files and row.opaque_write}
         recheck_reads = frozenset(
@@ -888,6 +904,18 @@ class BriefSession:
             review_change_context, self._repo_path(), evidence, recheck_reads=recheck_reads
         )
         requested = dict(requirements)
+        reruns = {ref for key in requested for ref in snapshot.state.reruns.get(key, ())}
+        recent_checks = {
+            ref: {
+                "target": item.target,
+                "working_dir": item.working_dir,
+                "outcome": item.outcome,
+                "exit_code": item.exit_code,
+                "output_excerpt": item.excerpt,
+            }
+            for item in evidence
+            if (ref := evidence_id(item.sequence)) in reruns
+        }
         original_request = self._extracted_input[0] if self._extracted_input else self._pending_contract
 
         try:
@@ -897,15 +925,19 @@ class BriefSession:
                 user_prompt=json.dumps(
                     {
                         "original_request": original_request,
+                        "workspace": str(root),
                         "items": items,
                         "claims": claims,
                         **change_context,
+                        **({"recent_checks": recent_checks} if recent_checks else {}),
                     },
                     ensure_ascii=False,
                     indent=2,
                 ),
                 response_schema=deepcopy(REVIEW_SCHEMA),
-                parse=lambda reply: parse_assessments(reply.text, requested, claims, change_context["changes"]),
+                parse=lambda reply: parse_assessments(
+                    reply.text, requested, claims, {**change_context["changes"], **recent_checks}
+                ),
                 settings=replace(
                     self._call_settings,
                     attempts=1,
@@ -917,13 +949,19 @@ class BriefSession:
             self.assessment_error = exc.code
             self.failed_assessment_ids = tuple(item["id"] for item in items)
             return result({})  # the earlier markers and the ledger's own reasons stand in
-        if self.evidence.snapshot() != evidence or store.snapshot().state.revision != snapshot.state.revision:
+        if (
+            self._observations_pending()
+            or self.evidence.snapshot() != evidence
+            or store.snapshot().state.revision != snapshot.state.revision
+        ):
             self.assessment_error = "review_input_changed"
             self.failed_assessment_ids = tuple(requested)
             return result({})
+        last_seq = evidence[-1].sequence if evidence else 0
+        proposed = {key: replace(row, assessed_seq=last_seq) for key, row in proposed.items()}
         accepted = await store.record_requirement_status(proposed, repo_path=self._repo_path())
         # A forced review cannot silently fall back to verdicts from the previous snapshot.
-        if recheck and not staged and (missing := tuple(key for key in requested if key not in accepted)):
+        if missing := tuple(key for key in requested if key not in accepted):
             self.assessment_error = "missing_assessment"
             self.failed_assessment_ids = missing
         return result(accepted)
@@ -994,8 +1032,8 @@ class BriefSession:
             if (
                 not force_reextract
                 and self._extracted_input == extraction_input
-                and goal.description.strip()
-                and any(ref.startswith("R") for ref, _ in requirement_entries(goal))
+                and not self.contract_error
+                and reviewable(goal)
             ):
                 return
             extraction = None
@@ -1015,15 +1053,25 @@ class BriefSession:
                 except Exception as exc:
                     extraction_failure = safe_failure(exc)
                     logger.warning("Task extraction failed: %s", safe_failure(exc))
-            if require_extraction and extraction is None:
-                raise ValueError(
-                    "Brief requirement refresh failed; previous contract retained. Retry requirements update."
-                )
             # The model reconciles the complete ordered dialogue. Regex recovery
             # may only restore wording from the newest message, not revive a
             # temporary restriction that the user has explicitly superseded.
             fallback_input = user_messages[-1] if len(user_messages) > 1 else issue
             goal = generate_issue_layer(fallback_input, extraction=extraction, extraction_fallback=extraction is None)
+            # Retain the last valid contract and its verdicts until a complete replacement is available.
+            has_previous = reviewable(self.goals.snapshot())
+            if not reviewable(goal) or (extraction is None and (require_extraction or has_previous)):
+                self._pending_contract = issue
+                self._pending_messages = user_messages
+                self.contract_error = extraction_failure or "no_requirements"
+                if extraction is None and (require_extraction or has_previous):
+                    raise ValueError(
+                        "Brief requirement refresh failed; previous contract retained. Retry requirements update."
+                    )
+                if has_previous:
+                    return
+            else:
+                self.contract_error = ""
             if extraction_failure:
                 goal = replace(
                     goal,
@@ -1047,8 +1095,10 @@ class BriefSession:
                     append_brief=False,
                 )
             await self.goals.replace(goal)
-            self._extracted_input = extraction_input if extraction is not None else None
-            self._pending_contract = issue if extraction is None else ""
+            self._assessment_errors.clear()
+            self._extracted_input = extraction_input if extraction is not None and not self.contract_error else None
+            self._pending_contract = issue if self._extracted_input is None else ""
+            self._pending_messages = user_messages if self._pending_contract else ()
             await self._events.publish(GoalUpdated(state=goal, session_id=self._session_id))
             if revise:
                 # Revised R/K identities must not retain the previous task's
@@ -1062,16 +1112,23 @@ class BriefSession:
     def _current_claims(self):
         """Project pending mutations without consuming evidence or rewriting the ledger."""
         processed = self.claims.snapshot().state.processed_evidence_seq
-        return self.claims.snapshot_for_review(
-            frozenset(evidence_id(item.sequence) for item in self.evidence.snapshot() if item.sequence > processed),
+        evidence = self.evidence.snapshot()
+        snapshot = self.claims.snapshot_for_review(
+            frozenset(evidence_id(item.sequence) for item in evidence if item.sequence > processed),
             repo_path=self._repo_path(),
         )
+        return review_state(snapshot, evidence, self._assessment_errors)
 
     def current_claims(self):
         """The claim view the Brief and the review show, assessed statuses included."""
         return self._current_claims()
 
     def _brief(self, phase: str = "") -> str:
+        if self.contract_error:
+            return (
+                f"Requirements unavailable ({self.contract_error}). Update requirements before reviewing. "
+                "Any previous assessments are historical."
+            )
         return render_active_brief(
             self._current_claims(),
             self.goals.snapshot(),
@@ -1120,6 +1177,8 @@ class BriefSession:
                 deadline = time.monotonic() + self._call_settings.total_timeout_seconds
                 if self._pending_contract:
                     await self._recover_contract(model, deadline)
+                    if self.contract_error:
+                        raise ValueError("No current reviewable requirements or constraints.")
                 await self._runner.maintain(
                     model,
                     phase=phase,
@@ -1169,11 +1228,16 @@ class BriefSession:
                     repository_context=repository_context,
                     deadline=deadline,
                     reference_context=self._task_reference_context(self._pending_contract),
+                    user_messages=self._pending_messages,
                 )
             except Exception as exc:
                 logger.warning("Task contract recovery deferred: %s", safe_failure(exc))
                 return
-            goal = generate_issue_layer(self._pending_contract, extraction=extraction)
+            latest = self._pending_messages[-1] if self._pending_messages else self._pending_contract
+            goal = generate_issue_layer(latest, extraction=extraction)
+            if not reviewable(goal):
+                self.contract_error = "no_requirements"
+                return
             previous = self.goals.snapshot()
             if self.claims.snapshot().claims:
                 clarified = {
@@ -1199,6 +1263,8 @@ class BriefSession:
             await self.goals.replace(goal)
             self._extracted_input = (self._pending_contract.strip(), repository_context)
             self._pending_contract = ""
+            self._pending_messages = ()
+            self.contract_error = ""
             await self._events.publish(GoalUpdated(state=goal, session_id=self._session_id))
 
     def _conversation_batches(self):
@@ -1284,6 +1350,9 @@ class BriefSession:
                 "artifact_directory": str(self._directory) if self._directory is not None else None,
                 "goal": self.goals.serialize(),
                 "pending_contract": self._pending_contract,
+                "pending_messages": list(self._pending_messages),
+                "contract_error": self.contract_error,
+                "assessment_errors": dict(self._assessment_errors),
                 "extracted_input": self._extracted_input,
                 "evidence": self.evidence.serialize(),
                 "claims": self.claims.serialize(),
@@ -1317,6 +1386,10 @@ class BriefSession:
         self.user_inputs = user_inputs
         self.notifications = notifications
         self._pending_contract = pending_contract
+        core = state.get(STATE_KEY) or {}
+        self._pending_messages = tuple(core.get("pending_messages", ()))
+        self.contract_error = core.get("contract_error", "")
+        self._assessment_errors = dict(core.get("assessment_errors", {}))
         self._manual = False
         self._maintenance_running = False
         self._maintenance_reason = ""

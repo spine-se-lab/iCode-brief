@@ -133,7 +133,7 @@ class BriefDeliveryMiddleware(ChatMiddleware):
         withdrawn = state is not None and state.version > 0 and state.text is None
         if pending is None and state is None:
             return None
-        brief = await self.gate.prepare_brief_for_request() if pending else self.gate.latest_brief()
+        brief = await self.gate.prepare_brief_for_request() if pending or withdrawn else self.gate.latest_brief()
         if not brief:
             return withdraw(BRIEF_KEY) if state and state.text is not None else None
         text = context_text(brief)

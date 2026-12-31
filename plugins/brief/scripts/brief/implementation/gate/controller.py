@@ -12,13 +12,13 @@ from typing import Any
 
 from ..briefing.failures import COMPLETION_REVIEW, failed_check_reviews
 from ..claims.models import evidence_id
-from ..evidence.actions import _looks_like_test_source
+from ..evidence import actions
 from ..evidence.observation import ToolObservation, record_observation
 from ..persistence.session_store import SessionStore
 from ..ports import EventSink, MaintenanceModel, SessionArtifactStore
 from ..provenance import dump
 from ..session import _URGENT_STEPS, REVIEW_GUIDANCE, REVIEW_GUIDANCE_AGAIN, BriefSession
-from ..task_contract.extraction import requirement_entries
+from ..task_contract.extraction import requirement_entries, reviewable
 from .maintenance import MaintenanceTriggerDecision
 
 STATE = "brief_tools"
@@ -142,6 +142,30 @@ def _change_notice(groups: list[dict], *, review_only: bool = False) -> str:
     return "\n".join(lines) + "\n\n" if lines else ""
 
 
+def _legacy_workspace_matches(saved: dict[str, Any], root: Path) -> bool:
+    """An unmarked checkpoint needs a root observation, not just a common ancestor."""
+    brief = (saved.get("core") or {}).get("brief") or {}
+    rows = [*brief.get("evidence", []), *saved.get("pending", [])]
+    if not rows:
+        return not (brief.get("claims") or {}).get("claims")
+
+    directories: dict[str, Path] = {}
+    for row in rows:
+        cwd = row.get("working_dir")
+        if not isinstance(cwd, str) or not Path(cwd).is_absolute():
+            return False
+        if cwd not in directories:
+            try:
+                directories[cwd] = Path(cwd).resolve(strict=True)
+            except OSError, ValueError:
+                return False
+        directory = directories[cwd]
+        # Only shell tools can override the session cwd with a per-call workdir.
+        if directory != root and (row.get("tool_kind") != "shell" or not directory.is_relative_to(root)):
+            return False
+    return root in directories.values()
+
+
 class BriefGate:
     def __init__(
         self,
@@ -180,12 +204,98 @@ class BriefGate:
 
     def bind(self) -> None:
         saved = self.store.load()
+        root = self.cwd.resolve()
+        if saved is not None and "workspace_root" not in saved and _legacy_workspace_matches(saved, root):
+            saved["workspace_root"] = str(root)
+        if saved is not None and saved.get("workspace_root") != str(root):
+            # The same session can be restored in a different project. Retain task
+            # text, never reuse that project's pending writes, raw paths or verdicts.
+            self.store.switch_workspace()
+            saved = {
+                "version": 1,
+                "workspace_root": str(root),
+                "pending": [],
+                "core": None,
+                "user_inputs": saved.get("user_inputs", []),
+                "workspace_issue": "workspace_changed" if "workspace_root" in saved else "workspace_unverified",
+            }
+            self.store.save(saved)
         self._state = {STATE: saved} if saved is not None else {}
+
+    def _workspace_issue(self) -> str:
+        saved = self.state().get(STATE, {})
+        return "workspace_changed" if saved.get("workspace_changed") else saved.get("workspace_issue", "")
+
+    def _awaiting_workspace_evidence(self, session: BriefSession) -> bool:
+        if not self._workspace_issue():
+            return False
+        if not actions.observes_workspace(session.evidence.snapshot(), self.cwd.resolve()):
+            return True
+        saved = self.state()[STATE]
+        saved.pop("workspace_changed", None)
+        saved.pop("workspace_issue", None)
+        return False
+
+    def invalidate_inputs(self, ids: tuple[str, ...], *, reset: bool) -> None:
+        """A withdrawn request does not undo real tool operations."""
+        saved = self.state().get(STATE)
+        if not saved:
+            return
+        inputs = saved.get("user_inputs", [])
+        remove = set(ids)
+        keep = [row for row in inputs if row["id"] not in remove and not reset]
+        if len(keep) == len(inputs) and not reset:
+            return
+        retained = {row["id"] for row in keep}
+        contexts = {k: v for k, v in saved.get("shortcut_context", {}).items() if k in retained}
+        core = (saved.get("core") or {}).get("brief") or {}
+        extracted = core.get("extracted_input")
+        # An abandoned input may never have entered the contract. In that case
+        # the previously committed requirements and their assessment still apply.
+        if (
+            not reset
+            and keep
+            and extracted
+            and extracted[0] == "\n\n--- User follow-up ---\n\n".join(task_messages(keep)).strip()
+        ):
+            saved["user_inputs"] = keep
+            saved["shortcut_context"] = contexts
+        else:
+            # Rebuild from surviving inputs and the actual evidence. Do not
+            # expose a stale task via the outbox, retry cache or search index.
+            evidence = core.get("evidence", [])
+            cleaned = {
+                "version": 1,
+                "workspace_root": str(self.cwd.resolve()),
+                "user_inputs": keep,
+                "shortcut_context": contexts,
+                "pending": saved.get("pending", []),
+                "core": None,
+            }
+            if issue := self._workspace_issue():
+                cleaned["workspace_issue"] = issue
+            if evidence:
+                cleaned["core"] = {
+                    "brief": {
+                        "schema_version": 1,
+                        "artifact_directory": str(self.store.ledger),
+                        "goal": {},
+                        "evidence": evidence,
+                        "claims": {},
+                    }
+                }
+            saved = cleaned
+            self._state = {STATE: saved}
+            self.session = None
+            self._checkpoint = None
+        self.store.save(saved)
 
     def capture_user_input(self, message_id: str, text: str, *, shortcut_context: str = "") -> None:
         if not text.strip():
             return
-        saved = self.state().setdefault(STATE, {"version": 1, "core": None, "pending": []})
+        saved = self.state().setdefault(
+            STATE, {"version": 1, "workspace_root": str(self.cwd.resolve()), "core": None, "pending": []}
+        )
         inputs = saved.setdefault("user_inputs", [])
         if any(item["id"] == message_id for item in inputs):
             return
@@ -206,7 +316,9 @@ class BriefGate:
 
     def observe(self, observation: ToolObservation) -> None:
         # Only confirmed results enter the durable queue. Draining is a separate callback.
-        saved = self.state().setdefault(STATE, {"version": 1, "core": None, "pending": []})
+        saved = self.state().setdefault(
+            STATE, {"version": 1, "workspace_root": str(self.cwd.resolve()), "core": None, "pending": []}
+        )
         saved.setdefault("pending", []).append(asdict(observation))
         self.store.save(saved)
 
@@ -224,9 +336,11 @@ class BriefGate:
             events=self,
             model=lambda: self.model,
             session_id=self.session_id,
-            directory=self.directory / "ledger",
+            directory=self.store.ledger,
             repo_path=lambda: str(self.cwd),
             detail_entry="inspect_brief",
+            workspace_evidence_pending=self._awaiting_workspace_evidence,
+            observations_pending=lambda: bool((self.state().get(STATE) or {}).get("pending")),
         )
         session.claims.review_only = not self.auto_update_requirement_status
         if saved is not None and saved.get("version") != 1:
@@ -249,6 +363,7 @@ class BriefGate:
         saved = {
             **(self.state().get(STATE) or {}),
             "version": 1,
+            "workspace_root": str(self.cwd.resolve()),
             "core": self.session.contribute_session_state(),
             "pending": pending,
         }
@@ -334,7 +449,7 @@ class BriefGate:
             if item.kind != "change":
                 continue
             paths = (*item.files, *item.creation_candidates, *item.deleted_files)
-            if item.opaque_write or not paths or not all(_looks_like_test_source(path) for path in paths):
+            if item.opaque_write or not paths or not all(actions._looks_like_test_source(path) for path in paths):
                 epoch = item.sequence
         conditions = {}
         for key, text in requirement_entries(session.goals.snapshot()):
@@ -373,7 +488,8 @@ class BriefGate:
             not notice
             and self.auto_update_requirement_status
             and snapshot.state.requirement_status
-            and not snapshot.state.pending_status_checks
+            and not snapshot.state.pending_review
+            and not self.requirements_missing(session)
             and all(
                 (coverage := snapshot.state.requirement_coverage.get(identity)) and coverage.assessed == "met"
                 for identity, _ in requirement_entries(session.goals.snapshot())
@@ -383,9 +499,17 @@ class BriefGate:
                 "All assessed items are met. Reuse current passing evidence. Do not repeat the same checks "
                 "individually or in a loop unless code changed or a specific condition remains untested.\n\n"
             )
+        if session.contract_error:
+            notice = "Current requirements unavailable. Any previous review is historical. Update requirements.\n\n"
+        elif snapshot.state.pending_review:
+            notice = (
+                f"Pending review: {_listed(list(snapshot.state.pending_review))}. Call review_brief() to reassess.\n\n"
+            )
         if assessment_notice:
             # The injected Brief and the review result must agree on the next tool.
             notice = assessment_notice + "\n\n"
+        if self._awaiting_workspace_evidence(session):
+            notice = "Read or check files in the current workspace before reviewing again.\n\n"
         body, original_chars, actions = delivery_body(
             session,
             self.brief_budget_chars - len(notice) if self.brief_budget_chars else None,
@@ -477,13 +601,22 @@ class BriefGate:
                             remaining = [key for key in group if key in markers]
                             detail = f" ({_listed(remaining)})" if remaining else ""
                             summary.append(f"Open {label}: {len(remaining)}/{len(group)}{detail}")
-                    checks = session.current_claims().state.pending_status_checks
+                    checks = session.current_claims().state.pending_review
                     pending = [key for key in ids if key in checks]
                     if pending:
                         summary.append(f"Pending review: {_listed(pending)}")
                     sections.insert(0, "\n".join(summary))
                 else:
                     sections.insert(0, "No requirements or constraints recorded yet.")
+            if self.requirements_outdated(session):
+                sections.insert(
+                    0, "New user input awaits extraction. The following details describe the previous task."
+                )
+            if issue := self._workspace_issue():
+                if issue == "workspace_unverified":
+                    sections.insert(0, "Cannot verify the workspace of earlier records. Read the current files again.")
+                else:
+                    sections.insert(0, "Workspace changed. Previous file observations and verdicts no longer apply.")
             result = "\n\n".join(sections)
             for identity, instruction in self._repeat_actions(self._conditions(session)).items():
                 if identity in refs:
@@ -509,8 +642,7 @@ class BriefGate:
 
     @staticmethod
     def requirements_missing(session: BriefSession) -> bool:
-        goal = session.goals.snapshot()
-        return not goal.description.strip() or not any(ref.startswith("R") for ref, _ in requirement_entries(goal))
+        return bool(session.contract_error) or not reviewable(session.goals.snapshot())
 
     def requirements_outdated(self, session: BriefSession) -> bool:
         inputs = (self.state().get(STATE) or {}).get("user_inputs", [])
@@ -557,8 +689,10 @@ class BriefGate:
                 require_extraction=revising and not self.requirements_missing(session),
             )
         except ValueError as exc:
+            if session.contract_error:
+                self.queue_brief(session)
             raise GateError(str(exc)) from exc
-        if session._extracted_input is not None:
+        if not self.requirements_missing(session):
             self.state()[STATE]["contract_policy_version"] = _CONTRACT_POLICY_VERSION
         if revising:
             self.state()[STATE]["requirements_pending"] = True
@@ -571,13 +705,19 @@ class BriefGate:
             issue = "\n\n--- User follow-up ---\n\n".join(task_messages(inputs))
             retry = self.requirements_missing(session) and issue.strip() == session._pending_contract.strip()
             try:
-                await self._extract_requirements(session)
+                try:
+                    await self._extract_requirements(session)
+                except GateError:
+                    if not session.contract_error:
+                        raise
                 self.queue_brief(session)
                 if self.requirements_missing(session):
-                    reason = next(
-                        (item.content for item in session.goals.snapshot().conclusions if item.tag == "extraction"),
-                        "no_requirements",
-                    )
+                    reason = session.contract_error or "no_requirements"
+                    if not reviewable(session.goals.snapshot()):
+                        reason = next(
+                            (item.content for item in session.goals.snapshot().conclusions if item.tag == "extraction"),
+                            reason,
+                        )
                     return {
                         "outcome": "requirements_incomplete",
                         "reason": reason,
@@ -596,7 +736,8 @@ class BriefGate:
             session.record_user_input(message_id=item["id"], text=item["text"], order=order)
         pending = (self.state().get(STATE) or {}).get("pending", [])
         while pending:
-            await record_observation(session.evidence, ToolObservation(**pending[0]))
+            async with session.evidence.batch() as staged:
+                await record_observation(staged, ToolObservation(**pending[0]))
             del pending[0]
             self.save()
         # Reuse the session's replay/preview pair without advancing a due window.
@@ -721,6 +862,7 @@ class BriefGate:
         """Carry the outstanding work across refreshes, including items just reassessed as partial."""
         state = session.current_claims().state
         pending = {}
+        due = state.pending_review
         expired = []
         for identity, _ in requirement_entries(session.goals.snapshot()):
             row = state.requirement_status.get(identity)
@@ -729,6 +871,8 @@ class BriefGate:
                 self.auto_update_requirement_status and coverage and coverage.expired_ids and not coverage.assessed
             ):
                 expired.append(identity)
+            elif identity in due:
+                pending.setdefault("pending", []).append(identity)
             elif not coverage or coverage.assessed != "met":
                 pending.setdefault(coverage.assessed if coverage and coverage.assessed else "pending", []).append(
                     identity
@@ -760,7 +904,7 @@ class BriefGate:
             groups = {ref: keys for ref, keys in shared.items() if len(keys) > 1}
             if groups:
                 plan["shared_checks"] = groups
-        names = await session.reusable_checks()
+        names = {} if due else await session.reusable_checks()
         if names:
             plan["passed_checks"] = names
             plan["reuse"] = (
@@ -775,8 +919,11 @@ class BriefGate:
         if actions and not expired:
             focus = next(iter(actions))
             plan["next_check"] = f"{focus}: " + repeats.get(focus, "") + " " + actions[focus]["next"]
-        if state.pending_status_checks:
-            plan["next_check"] = "Evidence changed since the last review. Call review_brief() to reassess it."
+        if due:
+            plan["pending_review"] = list(due)
+            if state.assessment_errors:
+                plan["assessment_errors"] = state.assessment_errors
+            plan["next_check"] = "Pending review. Call review_brief() to reassess the affected items."
         return plan
 
     async def _recheck_inspected(self, session: BriefSession, result: dict) -> None:
@@ -793,7 +940,7 @@ class BriefGate:
             and (record := state.requirement_status.get(identity))
             and (record.expired or (record.check and record.status != "met" and record.evidence_refs))
         )
-        if not pending:
+        if not pending or self._awaiting_workspace_evidence(session):
             return
         accepted, _, _ = await session.assess_requirements(linked_only=True, recheck=pending)
         saved["rechecked"] = {**seen, **dict.fromkeys(pending, state.revision)}
@@ -814,13 +961,25 @@ class BriefGate:
         async with self.lock:
             existing = self.latest_brief()
             bootstrap = False
+            if issue := self._workspace_issue():
+                session = await self.ready()
+                await self.flush_observations(session)
+                if self._awaiting_workspace_evidence(session):
+                    return {
+                        "outcome": "review_incomplete",
+                        "reason": issue,
+                        "advisory_only": True,
+                        "next_check": "Read or check the files in the current workspace before reviewing again.",
+                    }
             if self.standalone and not existing:
                 session = await self.ready()
                 await self.flush_observations(session)
+                saved = self.state().get(STATE, {})
                 bootstrap = (
-                    any(row.may_have_changed_files for row in session.evidence.snapshot())
+                    bool(saved.get("user_inputs") and session.evidence.snapshot())
+                    or any(row.may_have_changed_files for row in session.evidence.snapshot())
                     or self.maintenance_decision(session).trigger
-                    or bool(self.state()[STATE].get("retry_through_seq"))
+                    or bool(saved.get("retry_through_seq"))
                 )
             if not bootstrap and (not existing or not existing.get("body", "").strip()):
                 return {
@@ -862,6 +1021,14 @@ class BriefGate:
                 closing, ran = await self._closing_review(session)
                 if ran and "error" not in closing:
                     error = session.maintenance_status().error
+            if self.requirements_missing(session) or self.requirements_outdated(session):
+                self.queue_brief(session)
+                self.save()
+                return {
+                    "outcome": "review_incomplete",
+                    "advisory_only": True,
+                    "reminder": "Current requirements or constraints are missing. Update requirements before review.",
+                }
             if not self.latest_brief():
                 self.queue_brief(session)
             if session.claims.apply_pending_status_checks():
@@ -881,13 +1048,19 @@ class BriefGate:
             if criteria_changed:
                 previous = None
             # Only a current model verdict can satisfy an explicit review.
-            refresh_all = criteria_changed or seen > session.claims.snapshot().state.processed_evidence_seq
+            current = session.current_claims().state
+            # A failed maintenance call may leave edits outside the ledger. Test reruns
+            # are scoped to their earlier checks even when maintenance was unavailable.
+            refresh_all = criteria_changed or any(
+                item.sequence > current.processed_evidence_seq and item.action_class not in {"test", "new_test"}
+                for item in session.evidence.snapshot()
+            )
             recheck = frozenset(
                 key
                 for key, _ in requirement_entries(session.goals.snapshot())
-                if refresh_all or session.needs_assessment(key)
+                if refresh_all or session.needs_assessment(key, current)
             )
-            if previous is not None and previous.get("assessed_at") == assessed_at:
+            if not current.pending_review and previous is not None and previous.get("assessed_at") == assessed_at:
                 explanations, checks = previous["explanations"], previous["checks"]
             elif recheck or session.assessment_focus():
                 accepted, explanations, checks = await session.assess_requirements(recheck=recheck)
@@ -938,7 +1111,9 @@ class BriefGate:
                 requirement_statuses[status].append(identity)
             assessment = {status: len(ids) for status, ids in requirement_statuses.items()}
             state = session.claims.snapshot().state
-            pending_steps = sum(item.sequence > state.processed_evidence_seq for item in session.evidence.snapshot())
+            pending_steps = len(saved.get("pending", ())) + sum(
+                item.sequence > state.processed_evidence_seq for item in session.evidence.snapshot()
+            )
             reviews = saved.get("reviews", [])
             last = reviews[-1] if reviews else {}
             first = not saved.get("guidance_shown")
@@ -955,6 +1130,10 @@ class BriefGate:
                     if repeated_failure
                     else "Call review_brief() once more with the same input."
                 )
+                if assessment_error == "budget_exhausted":
+                    retry = "Review is incomplete. Resume on the next turn, when the Brief request budget resets."
+                elif assessment_error == "context_window_exceeded":
+                    retry = "Review is incomplete. Reduce the review input or use a larger context window."
                 notice = f"Requirement assessment call failed ({assessment_error}) for {_listed(failed_ids)}. {retry}"
                 self.queue_brief(session, assessment_notice=notice)
                 open_items = {}
@@ -1021,10 +1200,27 @@ class BriefGate:
                     "review_items": [],
                     "review_guidance": retry,
                     "next_check": retry,
-                    **({} if repeated_failure else {"next_action": {"tool": "review_brief"}}),
+                    **(
+                        {}
+                        if repeated_failure or assessment_error in {"budget_exhausted", "context_window_exceeded"}
+                        else {"next_action": {"tool": "review_brief"}}
+                    ),
                     "reminder": notice,
                 }
             plan = await self._verification_plan(session)
+            # Observations can arrive while we await the assessment, audit save or reusable-check output.
+            if saved.get("pending") or self.requirements_missing(session) or self.requirements_outdated(session):
+                saved.pop("last_open", None)
+                notice = "Review inputs changed. Call review_brief() after pending operations finish."
+                self.queue_brief(session, assessment_notice=notice)
+                self.save()
+                return {
+                    "outcome": "review_incomplete",
+                    "advisory_only": True,
+                    "assessment_error": "review_input_changed",
+                    "pending_evidence_steps": len(saved.get("pending", ())),
+                    "reminder": notice,
+                }
             # Maintenance diagnostics and historical failures do not create work for a finished review.
             if not still_open:
                 return {
@@ -1191,10 +1387,14 @@ class BriefGate:
         ledger state was already assessed, by a review or here.
         """
         saved = self.state()[STATE]
+        if self._awaiting_workspace_evidence(session):
+            return
         key = [session.claims.snapshot().state.revision, latest]
-        coverage = session.current_claims().state.requirement_coverage
+        state = session.current_claims().state
         if not any(
-            (row := coverage.get(identity)) is not None and row.claim_ids and session.needs_assessment(identity)
+            (row := state.requirement_coverage.get(identity)) is not None
+            and row.claim_ids
+            and session.needs_assessment(identity, state)
             for identity in session.assessment_focus()
         ) or key in (saved.get("assessed_at"), (saved.get("last_open") or {}).get("assessed_at")):
             return
@@ -1204,7 +1404,7 @@ class BriefGate:
             *saved.get("assessments", [])[-39:],
             {"when": when, "evidence_seq": latest, "revision": key[0], "accepted": len(accepted)},
         ]
-        if accepted:
+        if accepted or session.assessment_error:
             self.queue_brief(session)  # the saved Brief shows the assessed statuses
         self.save()
 
@@ -1245,6 +1445,7 @@ class BriefGate:
             if refreshed:
                 await self._extract_requirements(session)
                 if self.requirements_missing(session):
+                    self.queue_brief(session)
                     raise GateError(
                         "Could not initialize Goal and Requirements; any reported symptoms remain as background in Goal. Brief maintenance was not run."
                     )
@@ -1308,6 +1509,10 @@ class BriefGate:
                 "maintenance_error": session.maintenance_status().error,
                 "brief": session.brief_for_request(),
             }
+            current = session.current_claims().state
+            if current.assessment_errors:
+                result["assessment_errors"] = current.assessment_errors
+                result["pending_review"] = list(current.pending_review)
             if flush_pending:
                 result["failure_review"] = failed_check_reviews(session.claims.snapshot(), session.evidence.snapshot())
                 result["completion_review"] = COMPLETION_REVIEW if result["failure_review"] else ""

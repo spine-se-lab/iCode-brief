@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from ..ports import MissingArtifactStore, SessionArtifactStore
@@ -50,6 +51,15 @@ class EvidenceTracker:
     def set_session_dir(self, session_dir: Path | None) -> None:
         """Update the audit directory after a session transition or lazy creation."""
         self._session_dir = session_dir
+
+    @asynccontextmanager
+    async def batch(self):
+        """Publish all stages of a queued tool call together, even if a later stage is cancelled."""
+        async with self._lock:
+            staged = EvidenceTracker(self._session_dir, raw_max_bytes=self._raw_max_bytes, artifacts=self._artifacts)
+            staged._items, staged._next_sequence = self._items, self._next_sequence
+            yield staged
+            self._items, self._next_sequence = staged._items, staged._next_sequence
 
     async def record(
         self,
