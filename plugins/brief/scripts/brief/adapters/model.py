@@ -1,5 +1,7 @@
 """Auxiliary calls, admission and usage reporting for the selected maintenance model."""
 
+# ruff: noqa: TID252 - iCode assigns a dynamic package name to installed extensions.
+
 from __future__ import annotations
 
 import asyncio
@@ -212,6 +214,7 @@ def _host_limit(title: str, instructions: str, prompt: str) -> int | None:
 
 class SelectedModel:
     maintenance_notice = ""
+    usage_owner = "icode/brief"
 
     def __init__(
         self,
@@ -435,7 +438,7 @@ class SelectedModel:
                 else:
                     scope = current_extension_scope.get()
                     if scope is not None and scope.models is not None:
-                        scope.models.record(usage, "icode/brief", "turn.brief_maintenance")
+                        scope.models.record(usage, self.usage_owner, "turn.brief_maintenance")
         if call_id is not None:
             self.diagnostics.response(
                 call_id,

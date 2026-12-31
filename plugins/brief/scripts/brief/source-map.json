@@ -52,7 +52,7 @@
   "adapters/icode/model.py": {
     "bundle_path": "adapters/model.py",
     "source_sha256": "620c48d7fb8aea09a8096fbe388de363f0fb7c0163f01dc262079ce08c2b11df",
-    "bundle_sha256": "4bc7a67944e61e7dc2f01eba6ef1f41ad8f6d8921d0638ea26fd2a6c06976f2a"
+    "bundle_sha256": "6842a36e5025ed6416eb638eb7254898c9230ffb4c9c994196be78e2ca38ca95"
   },
   "adapters/icode/prompts.py": {
     "bundle_path": "adapters/prompts.py",

@@ -17,6 +17,7 @@ from plugins.brief.claims_only.build import build
 from test_host_flow import _MANAGED, Host
 from test_host_flow import home as home
 
+from chrys.extensions import ContextState
 from chrys.service.plugins.managed_extensions import _import
 from chrys.service.plugins.sources import fetch_source
 
@@ -200,3 +201,47 @@ async def test_switch_workspace_and_restore_without_model(package):
         assert "paused" in await invoke(paused)
     async with new_host("other") as another:
         assert await invoke(another, []) == "No active claims."
+
+
+@pytest.mark.parametrize(
+    "prompt", ["/claims status", "/icode/brief-claims:shortcut/claims status", "expanded", "empty"]
+)
+async def test_status_never_spends_maintenance_budget(package, prompt):
+    host, _, calls, replies = package
+    async with host:
+        assert host.runtime.model.usage_owner == "icode/brief-claims"
+        await host.shell("cat total.py", "return a + b")
+        if prompt in {"expanded", "empty"}:
+            template = (host.home / "brief_claims/shortcuts/claims.md").read_text(encoding="utf-8")
+            prompt = template.split("---", 2)[2].strip().replace("$ARGUMENTS", "status" if prompt == "expanded" else "")
+        context = host.bound.contexts[0]
+        note = await context.declaration.func(context.turn_context(prompt))
+        assert "inspect_brief" in note
+        assert host.queued() == 1 and not calls
+        assert await invoke(host, []) == "No active claims."
+        await host.model_reply("No active claims.")
+        assert not calls
+        replies.append(delta("E-001"))
+        await context.declaration.func(context.turn_context("Continue the previous task"))
+        assert "C-001" in await invoke(host, ["status"])
+        assert len(calls) == 1
+
+
+async def test_manual_overwrite_withdraws_full_brief_without_reading_ledger(package):
+    host, _, calls, _ = package
+    module = sys.modules[host.bound.contexts[0].declaration.func.__module__]
+    misplaced = Host(host.home, module.extension, extension_id="brief")
+    old = misplaced.bound.runtime.context.session_data_dir / "session.json"
+    old.write_bytes(b"invalid checkpoint must never be opened")
+    async with misplaced:
+        context = misplaced.bound.contexts[0]
+        hint = await context.declaration.func(context.turn_context("Continue"))
+        assert "extensions/brief_claims" in hint
+        keys = ["brief", "brief.shortcut", "brief.resume_review"]
+        previous = tuple(ContextState(key, 1, "R1 old", 1, True) for key in keys)
+        (updates,) = await misplaced.model_request(previous)
+        assert [item.key for item in updates if item.text is None] == keys
+        await misplaced.shell("cat total.py", "return a + b")
+        await misplaced.model_reply("Done")
+    assert old.read_bytes() == b"invalid checkpoint must never be opened"
+    assert not calls

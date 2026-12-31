@@ -177,9 +177,9 @@ class Host:
     async def user_input(self, text):
         await self.scope.events.input(new_analytics_id(), text, source="user", injected=False)
 
-    async def model_request(self):
+    async def model_request(self, previous=()):
         """The context updates the plugin hands to the next model request."""
-        states = {self.bound.runtime.extension_id: ()}
+        states = {self.bound.runtime.extension_id: previous}
         options = {} if ContextView is None else {"visible_context": ContextView(incomplete_reason=None)}
         updates = await self.scope.events.request((), False, states, **options)
         return [update for _, update in updates if update is not None]

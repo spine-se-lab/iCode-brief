@@ -1,6 +1,6 @@
 plugin_api: 1
 id: icode/brief-claims
-version: 0.1.0-preview.1
+version: 0.1.0-preview.2
 name: Brief Claims
 description: Keep evidence-backed findings for the current workspace.
 components:
