@@ -129,9 +129,9 @@ def home(tmp_path, monkeypatch):
 class Host:
     """One main session of iCode with the plugin bound, as the agent build and the turn loop drive it."""
 
-    def __init__(self, home, extension, *, kind="turn", managed=None):
+    def __init__(self, home, extension, *, kind="turn", managed=None, extension_id="brief", workspace="work"):
         self.home = home
-        work = home / "work"
+        work = home / workspace
         work.mkdir(exist_ok=True)
         folders = Workspace(primary_cwd=str(work), working_dirs=[WorkingDir(path=str(work), is_primary=True)])
         build = ToolBuild(
@@ -142,7 +142,7 @@ class Host:
             session_id=_SESSION,
             session_dir=home / "session",
         )
-        self.bound = bind_extension(managed.id if managed else "brief", extension, build, managed=managed)
+        self.bound = bind_extension(managed.id if managed else extension_id, extension, build, managed=managed)
         self.scope = ExtensionScope([self.bound.runtime], lambda failed: ())
         self.origin = InvocationOrigin(kind, _SESSION, "invocation-1", None)
         self.tools = {tool.name: tool for tool in self.bound.tools}

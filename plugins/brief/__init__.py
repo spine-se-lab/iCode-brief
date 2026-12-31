@@ -24,7 +24,6 @@ from chrys.extensions import (
     withdraw,
 )
 from chrys.orchestration.invoker.origin import current_invocation_origin
-from chrys.service.profiles.models.schema import ModelProfile
 
 from .scripts.brief.adapters.context import (
     brief_tools,
@@ -37,13 +36,13 @@ from .scripts.brief.adapters.context import (
 from .scripts.brief.adapters.hooks.capture import after_model
 from .scripts.brief.adapters.hooks.delivery import before_model
 from .scripts.brief.adapters.hooks.tool_calls import confirm_tool_result, is_brief_call, observe_execution
-from .scripts.brief.adapters.model import SelectedModel
 from .scripts.brief.adapters.prompts import BRIEF_READING_GUIDE
 from .scripts.brief.adapters.registry import load_tools
-from .scripts.brief.adapters.routing import maintenance_profile, session_app
-from .scripts.brief.adapters.session.tool_session import ToolBrief, open_runtime, tool_session
+from .scripts.brief.adapters.routing import session_app
+from .scripts.brief.adapters.session.tool_session import ToolBrief, tool_session
+from .scripts.brief.adapters.startup import ProfileModel as ProfileModel
+from .scripts.brief.adapters.startup import start
 from .scripts.brief.implementation.gate.controller import STATE
-from .scripts.brief.implementation.model_calls.policy import ModelCallError
 
 logger = logging.getLogger(__name__)
 extension = load_tools(Path(__file__).resolve().parent)
@@ -52,47 +51,7 @@ _MAINTENANCE_SECONDS = 20
 _DEFERRED = "standalone_pending_maintenance"
 
 
-class PausedModel(SelectedModel):
-    """Keep local records available without opening any model transport."""
-
-    maintenance_notice = (
-        "Brief maintenance paused. Check the session model or set a valid profile ID "
-        "in Brief's maintenance-profile.txt and restart iCode."
-    )
-
-    reason = "maintenance_profile_required"
-
-    async def complete(self, **request):
-        raise ModelCallError(self.reason)
-
-
-class ProfileModel(SelectedModel):
-    """Send every request on the selected profile, including short checks."""
-
-    async def complete(self, **request):
-        with self.bind(None):
-            return await super().complete(**request)
-
-
-@extension.runtime
-async def start(ctx: ToolContext):
-    runtime = await open_runtime(ctx)
-    if isinstance(runtime, ToolBrief):
-        try:
-            profile = maintenance_profile(ctx, runtime)
-        except Exception as exc:  # An unavailable host adapter must not block the main session.
-            logger.warning(
-                "Brief maintenance paused (%s). Check the session model or maintenance-profile.txt.",
-                type(exc).__name__,
-            )
-            paused = ModelProfile(id="unconfigured", name="Brief maintenance paused", provider="unavailable")
-            await runtime.attach(paused, model_factory=PausedModel)
-        else:
-            await runtime.attach(profile, model_factory=ProfileModel)
-        # Only native keyed updates have a reliable receipt on the stock host.
-        runtime.delivery.mode = "injection"
-        runtime.gate.standalone = True
-    return runtime
+extension.runtime(start)
 
 
 def _show_status(runtime: ToolBrief) -> None:

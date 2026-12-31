@@ -1,3 +1,5 @@
+> **只保留 Claim 的实验版** 在 [Brief Claims](claims_only/README.md)。请按该页导出并安装 `brief_claims`。直接复制下面的 `plugins/brief` 会安装完整版。
+
 # iCode-Brief · 动态任务简报
 
 Brief 为 iCode 记录任务要求、代码变更和验证结果，在任务推进时更新简报。上下文压缩后，智能体仍能查看任务进度、查询依据，并在结束前逐项复核。

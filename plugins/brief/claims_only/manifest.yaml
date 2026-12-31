@@ -1,0 +1,22 @@
+plugin_api: 1
+id: icode/brief-claims
+version: 0.1.0-preview.1
+name: Brief Claims
+description: Keep evidence-backed findings for the current workspace.
+components:
+  extension/brief-claims:
+    path: __init__.py
+    runtime: host
+    uses_model: true
+    exports:
+      tools: [inspect_brief, update_brief]
+      contexts: [brief_claims]
+      after_tool_hooks: [stage]
+      observers: [on_tool_result, before_model, after_model]
+      runtime: build
+  shortcut/claims:
+    path: shortcuts/claims.md
+    alias: claims
+    uses:
+      - ref: extension/brief-claims
+        tools: [inspect_brief, update_brief]
